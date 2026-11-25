@@ -120,36 +120,70 @@ export type OwnershipCheck = { verified: true; via: string; value: string } | { 
 // the answer "there is no such record", not a failure of the lookup
 const NO_RECORD = new Set(["ENODATA", "ENOTFOUND", "NXDOMAIN"]);
 
+/** All the lookups of one verification together may take this long: an unreachable DNS server must not hang a request. */
+export const LOOKUP_DEADLINE_MS = 5000;
+
 export async function checkOwnership(
   workspaceId: string,
   name: string,
-  opts: { resolver?: TxtResolver; keys?: string[] } = {}
+  opts: { resolver?: TxtResolver; keys?: string[]; deadlineMs?: number } = {}
 ): Promise<OwnershipCheck> {
   const keys = opts.keys ?? verificationKeys();
   if (keys.length === 0) {
     return { verified: false, error: "no verification key is configured" };
   }
   const resolver = opts.resolver ?? defaultResolver();
+  const candidates = candidateNames(name);
+
+  // The names are looked up at the same time, under one deadline: one after another, each with its own timeouts, an
+  // unreachable DNS server held a four-label name for 23 seconds. Whatever has arrived when the deadline passes is used.
+  const answers = new Map<string, { records?: string[][]; error?: any }>();
+  const lookups = Promise.all(
+    candidates.map(async candidate => {
+      try {
+        answers.set(candidate, { records: await resolver(challengeHost(candidate)) });
+      } catch (error) {
+        answers.set(candidate, { error });
+      }
+    })
+  );
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    lookups,
+    new Promise<void>(resolve => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        resolve();
+      }, opts.deadlineMs ?? LOOKUP_DEADLINE_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+
   let error: string | undefined;
-  for (const candidate of candidateNames(name)) {
-    const host = challengeHost(candidate);
-    let records: string[][];
-    try {
-      records = await resolver(host);
-    } catch (e: any) {
-      if (!NO_RECORD.has(e?.code)) {
-        error = `lookup of ${host} failed: ${e?.code ?? "unknown error"}`;
+  // nearest name first, as before
+  for (const candidate of candidates) {
+    const answer = answers.get(candidate);
+    if (!answer) {
+      continue;
+    }
+    if (!answer.records) {
+      if (!NO_RECORD.has(answer.error?.code)) {
+        error = `lookup of ${challengeHost(candidate)} failed: ${answer.error?.code ?? "unknown error"}`;
       }
       continue;
     }
     const expected = new Set(keys.map(key => challengeValue(key, workspaceId, candidate)));
-    for (const chunks of records) {
+    for (const chunks of answer.records) {
       // one TXT record can arrive as several strings
       const value = chunks.join("").trim();
       if (expected.has(value)) {
         return { verified: true, via: candidate, value };
       }
     }
+  }
+  if (timedOut && !error) {
+    error = "the DNS lookup timed out";
   }
   return { verified: false, error };
 }

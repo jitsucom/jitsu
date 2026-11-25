@@ -86,7 +86,7 @@ describe("checkOwnership", () => {
     });
   });
 
-  it("verifies a child through the record of its parent, and stops at the first match", async () => {
+  it("verifies a child through the record of its parent, looking at the name and every ancestor", async () => {
     const { resolver, lookups } = dnsOf({ "_jitsu-challenge.example.com": [[own("example.com")]] });
     const r = await checkOwnership(W, "a.b.example.com", { resolver, keys: [KEY] });
     expect(r).toMatchObject({ verified: true, via: "example.com" });
@@ -169,6 +169,78 @@ describe("checkOwnership", () => {
     expect(await checkOwnership(W, "t.example.com", { resolver, keys: [KEY] })).toMatchObject({
       verified: true,
       via: "example.com",
+    });
+  });
+
+  describe("when a lookup hangs", () => {
+    const never = new Promise<string[][]>(() => {});
+    const slow = (ms: number, records: string[][]) => new Promise<string[][]>(r => setTimeout(() => r(records), ms));
+
+    it("uses what has arrived when the deadline passes: a proof at the parent wins over a hanging lookup of the name", async () => {
+      const resolver: TxtResolver = async host =>
+        host === "_jitsu-challenge.example.com" ? [[own("example.com")]] : never;
+      const t = Date.now();
+      const r = await checkOwnership(W, "t.example.com", { resolver, keys: [KEY], deadlineMs: 60 });
+      expect(r).toMatchObject({ verified: true, via: "example.com" });
+      expect(Date.now() - t).toBeGreaterThanOrEqual(55);
+      expect(Date.now() - t).toBeLessThan(1000);
+    });
+
+    it("says the lookup timed out when nothing arrives, within the deadline", async () => {
+      const t = Date.now();
+      const r = await checkOwnership(W, "a.b.example.com", { resolver: () => never, keys: [KEY], deadlineMs: 60 });
+      expect(r).toEqual({ verified: false, error: "the DNS lookup timed out" });
+      expect(Date.now() - t).toBeLessThan(1000);
+    });
+
+    it("keeps a real lookup failure as the reason instead of the timeout", async () => {
+      const resolver: TxtResolver = async host => {
+        if (host === "_jitsu-challenge.example.com") throw Object.assign(new Error("x"), { code: "ESERVFAIL" });
+        return never;
+      };
+      const r = await checkOwnership(W, "t.example.com", { resolver, keys: [KEY], deadlineMs: 60 });
+      expect(r).toEqual({ verified: false, error: "lookup of _jitsu-challenge.example.com failed: ESERVFAIL" });
+    });
+
+    it("does not wait for the deadline when every lookup answers", async () => {
+      const t = Date.now();
+      const { resolver } = dnsOf({});
+      await checkOwnership(W, "a.b.example.com", { resolver, keys: [KEY], deadlineMs: 5000 });
+      expect(Date.now() - t).toBeLessThan(500);
+    });
+
+    it("the default deadline is 5 seconds", async () => {
+      vi.useFakeTimers();
+      try {
+        let result: unknown;
+        void checkOwnership(W, "t.example.com", { resolver: () => never, keys: [KEY] }).then(r => (result = r));
+        await vi.advanceTimersByTimeAsync(4_900);
+        expect(result).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(200);
+        expect(result).toEqual({ verified: false, error: "the DNS lookup timed out" });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("leaves no timer behind when the lookups answer in time", async () => {
+      vi.useFakeTimers();
+      try {
+        const { resolver } = dnsOf({ "_jitsu-challenge.t.example.com": [[own("t.example.com")]] });
+        await checkOwnership(W, "t.example.com", { resolver, keys: [KEY] });
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("prefers the nearest name even when the parent answers first", async () => {
+      const resolver: TxtResolver = async host =>
+        host === "_jitsu-challenge.t.example.com" ? slow(30, [[own("t.example.com")]]) : [[own("example.com")]];
+      expect(await checkOwnership(W, "t.example.com", { resolver, keys: [KEY], deadlineMs: 2000 })).toMatchObject({
+        verified: true,
+        via: "t.example.com",
+      });
     });
   });
 
