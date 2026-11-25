@@ -1,0 +1,239 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  allowVerifyAttempt,
+  candidateNames,
+  challengeHost,
+  challengeRecords,
+  challengeValue,
+  checkOwnership,
+  normalizeName,
+  verificationActive,
+  verificationKeys,
+  verificationMode,
+  type TxtResolver,
+} from "../../lib/server/domain-verification";
+
+// JITSU-304: the TXT proof of domain ownership. The resolver is injected, so nothing here touches the network.
+
+afterEach(() => vi.unstubAllEnvs());
+
+/** A resolver over a table of host -> records (each record is the list of its strings), counting lookups. */
+function dnsOf(table: Record<string, string[][] | Error>) {
+  const lookups: string[] = [];
+  const resolver: TxtResolver = async host => {
+    lookups.push(host);
+    const answer = table[host];
+    if (answer instanceof Error) throw answer;
+    if (!answer) throw Object.assign(new Error("not found"), { code: "ENOTFOUND" });
+    return answer;
+  };
+  return { resolver, lookups };
+}
+const KEY = "key-one";
+const W = "workspace-A";
+
+describe("challengeValue", () => {
+  const value = challengeValue(KEY, W, "t.example.com");
+
+  it("is a prefix and 43 URL-safe characters, stable for the same input", () => {
+    expect(value).toMatch(/^jitsu-domain-verification=[A-Za-z0-9_-]{43}$/);
+    expect(challengeValue(KEY, W, "t.example.com")).toBe(value);
+  });
+
+  it("differs by name, by workspace and by key", () => {
+    expect(challengeValue(KEY, W, "example.com")).not.toBe(value);
+    expect(challengeValue(KEY, "workspace-B", "t.example.com")).not.toBe(value);
+    expect(challengeValue("key-two", W, "t.example.com")).not.toBe(value);
+  });
+
+  it("does not show the workspace id or the key", () => {
+    expect(value).not.toContain(W);
+    expect(value).not.toContain(KEY);
+  });
+
+  it("treats upper case, spaces and a trailing dot as the same name", () => {
+    expect(challengeValue(KEY, W, "  T.Example.COM. ")).toBe(value);
+    expect(normalizeName("  T.Example.COM. ")).toBe("t.example.com");
+    expect(challengeHost("T.Example.com.")).toBe("_jitsu-challenge.t.example.com");
+  });
+});
+
+describe("candidateNames", () => {
+  it("is the name and its ancestors, nearest first, never a single label", () => {
+    expect(candidateNames("a.b.example.com")).toEqual(["a.b.example.com", "b.example.com", "example.com"]);
+    expect(candidateNames("example.com")).toEqual(["example.com"]);
+    expect(candidateNames("com")).toEqual([]);
+    expect(candidateNames("")).toEqual([]);
+  });
+
+  it("gives nothing for wildcards, empty labels and over-long names, and caps the walk", () => {
+    expect(candidateNames("*.example.com")).toEqual([]);
+    expect(candidateNames("a..example.com")).toEqual([]);
+    expect(candidateNames(`${"a".repeat(250)}.example.com`)).toEqual([]);
+    expect(candidateNames("1.2.3.4.5.6.7.8.example.com")).toHaveLength(6);
+  });
+});
+
+describe("checkOwnership", () => {
+  const own = (name: string) => challengeValue(KEY, W, name);
+
+  it("verifies when the record for the name itself is present, and says where it matched", async () => {
+    const { resolver } = dnsOf({ "_jitsu-challenge.t.example.com": [[own("t.example.com")]] });
+    expect(await checkOwnership(W, "t.example.com", { resolver, keys: [KEY] })).toEqual({
+      verified: true,
+      via: "t.example.com",
+      value: own("t.example.com"),
+    });
+  });
+
+  it("verifies a child through the record of its parent, and stops at the first match", async () => {
+    const { resolver, lookups } = dnsOf({ "_jitsu-challenge.example.com": [[own("example.com")]] });
+    const r = await checkOwnership(W, "a.b.example.com", { resolver, keys: [KEY] });
+    expect(r).toMatchObject({ verified: true, via: "example.com" });
+    expect(lookups).toEqual([
+      "_jitsu-challenge.a.b.example.com",
+      "_jitsu-challenge.b.example.com",
+      "_jitsu-challenge.example.com",
+    ]);
+  });
+
+  it("does not accept the value computed for the child when it is placed at the parent", async () => {
+    const { resolver } = dnsOf({ "_jitsu-challenge.example.com": [[own("t.example.com")]] });
+    expect(await checkOwnership(W, "t.example.com", { resolver, keys: [KEY] })).toEqual({ verified: false });
+  });
+
+  it("does not accept the value of another workspace, or one for a different name", async () => {
+    const { resolver } = dnsOf({
+      "_jitsu-challenge.t.example.com": [
+        [challengeValue(KEY, "workspace-B", "t.example.com")],
+        [own("other.example.com")],
+      ],
+    });
+    expect(await checkOwnership(W, "t.example.com", { resolver, keys: [KEY] })).toEqual({ verified: false });
+  });
+
+  it("finds ours among other records, and joins a record that arrives in several strings", async () => {
+    const mine = own("t.example.com");
+    const { resolver } = dnsOf({
+      "_jitsu-challenge.t.example.com": [
+        ["unrelated"],
+        [challengeValue(KEY, "workspace-B", "t.example.com")],
+        [mine.slice(0, 20), mine.slice(20)],
+      ],
+    });
+    expect(await checkOwnership(W, "t.example.com", { resolver, keys: [KEY] })).toMatchObject({ verified: true });
+  });
+
+  it("accepts a value made with any key of the list, so a rotation does not break proofs", async () => {
+    const old = challengeValue("old-key", W, "t.example.com");
+    const { resolver } = dnsOf({ "_jitsu-challenge.t.example.com": [[old]] });
+    expect(await checkOwnership(W, "t.example.com", { resolver, keys: ["new-key", "old-key"] })).toMatchObject({
+      verified: true,
+      value: old,
+    });
+    expect(await checkOwnership(W, "t.example.com", { resolver, keys: ["new-key"] })).toEqual({ verified: false });
+  });
+
+  it("tolerates whitespace around the value but not a different case", async () => {
+    const mine = own("t.example.com");
+    expect(
+      await checkOwnership(W, "t.example.com", {
+        resolver: dnsOf({ "_jitsu-challenge.t.example.com": [[`  ${mine}\n`]] }).resolver,
+        keys: [KEY],
+      })
+    ).toMatchObject({ verified: true });
+    expect(
+      await checkOwnership(W, "t.example.com", {
+        resolver: dnsOf({ "_jitsu-challenge.t.example.com": [[mine.toUpperCase()]] }).resolver,
+        keys: [KEY],
+      })
+    ).toEqual({ verified: false });
+  });
+
+  it("treats 'no such record' as not verified without an error, and a failing lookup as an error", async () => {
+    const none = dnsOf({});
+    expect(await checkOwnership(W, "t.example.com", { resolver: none.resolver, keys: [KEY] })).toEqual({
+      verified: false,
+    });
+    expect(none.lookups).toHaveLength(2);
+    const servfail = dnsOf({ "_jitsu-challenge.t.example.com": Object.assign(new Error("x"), { code: "ESERVFAIL" }) });
+    const r = await checkOwnership(W, "t.example.com", { resolver: servfail.resolver, keys: [KEY] });
+    expect(r).toEqual({ verified: false, error: "lookup of _jitsu-challenge.t.example.com failed: ESERVFAIL" });
+  });
+
+  it("still verifies at the parent when the name's own lookup failed", async () => {
+    const { resolver } = dnsOf({
+      "_jitsu-challenge.t.example.com": Object.assign(new Error("x"), { code: "ETIMEOUT" }),
+      "_jitsu-challenge.example.com": [[own("example.com")]],
+    });
+    expect(await checkOwnership(W, "t.example.com", { resolver, keys: [KEY] })).toMatchObject({
+      verified: true,
+      via: "example.com",
+    });
+  });
+
+  it("without a key it verifies nothing and says why, and never looks anything up", async () => {
+    const { resolver, lookups } = dnsOf({ "_jitsu-challenge.t.example.com": [[own("t.example.com")]] });
+    expect(await checkOwnership(W, "t.example.com", { resolver, keys: [] })).toEqual({
+      verified: false,
+      error: "no verification key is configured",
+    });
+    expect(lookups).toEqual([]);
+  });
+
+  it("does nothing for a wildcard", async () => {
+    const { resolver, lookups } = dnsOf({});
+    expect(await checkOwnership(W, "*.example.com", { resolver, keys: [KEY] })).toEqual({ verified: false });
+    expect(lookups).toEqual([]);
+  });
+});
+
+describe("challengeRecords", () => {
+  it("lists one record per candidate name, computed with the first key", () => {
+    const records = challengeRecords(W, "a.example.com", ["k1", "k2"]);
+    expect(records.map(r => r.scope)).toEqual(["a.example.com", "example.com"]);
+    expect(records[0]).toEqual({
+      scope: "a.example.com",
+      host: "_jitsu-challenge.a.example.com",
+      value: challengeValue("k1", W, "a.example.com"),
+    });
+    expect(records[1].value).toBe(challengeValue("k1", W, "example.com"));
+  });
+
+  it("is empty without a key", () => {
+    expect(challengeRecords(W, "a.example.com", [])).toEqual([]);
+  });
+});
+
+describe("settings", () => {
+  it("is off by default and for any unknown value", () => {
+    expect(verificationMode()).toBe("off");
+    expect(verificationActive()).toBe(false);
+    vi.stubEnv("DOMAIN_VERIFICATION", "banana");
+    expect(verificationMode()).toBe("off");
+  });
+
+  it("observe is on, and enforce behaves as observe until it is implemented", () => {
+    vi.stubEnv("DOMAIN_VERIFICATION", " Observe ");
+    expect(verificationMode()).toBe("observe");
+    expect(verificationActive()).toBe(true);
+    vi.stubEnv("DOMAIN_VERIFICATION", "enforce");
+    expect(verificationMode()).toBe("observe");
+  });
+
+  it("reads the keys as a trimmed list without empty entries", () => {
+    expect(verificationKeys()).toEqual([]);
+    vi.stubEnv("DOMAIN_VERIFICATION_KEYS", " a , ,b,");
+    expect(verificationKeys()).toEqual(["a", "b"]);
+  });
+});
+
+describe("allowVerifyAttempt", () => {
+  it("allows 20 attempts a minute per workspace, then refuses, and recovers", () => {
+    const ws = `limit-${Math.random()}`;
+    for (let i = 0; i < 20; i++) expect(allowVerifyAttempt(ws, 1_000 + i)).toBe(true);
+    expect(allowVerifyAttempt(ws, 1_030)).toBe(false);
+    expect(allowVerifyAttempt(`other-${ws}`, 1_030)).toBe(true);
+    expect(allowVerifyAttempt(ws, 1_000 + 60_001)).toBe(true);
+  });
+});
