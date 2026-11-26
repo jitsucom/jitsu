@@ -1,0 +1,182 @@
+import type { PrismaClient } from "@prisma/client";
+import { candidateNames, normalizeName } from "./domain-verification";
+
+/**
+ * JITSU-304 phase 1: grandfather every claim that exists today.
+ *
+ * Before enforcement can be switched on, each name that a live workspace already uses must be recorded as `grandfathered`, or its
+ * traffic would stop at the moment of the switch. This reads the live claims (stream `domains` and `domain` objects of workspaces
+ * that are not deleted) and writes one `grandfathered` row per name. It decides nothing about who OWNS a name: where two workspaces
+ * claim the same name, or a different workspace already holds it as verified or grandfathered, nobody is grandfathered and the name
+ * is listed, to be settled by the people involved (design section 4, "conflicts are listed, not resolved").
+ *
+ * Safe to run repeatedly. Run it again right before enforcement is switched on: a claim written after the first run is only
+ * `pending` and would otherwise be withheld at that moment. Rollback: `delete from "DomainClaim" where status = 'grandfathered'`.
+ */
+
+type Claim = { domain: string; workspaceId: string };
+
+export type BackfillReport = {
+  dryRun: boolean;
+  counts: { claims: number; names: number; workspaces: number };
+  /** Rows written (or, in a dry run, that would be written). `was` is the state before: no row or a pending one. */
+  grandfathered: Array<Claim & { was: "none" | "pending" }>;
+  alreadyGrandfathered: Claim[];
+  alreadyVerified: Claim[];
+  /** Exact-name conflicts: the workspaces that were NOT grandfathered, and the workspace that already holds the name, if any. */
+  conflicts: Array<{ domain: string; workspaceIds: string[]; heldBy: string | null }>;
+  /** A name and a name under it claimed by different workspaces. Informational: each is proven separately under enforcement. */
+  overlaps: Array<{ parent: Claim; child: Claim }>;
+  skipped: Array<Claim & { reason: string }>;
+  /** Another workspace was recorded as the owner between the check and the write; nothing was written for these. */
+  raced: Claim[];
+};
+
+const byClaim = (a: Claim, b: Claim) => a.domain.localeCompare(b.domain) || a.workspaceId.localeCompare(b.workspaceId);
+
+function namesOf(type: string, config: unknown): string[] {
+  const c = (config ?? {}) as { domains?: unknown; name?: unknown };
+  if (type === "stream") {
+    return Array.isArray(c.domains) ? c.domains.filter((d): d is string => typeof d === "string") : [];
+  }
+  return typeof c.name === "string" ? [c.name] : [];
+}
+
+export async function backfillGrandfathered(
+  prisma: PrismaClient,
+  opts: { dryRun?: boolean; now?: Date } = {}
+): Promise<BackfillReport> {
+  const dryRun = opts.dryRun ?? true;
+  const now = opts.now ?? new Date();
+
+  const objects = await prisma.configurationObject.findMany({
+    where: { deleted: false, type: { in: ["stream", "domain"] }, workspace: { deleted: false } },
+    select: { workspaceId: true, type: true, config: true },
+  });
+  // name -> the workspaces that use it
+  const claimants = new Map<string, Set<string>>();
+  const skipped = new Map<string, Claim & { reason: string }>();
+  let claimCount = 0;
+  const workspaces = new Set<string>();
+  for (const o of objects) {
+    for (const raw of namesOf(o.type, o.config)) {
+      claimCount++;
+      workspaces.add(o.workspaceId);
+      const domain = normalizeName(raw);
+      if (candidateNames(domain).length === 0) {
+        skipped.set(`${o.workspaceId}|${domain}`, {
+          domain,
+          workspaceId: o.workspaceId,
+          reason: "not a name that can be verified",
+        });
+        continue;
+      }
+      if (!claimants.has(domain)) {
+        claimants.set(domain, new Set());
+      }
+      claimants.get(domain)!.add(o.workspaceId);
+    }
+  }
+
+  const existing = await prisma.domainClaim.findMany({ where: { domain: { in: [...claimants.keys()] } } });
+  const rowOf = new Map(existing.map(r => [`${r.workspaceId}|${r.domain}`, r]));
+  const holderOf = new Map<string, string>();
+  for (const r of existing) {
+    if ((r.status === "verified" || r.status === "grandfathered") && !holderOf.has(r.domain)) {
+      holderOf.set(r.domain, r.workspaceId);
+    }
+  }
+
+  const report: BackfillReport = {
+    dryRun,
+    counts: { claims: claimCount, names: 0, workspaces: workspaces.size },
+    grandfathered: [],
+    alreadyGrandfathered: [],
+    alreadyVerified: [],
+    conflicts: [],
+    overlaps: [],
+    skipped: [...skipped.values()].sort(byClaim),
+    raced: [],
+  };
+  const allNames = new Set<string>([...claimants.keys(), ...[...skipped.values()].map(s => s.domain)]);
+  report.counts.names = allNames.size;
+
+  const toWrite: Array<Claim & { was: "none" | "pending" }> = [];
+  for (const [domain, ws] of claimants) {
+    const holder = holderOf.get(domain);
+    const idsLeft: string[] = [];
+    for (const workspaceId of ws) {
+      const row = rowOf.get(`${workspaceId}|${domain}`);
+      if (row?.status === "grandfathered") {
+        report.alreadyGrandfathered.push({ domain, workspaceId });
+      } else if (row?.status === "verified") {
+        report.alreadyVerified.push({ domain, workspaceId });
+      } else {
+        idsLeft.push(workspaceId);
+      }
+    }
+    if (idsLeft.length === 0) {
+      continue;
+    }
+    // someone else holds the name, or several workspaces want it and nobody holds it yet: nobody is blessed
+    if ((holder && !idsLeft.every(id => id === holder)) || idsLeft.length > 1) {
+      report.conflicts.push({
+        domain,
+        workspaceIds: idsLeft.filter(id => id !== holder).sort(),
+        heldBy: holder ?? null,
+      });
+      continue;
+    }
+    const workspaceId = idsLeft[0];
+    toWrite.push({ domain, workspaceId, was: rowOf.get(`${workspaceId}|${domain}`) ? "pending" : "none" });
+  }
+
+  // a name and a name under it, claimed by different workspaces
+  for (const [child, childWs] of claimants) {
+    for (const parent of candidateNames(child).slice(1)) {
+      const parentWs = claimants.get(parent);
+      if (!parentWs) {
+        continue;
+      }
+      for (const pw of parentWs) {
+        for (const cw of childWs) {
+          if (pw !== cw) {
+            report.overlaps.push({
+              parent: { domain: parent, workspaceId: pw },
+              child: { domain: child, workspaceId: cw },
+            });
+          }
+        }
+      }
+    }
+  }
+
+  for (const w of toWrite) {
+    if (dryRun) {
+      report.grandfathered.push(w);
+      continue;
+    }
+    try {
+      await prisma.domainClaim.upsert({
+        where: { workspaceId_domain: { workspaceId: w.workspaceId, domain: w.domain } },
+        create: { workspaceId: w.workspaceId, domain: w.domain, status: "grandfathered", verifiedAt: now },
+        update: { status: "grandfathered", verifiedAt: now, verifiedVia: null, verifiedValue: null, lastError: null },
+      });
+      report.grandfathered.push(w);
+    } catch (e: any) {
+      // the partial unique index (prisma/domain-claim.sql): another workspace became the owner after the check above
+      if (e?.code !== "P2002") {
+        throw e;
+      }
+      report.raced.push({ domain: w.domain, workspaceId: w.workspaceId });
+    }
+  }
+
+  report.grandfathered.sort(byClaim);
+  report.alreadyGrandfathered.sort(byClaim);
+  report.alreadyVerified.sort(byClaim);
+  report.conflicts.sort((a, b) => a.domain.localeCompare(b.domain));
+  report.overlaps.sort((a, b) => byClaim(a.parent, b.parent) || byClaim(a.child, b.child));
+  report.raced.sort(byClaim);
+  return report;
+}
