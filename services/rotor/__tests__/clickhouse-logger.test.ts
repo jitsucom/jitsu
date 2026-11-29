@@ -10,7 +10,8 @@ let container: StartedTestContainer | undefined;
 let reader: ReturnType<typeof createClient> | undefined;
 
 beforeAll(async () => {
-  container = await new GenericContainer("clickhouse/clickhouse-server:25.4-alpine")
+  // ClickHouse 26.x reproduces the DateTime64 regression with numeric timestamps.
+  container = await new GenericContainer("clickhouse/clickhouse-server:26.9.41.4-alpine")
     .withExposedPorts(8123)
     .withEnvironment({ CLICKHOUSE_SKIP_USER_SETUP: "1" })
     .withWaitStrategy(Wait.forHttp("/ping", 8123).forStatusCode(200))
