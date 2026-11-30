@@ -24,6 +24,10 @@ export interface OAuthHandlersDeps {
 const RegisterBody = z.object({
   client_name: z.string().min(1).max(200),
   redirect_uris: z.array(z.string().url()).min(1).max(10),
+  // RFC 7591. Only the exact value "none" (a public client) changes anything. Any other value, including the RFC default
+  // "client_secret_basic" that some clients send, is answered as before with a client_secret_post secret, so it must not be
+  // rejected here.
+  token_endpoint_auth_method: z.string().optional(),
 });
 
 const ApproveBody = z.object({
@@ -63,14 +67,14 @@ const TokenBodyAuthCode = z.object({
   redirect_uri: z.string().url(),
   code_verifier: z.string().min(43).max(128), // PKCE spec range
   client_id: z.string(),
-  client_secret: z.string(),
+  client_secret: z.string().optional(), // absent for a public client; verifyCredentials refuses a confidential one without it
 });
 
 const TokenBodyRefresh = z.object({
   grant_type: z.literal("refresh_token"),
   refresh_token: z.string(), // "<tokenId>:<secret>" format
   client_id: z.string(),
-  client_secret: z.string(),
+  client_secret: z.string().optional(), // see above
 });
 
 const TokenBody = z.discriminatedUnion("grant_type", [TokenBodyAuthCode, TokenBodyRefresh]);
@@ -110,7 +114,7 @@ export class OAuthHandlers {
       response_types_supported: ["code"],
       grant_types_supported: ["authorization_code", "refresh_token"],
       code_challenge_methods_supported: ["S256"],
-      token_endpoint_auth_methods_supported: ["client_secret_post"],
+      token_endpoint_auth_methods_supported: ["client_secret_post", "none"],
       scopes_supported: [],
     });
   };
@@ -159,21 +163,22 @@ export class OAuthHandlers {
       }
     }
     try {
-      const c = await this.clients.register(parsed.data.client_name, parsed.data.redirect_uris);
+      const authMethod = parsed.data.token_endpoint_auth_method === "none" ? "none" : "client_secret_post";
+      const c = await this.clients.register(parsed.data.client_name, parsed.data.redirect_uris, authMethod);
       // RFC 7591 response shape.
       res.status(201).json({
         client_id: c.clientId,
-        client_secret: c.clientSecret,
         // RFC 7591 §3.2.1: client_secret_expires_at is REQUIRED whenever a
         // client_secret is issued, and 0 means "never expires" (ours don't).
         // Omitting it makes strict clients (openid-client, used by Smithery)
         // reject the whole registration with
         // `"client_secret_expires_at" property must be a number`.
+        // A public client (token_endpoint_auth_method "none") gets neither field.
+        ...(c.clientSecret === undefined ? {} : { client_secret: c.clientSecret, client_secret_expires_at: 0 }),
         client_id_issued_at: Math.floor(c.createdAt.getTime() / 1000),
-        client_secret_expires_at: 0,
         client_name: c.name,
         redirect_uris: c.redirectUris,
-        token_endpoint_auth_method: "client_secret_post",
+        token_endpoint_auth_method: c.authMethod,
         grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
       });
