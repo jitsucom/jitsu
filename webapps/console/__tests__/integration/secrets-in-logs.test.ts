@@ -178,6 +178,16 @@ describe("a token that is not a JWT", () => {
 });
 
 describe("a database query that fails", () => {
+  const VALUE = "PARAMETER-secret-VALUE-9";
+  const failWith = (values: unknown[]) =>
+    db
+      .pgHelper()
+      .streamQuery("select $1::int as n", values as any, async () => false)
+      .then(
+        () => undefined,
+        (e: any) => e
+      );
+
   it("logs the query but none of its parameter values", async () => {
     await expect(
       db.pgHelper().streamQuery("select $1::int as n", ["PARAMETER-secret-VALUE-9"], async () => false)
@@ -189,6 +199,55 @@ describe("a database query that fails", () => {
     expect(line).toMatch(/1 param/i);
     // what went wrong stays visible without the value: the SQLSTATE of the failure
     expect(line).toContain("22P02");
+  });
+
+  it("throws a plain error that neither quotes the parameter nor carries the original as a cause", async () => {
+    // Postgres's own message for this failure is `invalid input syntax for type integer: "<value>"`. The error that leaves
+    // streamQuery is logged by the API layer and returned in a 500 body, so it must not hold it.
+    const err = await failWith([VALUE]);
+    expect(err).toBeInstanceOf(Error);
+    expect(err.message).toBe("Error executing the query. See query in logs");
+    expect(err.cause).toBeUndefined();
+    expect(`${err.message}\n${err.stack}`).not.toContain(VALUE);
+  });
+
+  it("logs what kind of failure it was, with the stack frames but not the Postgres message", async () => {
+    await failWith([VALUE]);
+    const line = recorded.lines.find(l => /Error executing query/.test(l))!;
+    expect(line).toContain('"code":"22P02"');
+    expect(line).toContain('"name":"error"');
+    expect(line).toMatch(/"stack":"\s+at /);
+    expect(line).not.toContain("invalid input syntax");
+    expectNoneOf(VALUE);
+  });
+
+  it("does not log or return the message of an error thrown by the row handler either", async () => {
+    const HANDLER_VALUE = "HANDLER-secret-VALUE-3";
+    const err: any = await db
+      .pgHelper()
+      .streamQuery("select 1 as n", [], async () => {
+        throw new Error(`handler failed for ${HANDLER_VALUE}`);
+      })
+      .then(
+        () => undefined,
+        (e: any) => e
+      );
+    expect(err.message).toBe("Error executing the query. See query in logs");
+    expect(`${err.message}\n${err.stack}`).not.toContain(HANDLER_VALUE);
+    expectNoneOf(HANDLER_VALUE);
+  });
+
+  it("does not let through a value that is shaped like a stack frame", async () => {
+    // the message holds a line that looks like a frame; the log keeps only frames, so cutting the message out first is what
+    // keeps this value out of it
+    const FRAME_VALUE = "FRAME-SHAPED-secret-VALUE-4";
+    await db
+      .pgHelper()
+      .streamQuery("select 1 as n", [], async () => {
+        throw new Error(`bad value\n    at ${FRAME_VALUE} (file.ts:1:1)`);
+      })
+      .catch(() => undefined);
+    expectNoneOf(FRAME_VALUE);
   });
 });
 

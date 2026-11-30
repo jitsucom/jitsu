@@ -1,6 +1,6 @@
 import { Pool, PoolClient } from "pg";
 import Cursor from "pg-cursor";
-import { getLog, getSingleton, hideSensitiveInfo, namedParameters, newError, requireDefined, stopwatch } from "juava";
+import { getLog, getSingleton, hideSensitiveInfo, namedParameters, requireDefined, stopwatch } from "juava";
 import { getServerEnv } from "../serverEnv";
 import { ProfileBuilder } from "@jitsu/core-functions-lib";
 
@@ -48,18 +48,36 @@ type PgHelper = {
 };
 
 /**
- * The fields of a database error that say what went wrong without quoting a value. The error's own message and detail are left
- * out on purpose: Postgres puts the offending value in them (`invalid input syntax for type integer: "…"`, `Key (…)=(…) already
- * exists`), and query parameters can be secrets or personal data.
+ * The stack frames of an error, without its message. Postgres puts the offending value in an error's message
+ * (`invalid input syntax for type integer: "…"`), and V8 repeats the message on the first line of `stack`, so logging `stack`
+ * as it is would log the value. Every occurrence of the message is cut out first (a value can itself contain a line that looks
+ * like a frame), then only the `at …` lines are kept.
+ */
+function stackFramesOnly(e: any): string | undefined {
+  if (typeof e?.stack !== "string") return undefined;
+  const withoutMessage = e.message ? e.stack.split(String(e.message)).join("") : e.stack;
+  return withoutMessage
+    .split("\n")
+    .filter((line: string) => /^\s+at /.test(line))
+    .join("\n");
+}
+
+/**
+ * What a failed query may log: the fields that say what went wrong without quoting a value, the error's name and its stack
+ * frames. The error's own message and detail are left out on purpose: Postgres puts the offending value in them
+ * (`Key (…)=(…) already exists`), and query parameters can be secrets or personal data. The same goes for an error thrown by
+ * the row handler, which runs inside the same `try`.
  */
 function safeDbErrorFields(e: any) {
   return {
+    name: e?.name,
     code: e?.code,
     severity: e?.severity,
     constraint: e?.constraint,
     table: e?.table,
     column: e?.column,
     position: e?.position,
+    stack: stackFramesOnly(e),
   };
 }
 
@@ -157,7 +175,9 @@ const pgHelper: PgHelper = {
           `Error executing query: \n${processedQuery}\n with ${processedParams.length} parameter(s) (values are not logged)`,
           safeDbErrorFields(e)
         );
-      throw newError("Error executing the query. See query in logs", e);
+      // A plain error, with neither the Postgres message (it quotes the value) nor the original as a cause (the logger prints a
+      // cause's stack, and the first line of that is the message). It reaches the API layer, which logs it and returns it.
+      throw new Error("Error executing the query. See query in logs");
     } finally {
       if (cursor) {
         await cursor.close(() => {
