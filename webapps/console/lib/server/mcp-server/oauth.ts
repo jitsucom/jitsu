@@ -1,6 +1,7 @@
 import * as crypto from "node:crypto";
 import type { NextApiRequest, NextApiResponse } from "next";
-import type { OAuthClient, Prisma, PrismaClient } from "@prisma/client";
+import { Prisma } from "@prisma/client";
+import type { OAuthClient, PrismaClient } from "@prisma/client";
 import { checkHash, createHash, hint, randomId } from "juava";
 import { z } from "zod";
 import { getServerLog } from "../log";
@@ -320,11 +321,16 @@ export class OAuthHandlers {
         where: { oauthClientId: client.id, userId: codePayload.userId },
         select: { id: true },
       });
-      if (prior.length) {
+      // Lock order of every path that rotates or deletes a grant: the refresh row first, then its access tokens.
+      const lockedPrior = await this.lockRefreshRows(
+        tx,
+        prior.map(t => t.id)
+      );
+      if (lockedPrior.length) {
         await tx.oAuthAccessToken.deleteMany({
-          where: { refreshTokenId: { in: prior.map(t => t.id) } },
+          where: { refreshTokenId: { in: lockedPrior } },
         });
-        await tx.userApiToken.deleteMany({ where: { id: { in: prior.map(t => t.id) } } });
+        await tx.userApiToken.deleteMany({ where: { id: { in: lockedPrior } } });
       }
       return this.createTokenPair(tx, client, codePayload.userId, codePayload.readOnly === true);
     });
@@ -419,13 +425,25 @@ export class OAuthHandlers {
     return !!match && Date.now() - match.at > REPLACED_REFRESH_LEEWAY_MS;
   }
 
+  // Locks refresh rows (in id order, so two transactions that lock several of them cannot wait on each other) and returns
+  // the ids that still exist. Every path that rotates or deletes a grant takes this lock first and touches the access tokens
+  // only afterwards; a path that deleted the access tokens first could wait for a row another one held while holding rows
+  // that one needed, and Postgres would abort one of them with a deadlock.
+  private async lockRefreshRows(tx: Prisma.TransactionClient, ids: string[]): Promise<string[]> {
+    if (!ids.length) return [];
+    const rows = await tx.$queryRaw<{ id: string }[]>(
+      Prisma.sql`SELECT id FROM "UserApiToken" WHERE id IN (${Prisma.join(ids)}) ORDER BY id FOR UPDATE`
+    );
+    return rows.map(r => r.id);
+  }
+
   // Removes the refresh token and its access tokens: the client has to go through the consent screen again.
   private async revokeGrant(refreshId: string): Promise<void> {
     await this.deps.prisma.$transaction(async tx => {
       // Lock the refresh row first, the same row lock a rotation takes with its update, so a revocation and a rotation of
       // this token run one after the other. Without it the delete below can miss an access token that a concurrent rotation
       // inserts after the delete's snapshot, and deleting the refresh row then fails on the foreign key.
-      await tx.$queryRaw`SELECT id FROM "UserApiToken" WHERE id = ${refreshId} FOR UPDATE`;
+      await this.lockRefreshRows(tx, [refreshId]);
       await tx.oAuthAccessToken.deleteMany({ where: { refreshTokenId: refreshId } });
       await tx.userApiToken.deleteMany({ where: { id: refreshId } });
       await tx.kvStoreEntry.deleteMany({ where: { key: REPLACED_REFRESH_PREFIX + refreshId } });
@@ -478,6 +496,9 @@ export class OAuthHandlers {
       });
       if (!token) return;
       if (token.oauthClientId) {
+        // Same lock order as every other path that deletes or rotates a grant: the refresh row first. If a revocation or an
+        // exchange removed the row while this waited for the lock, there is nothing left to delete.
+        if (!(await this.lockRefreshRows(tx, [token.id])).length) return;
         // Order matters: access tokens FK → UserApiToken; UserApiToken FK → OAuthClient.
         await tx.oAuthAccessToken.deleteMany({ where: { refreshTokenId: token.id } });
         await tx.userApiToken.delete({ where: { id: token.id } });

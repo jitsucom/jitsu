@@ -66,8 +66,8 @@ async function register(handlers: OAuthHandlers, extra: Record<string, unknown> 
 }
 
 // Registers a client, approves it as a signed-in user and returns the authorization code with its PKCE verifier.
-async function approveCode(handlers: OAuthHandlers, clientId: string) {
-  const { user } = await seedWorkspace();
+async function approveCode(handlers: OAuthHandlers, clientId: string, asUser?: any) {
+  const user = asUser ?? (await seedWorkspace()).user;
   session.user = { ...user, authType: "next-auth" };
   const verifier = randomId({ digits: 64, strongRandom: true });
   const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
@@ -84,7 +84,7 @@ async function approveCode(handlers: OAuthHandlers, clientId: string) {
   );
   expect(approved.statusCode).toBe(200);
   const code = new URL(approved.body.redirect_to).searchParams.get("code")!;
-  return { code, verifier };
+  return { code, verifier, user };
 }
 
 async function exchange(handlers: OAuthHandlers, body: Record<string, unknown>) {
@@ -269,7 +269,7 @@ function advanceClock(ms: number) {
 
 async function connect(handlers: OAuthHandlers, extra: Record<string, unknown>) {
   const reg = (await register(handlers, extra)).body;
-  const { code, verifier } = await approveCode(handlers, reg.client_id);
+  const { code, verifier, user } = await approveCode(handlers, reg.client_id);
   const tokens = await exchange(handlers, {
     code,
     code_verifier: verifier,
@@ -277,7 +277,7 @@ async function connect(handlers: OAuthHandlers, extra: Record<string, unknown>) 
     ...(reg.client_secret ? { client_secret: reg.client_secret } : {}),
   });
   expect(tokens.statusCode).toBe(200);
-  return { reg, tokens: tokens.body as { access_token: string; refresh_token: string } };
+  return { reg, user, tokens: tokens.body as { access_token: string; refresh_token: string } };
 }
 
 async function refresh(handlers: OAuthHandlers, reg: any, refreshToken: string) {
@@ -613,5 +613,107 @@ describe("replay history and revocation under concurrency", () => {
     expect(done.body.error_description).toMatch(/revoked/);
     expect(await tokenRow(t1.body.refresh_token)).toBeNull();
     expect(await deps().prisma.oAuthAccessToken.count({ where: { refreshTokenId: id } })).toBe(0);
+  });
+});
+
+// ─── Review round 3 (PR 1678): one lock order for every path that rotates or deletes a grant ───
+
+describe("a grant is locked refresh row first on every path", () => {
+  const rowId = (refreshToken: string) => refreshToken.split(":")[0];
+
+  // A revocation in flight: it holds the refresh row and goes on to delete the access tokens and the row once released,
+  // which is what revokeGrant does. Any other path that took the access tokens first would end up waiting for this one
+  // while this one waits for it, and Postgres would abort one of them with a deadlock.
+  function revocationInFlight(id: string) {
+    let release!: () => void;
+    const gate = new Promise<void>(r => (release = r));
+    let locked!: () => void;
+    const isLocked = new Promise<void>(r => (locked = r));
+    const done = deps().prisma.$transaction(
+      async tx => {
+        await tx.$queryRaw`SELECT id FROM "UserApiToken" WHERE id = ${id} FOR UPDATE`;
+        locked();
+        await gate;
+        await tx.oAuthAccessToken.deleteMany({ where: { refreshTokenId: id } });
+        await tx.userApiToken.deleteMany({ where: { id } });
+      },
+      { timeout: 60_000 }
+    );
+    return { isLocked, release, done };
+  }
+
+  const stillWaiting = (p: Promise<unknown>) =>
+    Promise.race([
+      p.then(
+        () => "finished",
+        () => "failed"
+      ),
+      new Promise(resolve => setTimeout(() => resolve("waiting"), 700)),
+    ]);
+
+  it("a code exchange that replaces a grant waits for a revocation of it and does not deadlock with it", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens, user } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const id = rowId(tokens.refresh_token);
+    const second = await approveCode(handlers, reg.client_id, user); // the same user authorizes again: replaces the grant
+    const revocation = revocationInFlight(id);
+    await revocation.isLocked;
+    const exchanged = exchange(handlers, {
+      code: second.code,
+      code_verifier: second.verifier,
+      client_id: reg.client_id,
+    });
+    expect(await stillWaiting(exchanged)).toBe("waiting");
+    revocation.release();
+    await revocation.done; // with the old order Postgres aborts one of the two here
+    const res = await exchanged;
+    expect(res.statusCode).toBe(200);
+    expect(await tokenRow(tokens.refresh_token)).toBeNull();
+    expect((await refresh(handlers, reg, res.body.refresh_token)).statusCode).toBe(200);
+  });
+
+  it("deleting the key by hand waits for a revocation of it, does not deadlock, and does not fail on a row that is gone", async () => {
+    const handlers = newHandlers();
+    const { tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const id = rowId(tokens.refresh_token);
+    const oauth = new OAuthHandlers({
+      prisma: deps().prisma,
+      kv: memoryKv(),
+      accessTokenTtlSec: 3600,
+      refreshTokenTtlDays: 30,
+    });
+    const revocation = revocationInFlight(id);
+    await revocation.isLocked;
+    const deleting = oauth.deleteUserApiTokenWithMcpCascade(id);
+    expect(await stillWaiting(deleting)).toBe("waiting");
+    revocation.release();
+    await revocation.done;
+    await expect(deleting).resolves.toBeUndefined();
+    expect(await tokenRow(tokens.refresh_token)).toBeNull();
+  });
+
+  it("a second authorization by the same user still replaces the first grant (one grant per user and client)", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens, user } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const second = await approveCode(handlers, reg.client_id, user);
+    const res = await exchange(handlers, {
+      code: second.code,
+      code_verifier: second.verifier,
+      client_id: reg.client_id,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(await tokenRow(tokens.refresh_token)).toBeNull();
+    expect((await refresh(handlers, reg, tokens.refresh_token)).statusCode).toBe(400);
+    expect((await refresh(handlers, reg, res.body.refresh_token)).statusCode).toBe(200);
+  });
+
+  it("deleting the key by hand still removes the grant, its access tokens and the client that is left unused", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const id = rowId(tokens.refresh_token);
+    await handlers.deleteUserApiTokenWithMcpCascade(id);
+    expect(await tokenRow(tokens.refresh_token)).toBeNull();
+    expect(await deps().prisma.oAuthAccessToken.count({ where: { refreshTokenId: id } })).toBe(0);
+    expect(await deps().prisma.oAuthClient.findUnique({ where: { id: reg.client_id } })).toBeNull();
   });
 });
