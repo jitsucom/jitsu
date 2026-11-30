@@ -16,8 +16,11 @@ const log = getServerLog("oauth");
 
 // Refresh-token replay detection for public clients (RFC 9700 §4.14.2). A public client's refresh token is its only
 // credential, so a token that was already rotated away and then shows up again means it was copied. The hashes of the last
-// few replaced tokens are kept in the KV (no schema change) for as long as a refresh token can live; presenting one of
-// them revokes the whole grant, so a thief who refreshed first is cut off as soon as the real client tries to refresh.
+// few replaced tokens are kept in the `kv` table (no schema change) for as long as a refresh token can live; presenting one
+// of them revokes the whole grant, so a thief who refreshed first is cut off as soon as the real client tries to refresh.
+// The list is written INSIDE the rotation's transaction, after its compare-and-swap won, so it can never be lost or kept by a
+// rotation that did not happen: the row lock taken by that update serializes every rotation of one token. It is read and
+// written with Prisma directly (same table the KV store uses) because the KV object cannot join a transaction.
 // A replaced token shown again within this many ms of its replacement is the ordinary case of a client that sent two refreshes
 // at once (the loser is told "already rotated, retry"), not a theft, so it is refused without revoking anything.
 const REPLACED_REFRESH_PREFIX = "oauth:refresh-replaced:";
@@ -360,8 +363,7 @@ export class OAuthHandlers {
       return jsonError(res, 400, "invalid_grant", "refresh token secret mismatch");
     }
 
-    // Recorded BEFORE the rotation, so a failure here stops the refresh and never leaves a rotated token unrecorded.
-    if (isPublicClient(client)) await this.rememberReplacedRefreshHash(refresh.id, refresh.hash);
+    const trackReplays = isPublicClient(client);
 
     // Rotation: replace the secret on the same row (id stays so /user UI is
     // stable). CAS on the current hash prevents two concurrent rotations both
@@ -374,6 +376,20 @@ export class OAuthHandlers {
         data: { hash: createHash(newRefreshSecret), expiresAt: newExpiresAt, lastUsed: new Date() },
       });
       if (rotated.count === 0) return null; // concurrent rotation already consumed this token
+      if (trackReplays) {
+        // The update above holds the row lock, so no other rotation of this token can write the list until this commits.
+        const before = await this.readReplaced(tx, refresh.id);
+        const replaced = [{ hash: refresh.hash, at: Date.now() }, ...before.filter(r => r.hash !== refresh.hash)].slice(
+          0,
+          REPLACED_REFRESH_KEEP
+        );
+        const key = REPLACED_REFRESH_PREFIX + refresh.id;
+        await tx.kvStoreEntry.upsert({
+          where: { key },
+          create: { key, value: { replaced } as never, expiresAt: newExpiresAt },
+          update: { value: { replaced } as never, expiresAt: newExpiresAt },
+        });
+      }
       await tx.oAuthAccessToken.deleteMany({ where: { refreshTokenId: refresh.id } });
       const accessSecret = randomId({ digits: 48, strongRandom: true });
       const accessExpires = new Date(Date.now() + this.deps.accessTokenTtlSec * 1000);
@@ -391,30 +407,29 @@ export class OAuthHandlers {
     res.status(200).json(issued);
   }
 
-  private async rememberReplacedRefreshHash(refreshId: string, hash: string): Promise<void> {
-    const key = REPLACED_REFRESH_PREFIX + refreshId;
-    const before = (await this.deps.kv.get<{ replaced: ReplacedRefresh[] }>(key))?.replaced ?? [];
-    await this.deps.kv.set(
-      key,
-      { replaced: [{ hash, at: Date.now() }, ...before.filter(r => r.hash !== hash)].slice(0, REPLACED_REFRESH_KEEP) },
-      { ttlMs: this.deps.refreshTokenTtlDays * 86400 * 1000 }
-    );
+  private async readReplaced(db: Prisma.TransactionClient, refreshId: string): Promise<ReplacedRefresh[]> {
+    const row = await db.kvStoreEntry.findUnique({ where: { key: REPLACED_REFRESH_PREFIX + refreshId } });
+    if (!row || (row.expiresAt && row.expiresAt.getTime() <= Date.now())) return [];
+    return (row.value as { replaced?: ReplacedRefresh[] } | null)?.replaced ?? [];
   }
 
   // True when the secret is one that was issued, has been rotated away, and is shown again after the leeway.
   private async isReplacedRefreshSecret(refreshId: string, secret: string): Promise<boolean> {
-    const record = await this.deps.kv.get<{ replaced: ReplacedRefresh[] }>(REPLACED_REFRESH_PREFIX + refreshId);
-    const match = record?.replaced?.find(r => checkHash(r.hash, secret));
+    const match = (await this.readReplaced(this.deps.prisma, refreshId)).find(r => checkHash(r.hash, secret));
     return !!match && Date.now() - match.at > REPLACED_REFRESH_LEEWAY_MS;
   }
 
   // Removes the refresh token and its access tokens: the client has to go through the consent screen again.
   private async revokeGrant(refreshId: string): Promise<void> {
-    await this.deps.prisma.$transaction([
-      this.deps.prisma.oAuthAccessToken.deleteMany({ where: { refreshTokenId: refreshId } }),
-      this.deps.prisma.userApiToken.deleteMany({ where: { id: refreshId } }),
-    ]);
-    await this.deps.kv.del(REPLACED_REFRESH_PREFIX + refreshId);
+    await this.deps.prisma.$transaction(async tx => {
+      // Lock the refresh row first, the same row lock a rotation takes with its update, so a revocation and a rotation of
+      // this token run one after the other. Without it the delete below can miss an access token that a concurrent rotation
+      // inserts after the delete's snapshot, and deleting the refresh row then fails on the foreign key.
+      await tx.$queryRaw`SELECT id FROM "UserApiToken" WHERE id = ${refreshId} FOR UPDATE`;
+      await tx.oAuthAccessToken.deleteMany({ where: { refreshTokenId: refreshId } });
+      await tx.userApiToken.deleteMany({ where: { id: refreshId } });
+      await tx.kvStoreEntry.deleteMany({ where: { key: REPLACED_REFRESH_PREFIX + refreshId } });
+    });
   }
 
   // Shared between fresh authorize and (in theory) future grant types.

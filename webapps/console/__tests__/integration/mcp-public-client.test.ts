@@ -400,6 +400,12 @@ describe("refresh-token replay on a public client", () => {
     expect(
       await deps().prisma.oAuthAccessToken.count({ where: { refreshTokenId: tokens.refresh_token.split(":")[0] } })
     ).toBe(0);
+    // and the replay history of the revoked grant is cleaned up too, so no row is left in the kv table
+    expect(
+      await deps().prisma.kvStoreEntry.findUnique({
+        where: { key: "oauth:refresh-replaced:" + tokens.refresh_token.split(":")[0] },
+      })
+    ).toBeNull();
   });
 
   it("is detected several rotations later (the last 5 replaced tokens are remembered)", async () => {
@@ -466,8 +472,8 @@ describe("refresh-token replay on a public client", () => {
   });
 });
 
-// The tests above use an in-memory KV. Production uses the Postgres-backed one, so the behaviour both fixes rely on (a read that
-// does not consume, an atomic consume, a stored list with a TTL) is checked against that too.
+// The tests above use an in-memory KV for the authorization codes. Production uses the Postgres-backed one, so what the code fix
+// relies on (a read that does not consume, an atomic consume) is checked against that too.
 describe("with the Postgres-backed KV that production uses", () => {
   const pgHandlers = () => newHandlers(new PgKvStore(deps().prisma));
 
@@ -494,18 +500,118 @@ describe("with the Postgres-backed KV that production uses", () => {
     const results = await Promise.all([exchange(handlers, body), exchange(handlers, body)]);
     expect(results.map(r => r.statusCode).sort()).toEqual([200, 400]);
   });
+});
 
-  it("a replayed refresh token revokes the grant; a replay inside the leeway does not", async () => {
-    const handlers = pgHandlers();
+// ─── Review round 2 (PR 1678): the history is written inside the rotation, and a revocation waits for a rotation in flight ───
+
+describe("replay history and revocation under concurrency", () => {
+  const historyKey = (refreshToken: string) => "oauth:refresh-replaced:" + refreshToken.split(":")[0];
+  const historyOf = async (refreshToken: string) =>
+    ((await deps().prisma.kvStoreEntry.findUnique({ where: { key: historyKey(refreshToken) } }))?.value as any)
+      ?.replaced as { hash: string; at: number }[] | undefined;
+
+  it("a rotation that fails after its compare-and-swap leaves no history behind and does not change the token", async () => {
+    const handlers = newHandlers();
     const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
-    const t1 = await refresh(handlers, reg, tokens.refresh_token);
-    expect(t1.statusCode).toBe(200);
-    const early = await refresh(handlers, reg, tokens.refresh_token);
-    expect(early.body.error_description).toMatch(/mismatch/);
-    expect(await tokenRow(t1.body.refresh_token)).not.toBeNull();
+    const before = await tokenRow(tokens.refresh_token);
+    // transactions of this handler fail when the new access token is created, which is after the update and the history write
+    const real = deps().prisma as any;
+    const failing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop !== "$transaction") return Reflect.get(target, prop, receiver);
+        return (fn: any, ...rest: any[]) =>
+          typeof fn !== "function"
+            ? target.$transaction(fn, ...rest)
+            : target.$transaction(
+                (tx: any) =>
+                  fn(
+                    new Proxy(tx, {
+                      get(t, p, r) {
+                        if (p !== "oAuthAccessToken") return Reflect.get(t, p, r);
+                        return new Proxy(t.oAuthAccessToken, {
+                          get(d, m, dr) {
+                            if (m === "create") return async () => Promise.reject(new Error("boom"));
+                            return Reflect.get(d, m, dr);
+                          },
+                        });
+                      },
+                    })
+                  ),
+                ...rest
+              );
+      },
+    });
+    const failingHandlers = new OAuthHandlers({
+      prisma: failing,
+      kv: memoryKv(),
+      accessTokenTtlSec: 3600,
+      refreshTokenTtlDays: 30,
+    });
+    await expect(refresh(failingHandlers, reg, tokens.refresh_token)).rejects.toThrow("boom");
+    expect((await tokenRow(tokens.refresh_token))!.hash).toBe(before!.hash);
+    expect(await historyOf(tokens.refresh_token)).toBeUndefined();
+    expect((await refresh(handlers, reg, tokens.refresh_token)).statusCode).toBe(200); // the token still works
+  });
+
+  it("two refreshes of one token sent at once: one wins, the history lists the token once, and replaying it is caught", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const [a, b] = await Promise.all([
+      refresh(handlers, reg, tokens.refresh_token),
+      refresh(handlers, reg, tokens.refresh_token),
+    ]);
+    expect([a.statusCode, b.statusCode].sort()).toEqual([200, 400]);
+    const winner = a.statusCode === 200 ? a : b;
+    const next = await refresh(handlers, reg, winner.body.refresh_token);
+    expect(next.statusCode).toBe(200);
+    const history = await historyOf(tokens.refresh_token);
+    expect(history).toHaveLength(2);
+    expect(new Set(history!.map(h => h.hash)).size).toBe(2);
     advanceClock(60_000);
-    const replay = await refresh(handlers, reg, tokens.refresh_token);
-    expect(replay.body.error_description).toMatch(/revoked/);
+    const replayOfSecond = await refresh(handlers, reg, winner.body.refresh_token);
+    expect(replayOfSecond.body.error_description).toMatch(/revoked/);
+  });
+
+  it("a revocation waits for a rotation in flight and then removes the access token that rotation inserted", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const id = tokens.refresh_token.split(":")[0];
+    const t1 = await refresh(handlers, reg, tokens.refresh_token); // tokens.refresh_token is now a replaced token
+    expect(t1.statusCode).toBe(200);
+    advanceClock(60_000); // past the leeway
+
+    let release!: () => void;
+    const gate = new Promise<void>(r => (release = r));
+    let locked!: () => void;
+    const isLocked = new Promise<void>(r => (locked = r));
+    // a rotation in flight: it holds the refresh row (as the update of a rotation does) and inserts its access token later
+    const rotation = deps().prisma.$transaction(
+      async tx => {
+        await tx.userApiToken.update({ where: { id }, data: { lastUsed: new Date() } });
+        locked();
+        await gate;
+        await tx.oAuthAccessToken.create({
+          data: { hash: "late", expiresAt: new Date(Date.now() + 3_600_000), refreshTokenId: id },
+        });
+      },
+      { timeout: 60_000 }
+    );
+    await isLocked;
+    const replay = refresh(handlers, reg, tokens.refresh_token); // the replay that revokes the grant
+    const state = await Promise.race([
+      replay.then(
+        () => "finished",
+        () => "failed"
+      ),
+      new Promise(resolve => setTimeout(() => resolve("waiting"), 700)),
+    ]);
+    expect(state).toBe("waiting");
+    release();
+    await rotation;
+    const done = await replay;
+    expect(done.statusCode).toBe(400);
+    expect(done.body.error_description).toMatch(/revoked/);
     expect(await tokenRow(t1.body.refresh_token)).toBeNull();
+    expect(await deps().prisma.oAuthAccessToken.count({ where: { refreshTokenId: id } })).toBe(0);
   });
 });
