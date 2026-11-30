@@ -9,6 +9,10 @@ export const PUBLIC_CLIENT_MARKER = "public-client-no-secret";
 
 export type ClientAuthMethod = "client_secret_post" | "none";
 
+export function isPublicClient(client: { clientSecretHash: string }): boolean {
+  return client.clientSecretHash === PUBLIC_CLIENT_MARKER;
+}
+
 export type RegisteredClient = {
   clientId: string;
   clientSecret?: string; // plaintext — returned only at registration time, and never for a public client
@@ -66,7 +70,7 @@ export class OAuthClientsRepo {
   async verifyCredentials(clientId: string, clientSecret?: string) {
     const client = await this.findById(clientId);
     if (!client) return undefined;
-    if (client.clientSecretHash === PUBLIC_CLIENT_MARKER) return client;
+    if (isPublicClient(client)) return client;
     if (!clientSecret) return undefined;
     return checkHash(client.clientSecretHash, clientSecret) ? client : undefined;
   }

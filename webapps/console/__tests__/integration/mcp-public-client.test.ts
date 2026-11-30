@@ -1,9 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import crypto from "node:crypto";
 import { randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
 import { OAuthHandlers } from "../../lib/server/mcp-server/oauth";
 import { PUBLIC_CLIENT_MARKER } from "../../lib/server/mcp-server/clients";
+import { PgKvStore } from "../../lib/server/kv";
 
 // JITSU-207 item 3: a client that registers with token_endpoint_auth_method "none" is a public client. It gets no secret
 // and is accepted at the token endpoint on PKCE alone. Every other client keeps today's behaviour: a secret is issued
@@ -54,8 +55,8 @@ function makeRes() {
 const req = (body: any) => ({ method: "POST", headers: {}, socket: {}, query: {}, cookies: {}, body } as any);
 const redirect = "https://client.example/callback";
 
-function newHandlers() {
-  return new OAuthHandlers({ prisma: deps().prisma, kv: memoryKv(), accessTokenTtlSec: 3600, refreshTokenTtlDays: 30 });
+function newHandlers(kv: any = memoryKv()) {
+  return new OAuthHandlers({ prisma: deps().prisma, kv, accessTokenTtlSec: 3600, refreshTokenTtlDays: 30 });
 }
 
 async function register(handlers: OAuthHandlers, extra: Record<string, unknown> = {}) {
@@ -248,5 +249,263 @@ describe("a client that has a secret", () => {
       withSecret
     );
     expect(withSecret.statusCode).toBe(200);
+  });
+});
+
+// ─── Review round 1 (PR 1678): the code is not burned by a failed attempt, and a replayed refresh token is detected ───
+
+const realNow = Date.now.bind(Date);
+let clockOffsetMs = 0;
+afterEach(() => {
+  vi.restoreAllMocks();
+  clockOffsetMs = 0;
+});
+
+// Moves the clock forward by ms (added to what was already advanced) for everything in the process that reads Date.now().
+function advanceClock(ms: number) {
+  clockOffsetMs += ms;
+  vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffsetMs);
+}
+
+async function connect(handlers: OAuthHandlers, extra: Record<string, unknown>) {
+  const reg = (await register(handlers, extra)).body;
+  const { code, verifier } = await approveCode(handlers, reg.client_id);
+  const tokens = await exchange(handlers, {
+    code,
+    code_verifier: verifier,
+    client_id: reg.client_id,
+    ...(reg.client_secret ? { client_secret: reg.client_secret } : {}),
+  });
+  expect(tokens.statusCode).toBe(200);
+  return { reg, tokens: tokens.body as { access_token: string; refresh_token: string } };
+}
+
+async function refresh(handlers: OAuthHandlers, reg: any, refreshToken: string) {
+  const res = makeRes();
+  await handlers.token(
+    req({
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+      client_id: reg.client_id,
+      ...(reg.client_secret ? { client_secret: reg.client_secret } : {}),
+    }),
+    res
+  );
+  return res;
+}
+
+const tokenRow = (refreshToken: string) =>
+  deps().prisma.userApiToken.findUnique({ where: { id: refreshToken.split(":")[0] } });
+
+describe.each([
+  ["a public client", { token_endpoint_auth_method: "none" }],
+  ["a client that has a secret", {}],
+])("a failed code exchange does not burn the code (%s)", (_label, regExtra) => {
+  const secretOf = (reg: any) => (reg.client_secret ? { client_secret: reg.client_secret } : {});
+
+  it("wrong PKCE verifier", async () => {
+    const handlers = newHandlers();
+    const reg = (await register(handlers, regExtra)).body;
+    const { code, verifier } = await approveCode(handlers, reg.client_id);
+    const wrong = await exchange(handlers, {
+      code,
+      code_verifier: randomId({ digits: 64, strongRandom: true }),
+      client_id: reg.client_id,
+      ...secretOf(reg),
+    });
+    expect(wrong.statusCode).toBe(400);
+    expect(wrong.body.description ?? wrong.body.error_description).toMatch(/PKCE/);
+    const right = await exchange(handlers, {
+      code,
+      code_verifier: verifier,
+      client_id: reg.client_id,
+      ...secretOf(reg),
+    });
+    expect(right.statusCode).toBe(200);
+  });
+
+  it("wrong redirect_uri", async () => {
+    const handlers = newHandlers();
+    const reg = (await register(handlers, regExtra)).body;
+    const { code, verifier } = await approveCode(handlers, reg.client_id);
+    const wrong = await exchange(handlers, {
+      code,
+      code_verifier: verifier,
+      client_id: reg.client_id,
+      redirect_uri: "https://elsewhere.example/cb",
+      ...secretOf(reg),
+    });
+    expect(wrong.statusCode).toBe(400);
+    const right = await exchange(handlers, {
+      code,
+      code_verifier: verifier,
+      client_id: reg.client_id,
+      ...secretOf(reg),
+    });
+    expect(right.statusCode).toBe(200);
+  });
+
+  it("another client presenting the code", async () => {
+    const handlers = newHandlers();
+    const reg = (await register(handlers, regExtra)).body;
+    const other = (await register(handlers, { token_endpoint_auth_method: "none" })).body;
+    const { code, verifier } = await approveCode(handlers, reg.client_id);
+    const stolen = await exchange(handlers, { code, code_verifier: verifier, client_id: other.client_id });
+    expect(stolen.statusCode).toBe(400);
+    const right = await exchange(handlers, {
+      code,
+      code_verifier: verifier,
+      client_id: reg.client_id,
+      ...secretOf(reg),
+    });
+    expect(right.statusCode).toBe(200);
+  });
+
+  it("the code is still one-shot after a good exchange", async () => {
+    const handlers = newHandlers();
+    const reg = (await register(handlers, regExtra)).body;
+    const { code, verifier } = await approveCode(handlers, reg.client_id);
+    const body = { code, code_verifier: verifier, client_id: reg.client_id, ...secretOf(reg) };
+    expect((await exchange(handlers, body)).statusCode).toBe(200);
+    const again = await exchange(handlers, body);
+    expect(again.statusCode).toBe(400);
+    expect(again.body.error).toBe("invalid_grant");
+  });
+
+  it("of two concurrent good exchanges exactly one wins", async () => {
+    const handlers = newHandlers();
+    const reg = (await register(handlers, regExtra)).body;
+    const { code, verifier } = await approveCode(handlers, reg.client_id);
+    const body = { code, code_verifier: verifier, client_id: reg.client_id, ...secretOf(reg) };
+    const results = await Promise.all([exchange(handlers, body), exchange(handlers, body)]);
+    expect(results.map(r => r.statusCode).sort()).toEqual([200, 400]);
+  });
+});
+
+describe("refresh-token replay on a public client", () => {
+  it("a replaced token shown again after the leeway revokes the whole grant, including the newest token", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const t1 = await refresh(handlers, reg, tokens.refresh_token); // the thief (or the client) rotates first
+    expect(t1.statusCode).toBe(200);
+    advanceClock(60_000);
+    const replay = await refresh(handlers, reg, tokens.refresh_token); // the other holder of the old token arrives
+    expect(replay.statusCode).toBe(400);
+    expect(replay.body.error).toBe("invalid_grant");
+    expect(replay.body.error_description).toMatch(/revoked/);
+    // the newest token is dead too, and nothing of the grant is left in the database
+    expect(await tokenRow(t1.body.refresh_token)).toBeNull();
+    const after = await refresh(handlers, reg, t1.body.refresh_token);
+    expect(after.statusCode).toBe(400);
+    expect(
+      await deps().prisma.oAuthAccessToken.count({ where: { refreshTokenId: tokens.refresh_token.split(":")[0] } })
+    ).toBe(0);
+  });
+
+  it("is detected several rotations later (the last 5 replaced tokens are remembered)", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    let current = tokens.refresh_token;
+    for (let i = 0; i < 3; i++) {
+      advanceClock(60_000 * (i + 1));
+      const next = await refresh(handlers, reg, current);
+      expect(next.statusCode).toBe(200);
+      current = next.body.refresh_token;
+    }
+    advanceClock(60_000 * 10);
+    const replay = await refresh(handlers, reg, tokens.refresh_token);
+    expect(replay.body.error_description).toMatch(/revoked/);
+    expect(await tokenRow(current)).toBeNull();
+  });
+
+  it("within the leeway it is only a mismatch and nothing is revoked (two refreshes sent at once)", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const first = await refresh(handlers, reg, tokens.refresh_token);
+    expect(first.statusCode).toBe(200);
+    const second = await refresh(handlers, reg, tokens.refresh_token); // straight away
+    expect(second.statusCode).toBe(400);
+    expect(second.body.error_description).toMatch(/mismatch/);
+    expect(await tokenRow(first.body.refresh_token)).not.toBeNull();
+    expect((await refresh(handlers, reg, first.body.refresh_token)).statusCode).toBe(200);
+  });
+
+  it("a secret that was never issued is a mismatch and revokes nothing", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const guess = await refresh(handlers, reg, `${tokens.refresh_token.split(":")[0]}:${"x".repeat(48)}`);
+    expect(guess.statusCode).toBe(400);
+    expect(guess.body.error_description).toMatch(/mismatch/);
+    expect(await tokenRow(tokens.refresh_token)).not.toBeNull();
+    expect((await refresh(handlers, reg, tokens.refresh_token)).statusCode).toBe(200);
+  });
+
+  it("after a revocation the client can authorize again and gets a working grant", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    await refresh(handlers, reg, tokens.refresh_token);
+    advanceClock(60_000);
+    await refresh(handlers, reg, tokens.refresh_token); // replay: revoked
+    const { code, verifier } = await approveCode(handlers, reg.client_id);
+    const again = await exchange(handlers, { code, code_verifier: verifier, client_id: reg.client_id });
+    expect(again.statusCode).toBe(200);
+    expect((await refresh(handlers, reg, again.body.refresh_token)).statusCode).toBe(200);
+  });
+
+  it("a client that has a secret is not affected: a replayed token is a plain mismatch and nothing is revoked", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, {});
+    const t1 = await refresh(handlers, reg, tokens.refresh_token);
+    expect(t1.statusCode).toBe(200);
+    advanceClock(60_000);
+    const replay = await refresh(handlers, reg, tokens.refresh_token);
+    expect(replay.statusCode).toBe(400);
+    expect(replay.body.error_description).toMatch(/mismatch/);
+    expect(await tokenRow(t1.body.refresh_token)).not.toBeNull();
+    expect((await refresh(handlers, reg, t1.body.refresh_token)).statusCode).toBe(200);
+  });
+});
+
+// The tests above use an in-memory KV. Production uses the Postgres-backed one, so the behaviour both fixes rely on (a read that
+// does not consume, an atomic consume, a stored list with a TTL) is checked against that too.
+describe("with the Postgres-backed KV that production uses", () => {
+  const pgHandlers = () => newHandlers(new PgKvStore(deps().prisma));
+
+  it("a wrong PKCE verifier does not burn the code, and the code is then used up by the good exchange", async () => {
+    const handlers = pgHandlers();
+    const reg = (await register(handlers, { token_endpoint_auth_method: "none" })).body;
+    const { code, verifier } = await approveCode(handlers, reg.client_id);
+    const wrong = await exchange(handlers, {
+      code,
+      code_verifier: randomId({ digits: 64, strongRandom: true }),
+      client_id: reg.client_id,
+    });
+    expect(wrong.statusCode).toBe(400);
+    const body = { code, code_verifier: verifier, client_id: reg.client_id };
+    expect((await exchange(handlers, body)).statusCode).toBe(200);
+    expect((await exchange(handlers, body)).statusCode).toBe(400);
+  });
+
+  it("of two concurrent good exchanges exactly one wins", async () => {
+    const handlers = pgHandlers();
+    const reg = (await register(handlers, { token_endpoint_auth_method: "none" })).body;
+    const { code, verifier } = await approveCode(handlers, reg.client_id);
+    const body = { code, code_verifier: verifier, client_id: reg.client_id };
+    const results = await Promise.all([exchange(handlers, body), exchange(handlers, body)]);
+    expect(results.map(r => r.statusCode).sort()).toEqual([200, 400]);
+  });
+
+  it("a replayed refresh token revokes the grant; a replay inside the leeway does not", async () => {
+    const handlers = pgHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const t1 = await refresh(handlers, reg, tokens.refresh_token);
+    expect(t1.statusCode).toBe(200);
+    const early = await refresh(handlers, reg, tokens.refresh_token);
+    expect(early.body.error_description).toMatch(/mismatch/);
+    expect(await tokenRow(t1.body.refresh_token)).not.toBeNull();
+    advanceClock(60_000);
+    const replay = await refresh(handlers, reg, tokens.refresh_token);
+    expect(replay.body.error_description).toMatch(/revoked/);
+    expect(await tokenRow(t1.body.refresh_token)).toBeNull();
   });
 });

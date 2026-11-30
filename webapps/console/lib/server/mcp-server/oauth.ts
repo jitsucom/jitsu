@@ -9,10 +9,22 @@ import { getUser } from "../../api";
 import type { KvStore } from "../kv";
 import { getRateLimiter, setRateLimitHeaders } from "../rate-limit";
 import { getServerEnv } from "../serverEnv";
-import { OAuthClientsRepo } from "./clients";
+import { isPublicClient, OAuthClientsRepo } from "./clients";
 import { OAuthCodesRepo } from "./codes";
 
 const log = getServerLog("oauth");
+
+// Refresh-token replay detection for public clients (RFC 9700 §4.14.2). A public client's refresh token is its only
+// credential, so a token that was already rotated away and then shows up again means it was copied. The hashes of the last
+// few replaced tokens are kept in the KV (no schema change) for as long as a refresh token can live; presenting one of
+// them revokes the whole grant, so a thief who refreshed first is cut off as soon as the real client tries to refresh.
+// A replaced token shown again within this many ms of its replacement is the ordinary case of a client that sent two refreshes
+// at once (the loser is told "already rotated, retry"), not a theft, so it is refused without revoking anything.
+const REPLACED_REFRESH_PREFIX = "oauth:refresh-replaced:";
+const REPLACED_REFRESH_KEEP = 5;
+const REPLACED_REFRESH_LEEWAY_MS = 10_000;
+
+type ReplacedRefresh = { hash: string; at: number };
 
 export interface OAuthHandlersDeps {
   prisma: PrismaClient;
@@ -278,17 +290,23 @@ export class OAuthHandlers {
     const client = await this.clients.verifyCredentials(body.client_id, body.client_secret);
     if (!client) return jsonError(res, 401, "invalid_client");
 
-    const codePayload = await this.codes.consumeCode(body.code);
-    if (!codePayload) return jsonError(res, 400, "invalid_grant", "code expired or already used");
-    if (codePayload.clientId !== client.id) {
+    // Check the code's binding and the PKCE proof BEFORE using the code up, so a request that fails them (wrong verifier,
+    // wrong redirect, another client's id) does not burn the real client's code. A public client is identified by its id
+    // alone, so anyone who knew a code could otherwise make the real exchange fail.
+    const peeked = await this.codes.peekCode(body.code);
+    if (!peeked) return jsonError(res, 400, "invalid_grant", "code expired or already used");
+    if (peeked.clientId !== client.id) {
       return jsonError(res, 400, "invalid_grant", "code does not belong to client");
     }
-    if (codePayload.redirectUri !== body.redirect_uri) {
+    if (peeked.redirectUri !== body.redirect_uri) {
       return jsonError(res, 400, "invalid_grant", "redirect_uri mismatch");
     }
-    if (!verifyPkceS256(body.code_verifier, codePayload.codeChallenge)) {
+    if (!verifyPkceS256(body.code_verifier, peeked.codeChallenge)) {
       return jsonError(res, 400, "invalid_grant", "PKCE verification failed");
     }
+    // The atomic consume is still what makes the code one-shot: of two concurrent valid exchanges, only one gets it.
+    const codePayload = await this.codes.consumeCode(body.code);
+    if (!codePayload) return jsonError(res, 400, "invalid_grant", "code expired or already used");
 
     // 1:1 enforcement: drop any prior refresh tokens (+ their access tokens)
     // for this user+client. Advisory lock serializes concurrent code exchanges
@@ -327,8 +345,23 @@ export class OAuthHandlers {
       return jsonError(res, 400, "invalid_grant", "refresh token expired");
     }
     if (!checkHash(refresh.hash, refreshSecret)) {
+      // A secret that was never issued is just a mismatch. One that WAS issued and has been rotated away is a replay: only a
+      // public client is checked, because a confidential client's token is useless without its client secret too.
+      if (isPublicClient(client) && (await this.isReplacedRefreshSecret(refresh.id, refreshSecret))) {
+        await this.revokeGrant(refresh.id);
+        log.atWarn().log(`Refresh token reuse by public OAuth client ${client.id}: the grant was revoked`);
+        return jsonError(
+          res,
+          400,
+          "invalid_grant",
+          "refresh token was already used, the authorization has been revoked: authorize again"
+        );
+      }
       return jsonError(res, 400, "invalid_grant", "refresh token secret mismatch");
     }
+
+    // Recorded BEFORE the rotation, so a failure here stops the refresh and never leaves a rotated token unrecorded.
+    if (isPublicClient(client)) await this.rememberReplacedRefreshHash(refresh.id, refresh.hash);
 
     // Rotation: replace the secret on the same row (id stays so /user UI is
     // stable). CAS on the current hash prevents two concurrent rotations both
@@ -356,6 +389,32 @@ export class OAuthHandlers {
     });
     if (!issued) return jsonError(res, 400, "invalid_grant", "refresh token already rotated, please retry");
     res.status(200).json(issued);
+  }
+
+  private async rememberReplacedRefreshHash(refreshId: string, hash: string): Promise<void> {
+    const key = REPLACED_REFRESH_PREFIX + refreshId;
+    const before = (await this.deps.kv.get<{ replaced: ReplacedRefresh[] }>(key))?.replaced ?? [];
+    await this.deps.kv.set(
+      key,
+      { replaced: [{ hash, at: Date.now() }, ...before.filter(r => r.hash !== hash)].slice(0, REPLACED_REFRESH_KEEP) },
+      { ttlMs: this.deps.refreshTokenTtlDays * 86400 * 1000 }
+    );
+  }
+
+  // True when the secret is one that was issued, has been rotated away, and is shown again after the leeway.
+  private async isReplacedRefreshSecret(refreshId: string, secret: string): Promise<boolean> {
+    const record = await this.deps.kv.get<{ replaced: ReplacedRefresh[] }>(REPLACED_REFRESH_PREFIX + refreshId);
+    const match = record?.replaced?.find(r => checkHash(r.hash, secret));
+    return !!match && Date.now() - match.at > REPLACED_REFRESH_LEEWAY_MS;
+  }
+
+  // Removes the refresh token and its access tokens: the client has to go through the consent screen again.
+  private async revokeGrant(refreshId: string): Promise<void> {
+    await this.deps.prisma.$transaction([
+      this.deps.prisma.oAuthAccessToken.deleteMany({ where: { refreshTokenId: refreshId } }),
+      this.deps.prisma.userApiToken.deleteMany({ where: { id: refreshId } }),
+    ]);
+    await this.deps.kv.del(REPLACED_REFRESH_PREFIX + refreshId);
   }
 
   // Shared between fresh authorize and (in theory) future grant types.
