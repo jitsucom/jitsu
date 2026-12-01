@@ -34,6 +34,21 @@ describe("the checker finds a credential in the arguments of a log call", () => 
     ['log.atInfo().log("x", user["password"])', "password"],
     ["log.atInfo().log(`got ${body[`token`]}`)", "token"],
     ['log.atInfo().log("x", cookies[name])', "cookies"],
+    // an index made of digits is a position, written as a string: the object is what is read
+    ['console.debug(processedParams["0"])', "processedParams"],
+    ["console.debug(processedParams['12'])", "processedParams"],
+    ["console.debug(processedParams[0])", "processedParams"],
+    // a cookie jar written with a literal key (`req["cookies"]`), or behind a `!` or parentheses
+    ['console.error(req["cookies"]?.["oidc-session"])', "cookies"],
+    ['console.error(req["cookies"]["oidc-session"])', "cookies"],
+    ['console.error(req.cookies!["oidc-session"])', "cookies"],
+    ['console.error((req.cookies)["oidc-session"])', "cookies"],
+    // an operator that returns an operand, not a boolean, still hands the value over
+    ['console.error(token ?? "x")', "token"],
+    ['console.error(token || "x")', "token"],
+    ['console.error(token + "x")', "token"],
+    ['console.error(token && "x")', "token"],
+    ["console.error(token as string)", "token"],
     // a method call is made from what it is called on: the receiver is looked at, not only the name of the method
     ['log.atDebug().log("query", processedParams.join(","))', "processedParams"],
     ['console.error(req.headers.authorization.substring("bearer ".length))', "authorization"],
@@ -131,6 +146,15 @@ describe("the checker leaves alone what cannot carry a secret", () => {
     'log.atInfo().log("x", { at: processedParams.findIndex(p => p === null) })',
     'log.atInfo().log("x", { at: tokens.findLastIndex(t => t.expired) })',
     'log.atInfo().log("x", { at: req.headers.authorization.search(/^bearer /i) })',
+    // a comparison answers true or false, whatever it compares
+    'log.atInfo().log("x", { missing: req.headers.authorization === undefined })',
+    'log.atInfo().log("x", { missing: authorization == null })',
+    'log.atInfo().log("x", { present: authorization !== undefined, other: token != null })',
+    'log.atInfo().log("x", { same: token === other, longer: password > "a", n: (tokens) instanceof Array })',
+    'log.atInfo().log("x", { a: password < "a", b: password <= "a", c: password >= "a" })',
+    'log.atInfo().log("x", { has: "session" in cookies })',
+    // an index that is not a credential name, written as digits
+    'log.atInfo().log("x", params["0"])',
     // a receiver that is not a credential, and a safe wrapper as the receiver
     'log.atInfo().log("x", names.join(","))',
     'log.atInfo().log("x", ms.elapsedMs())',
@@ -177,8 +201,11 @@ function files(dir: string): string[] {
   });
 }
 
+// paths are compared as written in this file, with `/`, on every platform (on Windows `path` gives `\\`)
+const posix = (p: string) => p.split(path.sep).join("/");
+
 describe("the code", () => {
-  const all = SCAN.flatMap(d => files(path.join(root, d)));
+  const all = SCAN.flatMap(d => files(path.join(root, d))).map(posix);
 
   it("scans the code it is meant to scan", () => {
     expect(all.length).toBeGreaterThan(300);
@@ -189,7 +216,7 @@ describe("the code", () => {
   it("hands no credential to a log call", () => {
     const problems: string[] = [];
     for (const file of all) {
-      const rel = path.relative(root, file);
+      const rel = posix(path.relative(root, file));
       if (ALLOWED[rel]) continue;
       for (const f of findSecretsInLogCalls(readFileSync(file, "utf8"), file, EXTRA_DENIED[rel] ?? [])) {
         problems.push(`${rel}:${f.line} passes "${f.name}" to a log call: ${f.call}`);

@@ -65,6 +65,29 @@ const ANSWERS_A_FACT = new Set([
   "hasOwnProperty",
 ]);
 
+// operators whose result is a boolean: comparing a credential says nothing about its value (`&&`, `||` and `??` return an operand)
+const ANSWERS_A_BOOLEAN = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.EqualsEqualsToken,
+  ts.SyntaxKind.EqualsEqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsEqualsToken,
+  ts.SyntaxKind.LessThanToken,
+  ts.SyntaxKind.LessThanEqualsToken,
+  ts.SyntaxKind.GreaterThanToken,
+  ts.SyntaxKind.GreaterThanEqualsToken,
+  ts.SyntaxKind.InstanceOfKeyword,
+  ts.SyntaxKind.InKeyword,
+]);
+
+// the last name of a chain, however it is written: `req.cookies`, `req["cookies"]`, `cookies`, `req.cookies!`, `(req.cookies)`
+function lastName(e: ts.Expression): string {
+  if (ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e)) return lastName(e.expression);
+  if (ts.isPropertyAccessExpression(e)) return e.name.text;
+  if (ts.isIdentifier(e)) return e.text;
+  if (ts.isElementAccessExpression(e) && ts.isStringLiteralLike(e.argumentExpression)) return e.argumentExpression.text;
+  return "";
+}
+
 export function findSecretsInLogCalls(source: string, fileName = "file.ts", extraDenied: string[] = []): Finding[] {
   const denied = new Set([...DENIED, ...extraDenied.map(norm)]);
   const sf = ts.createSourceFile(
@@ -98,6 +121,8 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
   const isSafeWrapper = (n: ts.Node): boolean => {
     if (ts.isPrefixUnaryExpression(n) && n.operator === ts.SyntaxKind.ExclamationToken) return true;
     if (ts.isTypeOfExpression(n)) return true;
+    // `authorization === undefined`, `token == null`, `n > 3`: the result is a boolean, whatever the operands are
+    if (ts.isBinaryExpression(n) && ANSWERS_A_BOOLEAN.has(n.operatorToken.kind)) return true;
     if (ts.isPropertyAccessExpression(n) && ["length", "size"].includes(n.name.text)) return true;
     if (ts.isCallExpression(n)) {
       const callee = n.expression.getText(sf);
@@ -119,21 +144,18 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
     }
     if (ts.isElementAccessExpression(n)) {
       const index = n.argumentExpression;
-      if (ts.isStringLiteralLike(index)) {
+      // `x["0"]` reads the same element as `x[0]`: an index made of digits is a position, not a property name
+      if (ts.isStringLiteralLike(index) && !/^\d+$/.test(index.text)) {
         // a literal index is a property name, like the name after a dot: `req.headers["authorization"]` is the
         // Authorization header and `tokens["expires_in"]` is a number
         out.push(index.text);
         // except on a cookie jar: there the key is just the name of one cookie, and what is read is the cookie
-        // (`req.cookies?.["oidc-session"]` is a signed session token)
-        const jar = ts.isPropertyAccessExpression(n.expression)
-          ? n.expression.name.text
-          : ts.isIdentifier(n.expression)
-          ? n.expression.text
-          : "";
+        // (`req.cookies?.["oidc-session"]` and `req["cookies"]["oidc-session"]` are a signed session token)
+        const jar = lastName(n.expression);
         if (norm(jar) === "cookies" || norm(jar) === "cookie") out.push(jar);
         return;
       }
-      // a computed index: the object may be the secret (`cookies[name]`), and so may the index
+      // a computed or numeric index: the object may be the secret (`cookies[name]`, `processedParams[0]`), and so may the index
       inspect(n.expression, out);
       inspect(index, out);
       return;
