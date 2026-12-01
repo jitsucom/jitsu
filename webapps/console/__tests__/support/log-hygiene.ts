@@ -45,9 +45,10 @@ const DENIED = new Set(
 );
 const norm = (name: string) => name.toLowerCase().replace(/[_-]/g, "");
 
-// methods whose answer is a yes/no or a position: `cookies.has("a")` or `authorization.startsWith("Bearer ")` does not hand the
-// value to the log, so what they are called on is not looked at. Every other method (`join`, `slice`, `substring`, `toString`,
-// `trim`, `split`, `filter`, ...) returns something made from its receiver, so the receiver is.
+// methods whose answer is only a boolean or a numeric position: `cookies.has("a")`, `authorization.startsWith("Bearer ")` or
+// `authorization.search(/^bearer /i)` does not hand the value to the log, so what they are called on is not looked at. Every
+// other method (`join`, `slice`, `substring`, `match`, `charCodeAt`, `at`, `toString`, `trim`, `split`, `filter`, ...) returns
+// something made from its receiver, so the receiver is.
 const ANSWERS_A_FACT = new Set([
   "has",
   "includes",
@@ -55,6 +56,9 @@ const ANSWERS_A_FACT = new Set([
   "endsWith",
   "indexOf",
   "lastIndexOf",
+  "findIndex",
+  "findLastIndex",
+  "search",
   "some",
   "every",
   "test",

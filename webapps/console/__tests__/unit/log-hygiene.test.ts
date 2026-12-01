@@ -38,6 +38,12 @@ describe("the checker finds a credential in the arguments of a log call", () => 
     ['log.atDebug().log("query", processedParams.join(","))', "processedParams"],
     ['console.error(req.headers.authorization.substring("bearer ".length))', "authorization"],
     ["console.error(token.slice(0, 8))", "token"],
+    // look like the position-only methods but return the matched text, a character or an element
+    ["console.error(authorization.match(/bearer (.*)/))", "authorization"],
+    ["console.error(token.charCodeAt(0))", "token"],
+    ["console.error(tokens.at(0))", "tokens"],
+    ["console.error(tokens.find(t => t.live))", "tokens"],
+    ['console.error(token.localeCompare("x"))', "token"],
     ['log.atInfo().log("x", token.toString())', "token"],
     ['log.atInfo().log("x", password?.trim())', "password"],
     ['log.atInfo().log("x", token["slice"](0, 4))', "token"],
@@ -122,6 +128,9 @@ describe("the checker leaves alone what cannot carry a secret", () => {
     'log.atInfo().log("x", { bearer: authorization.startsWith("Bearer ") })',
     'log.atInfo().log("x", { found: token.includes("x"), at: token.indexOf("x") })',
     'log.atInfo().log("x", { any: tokens.some(t => t.expired), all: tokens.every(t => t.ok) })',
+    'log.atInfo().log("x", { at: processedParams.findIndex(p => p === null) })',
+    'log.atInfo().log("x", { at: tokens.findLastIndex(t => t.expired) })',
+    'log.atInfo().log("x", { at: req.headers.authorization.search(/^bearer /i) })',
     // a receiver that is not a credential, and a safe wrapper as the receiver
     'log.atInfo().log("x", names.join(","))',
     'log.atInfo().log("x", ms.elapsedMs())',
