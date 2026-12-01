@@ -182,12 +182,17 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
     "timeEnd",
     "timeLog",
   ]);
+  // the names of the log builders given to the callbacks of `log.inDebug(l => ...)` that the scan is inside of
+  const builders: string[] = [];
   // `log.atError()`, `log.atInfo().withCause(e)`, also written with brackets or `?.`
   const levelCallInChain = (raw: ts.Expression): boolean => {
     const e = unwrap(raw);
+    // the builder handed to an `inDebug(l => ...)` callback
+    if (ts.isIdentifier(e)) return builders.includes(e.text);
     const m = ts.isCallExpression(e) ? member(e.expression) : undefined;
     if (!m) return false;
-    if (/^at(Trace|Debug|Info|Warn|Error)$/.test(m.name)) return true;
+    // `log.atError()` and juava's own selector, `log.at("error")`
+    if (m.name === "at" || /^at(Trace|Debug|Info|Warn|Error)$/.test(m.name)) return true;
     return m.name === "withCause" && levelCallInChain(m.object);
   };
   // a function that prints: `console.error`, `console["error"]`, `globalThis.console.warn`, `log.atError().log`
@@ -340,6 +345,20 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
             call: node.getText(sf).replace(/\s+/g, " ").slice(0, 140),
           });
         }
+      }
+    }
+    // `log.inDebug(l => l.log("x", token))`: in the callback, its first parameter is a log builder
+    if (ts.isCallExpression(node)) {
+      const callback = member(node.expression)?.name === "inDebug" ? node.arguments[0] : undefined;
+      const fn = callback && unwrap(callback);
+      const param = fn && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) ? fn.parameters[0]?.name : undefined;
+      if (fn && param && ts.isIdentifier(param)) {
+        visit(node.expression);
+        builders.push(param.text);
+        visit(fn);
+        builders.pop();
+        node.arguments.slice(1).forEach(visit);
+        return;
       }
     }
     ts.forEachChild(node, visit);

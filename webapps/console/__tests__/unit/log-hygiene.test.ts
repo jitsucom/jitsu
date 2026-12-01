@@ -106,6 +106,24 @@ describe("the checker finds a credential in the arguments of a log call", () => 
     ["console.error(Object.keys(x).map(k => token))", "token"],
     ['console.error((getHeader)(req, "authorization"))', "authorization"],
     ['console.error((getHeader as any)(req, "authorization"))', "authorization"],
+    // juava's own level selector, and the builder given to the callback of `inDebug`
+    ['log.at("error").log("request", headers.authorization)', "authorization"],
+    ['log.at(level).log("request", token)', "token"],
+    ['log.at("info").withCause(new Error(token)).log("x")', "token"],
+    ['log.inDebug(l => l.log("request", headers.authorization))', "authorization"],
+    ['log.inDebug(function (l) { l.log("x", token); })', "token"],
+    ['log.inDebug(l => { l.withCause(e).log("x", token); })', "token"],
+    ['log.inDebug(l => l.withCause(new Error(token)).log("x"))', "token"],
+    ['log["inDebug"](l => l.log("x", token))', "token"],
+    ['log.inDebug(l => l["log"]("x", token))', "token"],
+    ['other.inDebug(l => l.log("x", token))', "token"],
+    ['log.inDebug((builder) => builder.log("x", token))', "token"],
+    ['log.inDebug(((l) => l.log("x", token)) as any)', "token"],
+    ['log.inDebug(l => { if (ok) { l.log("x", token); } })', "token"],
+    ['log.inDebug(l => { log.inDebug(m => m.log("x", token)); })', "token"],
+    ['log.inDebug(l => l.log("a"), console.error(token))', "token"],
+    ['(console.error(token), log).inDebug(l => l.log("a"))', "token"],
+    ['log.inDebug(l => l.log("a"), l => 1); log.at("info").log(token)', "token"],
     // the other methods of console and the trace level print their arguments too
     ['log.atError().withCause(new Error(token)).withCause(e).log("x")', "token"],
     ['log.atError().withCause(e).withCause(new Error(token)).log("x")', "token"],
@@ -262,6 +280,13 @@ describe("the checker leaves alone what cannot carry a secret", () => {
     // an index that is not a credential name, behind a type assertion or parentheses
     'log.atInfo().log("x", req.headers["user-agent" as const])',
     'log.atInfo().log("x", req.headers[("user-agent")])',
+    // a builder from `inDebug` that logs only ids, and a callback that is not given to `inDebug`
+    "log.inDebug(l => l.log(`Processing ${message.type} for ${connection.id}`))",
+    'log.inDebug(l => l.withCause(err).log("x", id))',
+    'foo(l => l.log("x", token))',
+    'log.inDebug(l => 1); l.log("x", token)',
+    'log.inDebug(l => l.log("x")); log.inDebug(m => l.log("x", token))',
+    'log.at("info").log("x", id)',
     // not a log call, however it is written
     'notALogger["push"](token)',
     'something["log"](token)',
