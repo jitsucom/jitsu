@@ -118,6 +118,22 @@ function literalText(e: ts.Expression): string | undefined {
   return ts.isStringLiteralLike(x) ? x.text : undefined;
 }
 
+// the expressions a value can come from: `c ? a : b` is `a` or `b`, `x || y` and `x ?? y` and `x && y` are `x` or `y`; also
+// through parentheses, casts and the comma form
+function valueBranches(raw: ts.Expression): ts.Expression[] {
+  const e = unwrap(raw);
+  if (ts.isConditionalExpression(e)) return [...valueBranches(e.whenTrue), ...valueBranches(e.whenFalse)];
+  if (ts.isBinaryExpression(e) && PICKS_AN_OPERAND.has(e.operatorToken.kind)) {
+    return [...valueBranches(e.left), ...valueBranches(e.right)];
+  }
+  return [e];
+}
+const PICKS_AN_OPERAND = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.BarBarToken,
+  ts.SyntaxKind.QuestionQuestionToken,
+  ts.SyntaxKind.AmpersandAmpersandToken,
+]);
+
 // the name after the dot or in a literal bracket, and what it is read from: `console.error` and `console["error"]`
 function member(e: ts.Expression): { name: string; object: ts.Expression } | undefined {
   const x = unwrap(e);
@@ -216,14 +232,15 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
   // what the keys of an object are made from: only an object literal with a computed key can hand a value to the list of keys
   // (`Object.keys({ [token]: 1 })` is `[token]`; `Object.keys(userInfo)` and `Object.keys({ a: token })` are names)
   const keyLeaks = (raw: ts.Expression, out: string[]) => {
-    const e = unwrap(raw);
-    if (ts.isObjectLiteralExpression(e)) {
-      for (const p of e.properties) {
-        if (ts.isSpreadAssignment(p)) keyLeaks(p.expression, out);
-        else if (p.name && ts.isComputedPropertyName(p.name)) inspect(p.name.expression, out);
+    for (const e of valueBranches(raw)) {
+      if (ts.isObjectLiteralExpression(e)) {
+        for (const p of e.properties) {
+          if (ts.isSpreadAssignment(p)) keyLeaks(p.expression, out);
+          else if (p.name && ts.isComputedPropertyName(p.name)) inspect(p.name.expression, out);
+        }
+      } else if (ts.isCallExpression(e) && calleeText(e) === "Object.assign") {
+        e.arguments.forEach(a => keyLeaks(a, out));
       }
-    } else if (ts.isCallExpression(e) && calleeText(e) === "Object.assign") {
-      e.arguments.forEach(a => keyLeaks(a, out));
     }
   };
 
@@ -352,13 +369,16 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
     // `log.inDebug(l => l.log("x", token))`: in the callback, its first parameter is a log builder
     if (ts.isCallExpression(node)) {
       const callback = member(node.expression)?.name === "inDebug" ? node.arguments[0] : undefined;
-      const fn = callback && unwrap(callback);
-      const param = fn && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) ? fn.parameters[0]?.name : undefined;
-      if (fn && param && ts.isIdentifier(param)) {
+      // the callback can be picked by a condition: `log.inDebug(detailed ? l => l.log(x) : l => l.log(y))`
+      const names = (callback ? valueBranches(callback) : [])
+        .map(f => ((ts.isArrowFunction(f) || ts.isFunctionExpression(f)) && f.parameters[0]?.name) || undefined)
+        .filter((name): name is ts.Identifier => !!name && ts.isIdentifier(name))
+        .map(name => name.text);
+      if (callback && names.length > 0) {
         visit(node.expression);
-        builders.push(param.text);
-        visit(callback as ts.Node);
-        builders.pop();
+        builders.push(...names);
+        visit(callback);
+        names.forEach(() => builders.pop());
         node.arguments.slice(1).forEach(visit);
         return;
       }
