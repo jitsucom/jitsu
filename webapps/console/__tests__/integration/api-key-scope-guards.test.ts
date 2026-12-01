@@ -3,6 +3,7 @@ import { createHash, randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
 import { getUser, verifyAccess, verifyAccessWithRole, verifyAdmin } from "../../lib/api";
 import { clickhouse } from "../../lib/server/clickhouse";
+import { getUserPreferenceService } from "../../lib/server/user-preferences";
 import changePasswordRoute from "../../pages/api/user/change-password";
 import keysRoute from "../../pages/api/user/keys";
 import cliKeyRoute from "../../pages/api/user/cli-key";
@@ -374,6 +375,20 @@ describe("a limited key of a platform admin is refused by the remaining verifyAd
 
   // What a refused request must leave alone: rows that these routes write (a global property row that notifications creates even in
   // dry-run mode, the connector packages of a catalog refresh, KV rows) are counted before and after.
+  // The test database is cloned from a schema-only template, so these tables start empty and a deletion would have nothing to remove:
+  // one row is seeded for the deletion of sync-logs-trim (and the like) to take away, or the count could not change.
+  beforeEach(async () => {
+    await deps().prisma.task_log.create({
+      data: {
+        level: "info",
+        logger: "test",
+        message: "kept",
+        sync_id: "guard-test-sync",
+        task_id: "guard-test-task-" + Math.random(),
+      },
+    });
+  });
+
   const protectedState = async () => {
     const prisma = deps().prisma;
     return {
@@ -381,7 +396,7 @@ describe("a limited key of a platform admin is refused by the remaining verifyAd
       notificationsLastRun: await prisma.globalProps.count({ where: { name: "notificationsLastRun" } }),
       connectorPackages: await prisma.connectorPackage.count(),
       kvEntries: await prisma.kvStoreEntry.count(),
-      taskLog: await prisma.$queryRaw`SELECT count(*)::int AS n FROM newjitsu.task_log`,
+      taskLog: await prisma.task_log.count(),
     };
   };
 
@@ -490,6 +505,27 @@ describe("the workspace lists of an admin's limited key are the admin's own (isP
       const res = await call(meRoute, "GET", key, undefined, { workspaces: "true" });
       expect(ids(res)).toContain(admin.workspace.id);
       expect(ids(res)).not.toContain(other.workspace.id);
+    }
+  });
+  // The last-used workspace is a preference of the account, shared by every credential of it. A credential that cannot reach that
+  // workspace (a limited key of an admin who visited a workspace they are not a member of) is not pointed to it: following the pointer
+  // would only answer 403.
+  it("GET /api/me?lastWorkspace=true only points to a workspace the credential can reach", async () => {
+    const { admin, other, unrestricted, limited } = await setup();
+    const prefs = getUserPreferenceService(deps().prisma);
+    const last = (res: any) => res.body.lastUsedWorkspace?.id;
+    // the admin last visited a workspace they are not a member of
+    await prefs.savePreference({ userId: admin.user.internalId }, { lastUsedWorkspaceId: other.workspace.id });
+    expect(last(await call(meRoute, "GET", unrestricted, undefined, { lastWorkspace: "true" }))).toBe(
+      other.workspace.id
+    );
+    for (const key of limited) {
+      expect(last(await call(meRoute, "GET", key, undefined, { lastWorkspace: "true" }))).toBeUndefined();
+    }
+    // a workspace the admin is a member of is still returned to a limited key
+    await prefs.savePreference({ userId: admin.user.internalId }, { lastUsedWorkspaceId: admin.workspace.id });
+    for (const key of [unrestricted, ...limited]) {
+      expect(last(await call(meRoute, "GET", key, undefined, { lastWorkspace: "true" }))).toBe(admin.workspace.id);
     }
   });
 });

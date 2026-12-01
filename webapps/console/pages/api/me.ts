@@ -1,11 +1,12 @@
 import { NextApiRequest, NextApiResponse } from "next";
-import { getUser, isPlatformAdmin } from "../../lib/api";
+import { getUser, isPlatformAdmin, verifyAccess } from "../../lib/api";
 import { getRequestHost, getTopLevelDomain } from "../../lib/server/origin";
 import { db } from "../../lib/server/db";
 import { getServerLog } from "../../lib/server/log";
 import { getUserPreferenceService } from "../../lib/server/user-preferences";
 import { SessionUser } from "../../lib/schema";
 import { getServerEnv } from "../../lib/server/serverEnv";
+import { ApiError } from "../../lib/shared/errors";
 
 const log = getServerLog("me");
 
@@ -72,6 +73,14 @@ async function getWorkspaces(user: SessionUser) {
 async function getLastWorkspace(user: SessionUser) {
   const pref = await getUserPreferenceService(db.prisma()).getPreferences({ userId: user.internalId });
   if (pref?.lastUsedWorkspaceId) {
+    // The preference belongs to the account, not to the credential: a limited key of an admin who last visited a workspace they are
+    // not a member of is not pointed to it, because following the pointer would only answer 403.
+    try {
+      await verifyAccess(user, pref.lastUsedWorkspaceId);
+    } catch (e) {
+      if (e instanceof ApiError) return undefined;
+      throw e;
+    }
     return {
       id: pref.lastUsedWorkspaceId,
       slug:
