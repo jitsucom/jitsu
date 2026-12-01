@@ -215,6 +215,35 @@ const EVENT_HANDLERS = [
 ];
 const HANDLER_NAMES = new Set(EVENT_HANDLERS);
 
+// Where a quoted attribute value ends: the next `q` that is not inside a template expression. A template expression (`${ ... }`) is
+// skipped as a whole, past the quotes and braces it contains (`title="${format("Save")}"`), because the first quote inside it is not
+// the end of the value. -1 when there is no end within `limit`.
+function closingQuote(source: string, from: number, q: string, limit: number): number {
+  let i = from;
+  while (i < limit) {
+    const c = source[i];
+    if (c === q) return i;
+    if (c === "$" && source[i + 1] === "{") {
+      let depth = 1;
+      i += 2;
+      while (i < limit && depth > 0) {
+        const d = source[i];
+        if (d === "{") depth++;
+        else if (d === "}") depth--;
+        else if (d === '"' || d === "'" || d === "`") {
+          const end = source.indexOf(d, i + 1); // a string inside the expression: skipped as a whole
+          if (end < 0 || end >= limit) return -1;
+          i = end;
+        }
+        i++;
+      }
+      continue;
+    }
+    i++;
+  }
+  return -1;
+}
+
 // Reads the opening tag that starts at `start` (the "<") the way a browser does: an attribute value in quotes is one unit, so a
 // ">" or the text "onclick=x" inside `title="..."` is not part of the tag's syntax. Returns where the tag ends and the handler
 // attributes in it, or undefined when this is not an HTML tag (a comparison, a generic type, a JSX prop with an expression),
@@ -248,7 +277,7 @@ function readTag(source: string, start: number) {
     let valueStart = j;
     if (quoted) {
       valueStart = j + (source[j] === "\\" ? 2 : 1);
-      const close = source.indexOf(q, valueStart);
+      const close = closingQuote(source, valueStart, q, limit);
       if (close < 0 || close >= limit) return undefined;
       i = close + 1;
     } else {
@@ -267,7 +296,9 @@ function readTag(source: string, start: number) {
 
 // A handler written outside any tag: markup built up piece by piece (`html += ' onmouseover="x"'`), and setAttribute.
 const LOOSE_HANDLER = new RegExp(
-  `(?<![\\w.-])on(?:${[...HANDLER_NAMES].join("|")})\\s*=\\s*\\\\?["'\`]|setAttribute\\(\\s*["'\`]on[a-z]+`,
+  `(?<![\\w.-])on(?:${[...HANDLER_NAMES].join("|")})\\s*=\\s*\\\\?["'\`]|setAttribute\\(\\s*["'\`]on(?:${[
+    ...HANDLER_NAMES,
+  ].join("|")})["'\`]`,
   "gi"
 );
 
@@ -421,6 +452,50 @@ describe("inlineHandlers reads attributes the way the browser does: a quoted val
   it("does not let a tag that is not HTML (a comparison, a generic type) hide or invent a handler", () => {
     expect(inlineHandlers("if (a<b && c>d) {}\nconst x: Array<string> = [];")).toEqual([]);
     expect(inlineHandlers("const a = 1 < 2;\nel.innerHTML = '<b onclick=\"x\">y</b>';")).toHaveLength(1);
+  });
+});
+
+describe("inlineHandlers reads template expressions in quoted values and complete names in setAttribute", () => {
+  it.each([
+    // a quote inside a template expression is not the end of the attribute value
+    '<button title="${formatTitle("Save")}" onclick=save()>x</button>',
+    "<a title='${f('x')}' onclick=\"go()\">x</a>",
+    '<a title="${items.map(i => { return "x"; })}" onclick=go()>x</a>',
+    '<a title="a ${b("c")} d" onmouseover=go()>x</a>',
+    '<a title="${a("1")}" alt="${b("2")}" onclick=go()>x</a>',
+    // a brace of its own inside the expression, with a quoted string after it: the expression ends at the matching brace
+    '<a title="${a({ k: 1 }) + "z"}" onclick=go()>x</a>',
+    // a brace inside a string inside the expression is not the end of the expression
+    '<a title="${t("}")}" onclick=go()>x</a>',
+  ])("finds the handler that follows a value with an expression: %s", sample => {
+    expect(inlineHandlers(sample)).toHaveLength(1);
+  });
+
+  it.each([
+    '<a title="${t("onclick=x")}" href="/y">x</a>',
+    '<a title="${t("Save")}" href="/y">x</a>',
+    '<a title="${t(`onclick="x"`)}">x</a>',
+  ])("does not read text inside a template expression as an attribute: %s", sample => {
+    expect(inlineHandlers(sample)).toEqual([]);
+  });
+
+  it.each([
+    'el.setAttribute("onboarding", "complete")',
+    'el.setAttribute("on", "x")',
+    'el.setAttribute("onclicks", "x")',
+    "el.setAttribute('online', 'x')",
+    'el.setAttribute("onerrorhandler", "x")',
+  ])("does not match setAttribute of a name that only starts with on: %s", sample => {
+    expect(inlineHandlers(sample)).toEqual([]);
+  });
+
+  it.each([
+    'el.setAttribute("onclick", "x")',
+    "el.setAttribute('ONERROR', 'x')",
+    'el.setAttribute(\n  "onload",\n  "x"\n)',
+    "el.setAttribute(`onmouseover`, `x`)",
+  ])("matches setAttribute of a complete handler name: %s", sample => {
+    expect(inlineHandlers(sample)).toHaveLength(1);
   });
 });
 
