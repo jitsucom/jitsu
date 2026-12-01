@@ -507,10 +507,12 @@ export class OAuthHandlers {
   // the ids that still exist. Every path that rotates or deletes a grant takes this lock first and touches the access tokens
   // only afterwards; a path that deleted the access tokens first could wait for a row another one held while holding rows
   // that one needed, and Postgres would abort one of them with a deadlock.
+  // The table is named with its schema, like every other raw query of the console: behind a connection pooler in transaction mode
+  // (PgBouncer) the search_path that Prisma sets when it connects can be missing on the backend that serves this transaction.
   private async lockRefreshRows(tx: Prisma.TransactionClient, ids: string[]): Promise<string[]> {
     if (!ids.length) return [];
     const rows = await tx.$queryRaw<{ id: string }[]>(
-      Prisma.sql`SELECT id FROM "UserApiToken" WHERE id IN (${Prisma.join(ids)}) ORDER BY id FOR UPDATE`
+      Prisma.sql`SELECT id FROM newjitsu."UserApiToken" WHERE id IN (${Prisma.join(ids)}) ORDER BY id FOR UPDATE`
     );
     return rows.map(r => r.id);
   }
@@ -618,10 +620,10 @@ export class OAuthHandlers {
         // token issuance, so we use a single DELETE ... WHERE NOT EXISTS to make
         // it atomic. Prisma doesn't support subquery filters, so raw SQL here.
         await tx.$executeRaw`
-          DELETE FROM "OAuthClient"
+          DELETE FROM newjitsu."OAuthClient"
           WHERE id = ${token.oauthClientId}
             AND NOT EXISTS (
-              SELECT 1 FROM "UserApiToken"
+              SELECT 1 FROM newjitsu."UserApiToken"
               WHERE "oauthClientId" = ${token.oauthClientId}
             )`;
       } else {

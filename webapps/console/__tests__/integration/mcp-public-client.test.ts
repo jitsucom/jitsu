@@ -1501,6 +1501,72 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
     }
   );
 
+  // With a connection pooler in transaction mode (PgBouncer), the search_path that Prisma sets when it connects can be missing on
+  // the backend that serves a later transaction. Prisma's own queries name the schema; a raw query that does not name it then
+  // fails with 42P01. Simulated here by a transaction that starts with the default search path.
+  function withDefaultSearchPath() {
+    const real = deps().prisma as any;
+    return new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop !== "$transaction") return Reflect.get(target, prop, receiver);
+        return (fn: any, ...rest: any[]) =>
+          typeof fn !== "function"
+            ? target.$transaction(fn, ...rest)
+            : target.$transaction(async (tx: any) => {
+                await tx.$executeRawUnsafe("SET LOCAL search_path TO public");
+                return fn(tx);
+              }, ...rest);
+      },
+    });
+  }
+
+  it.each([
+    ["a public client with the rotation limit", { token_endpoint_auth_method: "none" }, () => 3_600_000],
+    ["a public client without the rotation limit", { token_endpoint_auth_method: "none" }, undefined],
+    ["a client that has a secret", {}, undefined],
+  ])("refreshing works when the transaction has the default search path (%s)", async (_label, regExtra, window) => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, regExtra);
+    const pooled = new OAuthHandlers({
+      prisma: withDefaultSearchPath(),
+      kv: memoryKv(),
+      accessTokenTtlSec: 3600,
+      refreshTokenTtlDays: 30,
+      ...(window ? { refreshLimitWindowMs: window } : {}),
+    });
+    const result = await refresh(pooled, reg, tokens.refresh_token);
+    expect(result.statusCode).toBe(200);
+  });
+
+  it("the other paths that lock or delete a grant work with the default search path too (revocation, manual delete, re-authorization)", async () => {
+    const handlers = newHandlers();
+    const { reg, user, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const pooled = new OAuthHandlers({
+      prisma: withDefaultSearchPath(),
+      kv: memoryKv(),
+      accessTokenTtlSec: 3600,
+      refreshTokenTtlDays: 30,
+    });
+    // a replayed token revokes the grant (the revocation takes the lock)
+    const t1 = await refresh(handlers, reg, tokens.refresh_token);
+    advanceClock(60_000);
+    const replay = await refresh(pooled, reg, tokens.refresh_token);
+    expect(replay.body.error_description).toMatch(/revoked/);
+    expect(await tokenRow(t1.body.refresh_token)).toBeNull();
+    // a new authorization of the same client and user replaces the grant (the exchange takes the lock)
+    const again = await approveCode(pooled, reg.client_id, user);
+    const reauth = await exchange(pooled, {
+      code: again.code,
+      code_verifier: again.verifier,
+      client_id: reg.client_id,
+    });
+    expect(reauth.statusCode).toBe(200);
+    // deleting the key by hand removes the grant and the client that is left unused (a raw DELETE)
+    await pooled.deleteUserApiTokenWithMcpCascade(reauth.body.refresh_token.split(":")[0]);
+    expect(await tokenRow(reauth.body.refresh_token)).toBeNull();
+    expect(await deps().prisma.oAuthClient.findUnique({ where: { id: reg.client_id } })).toBeNull();
+  });
+
   it("a stale refresh that lost to a rotation is told it was already rotated, even if the owner then expired the grant", async () => {
     const { reg, user, original, current } = await rotatedGrant();
     const id = original.split(":")[0];
