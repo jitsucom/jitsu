@@ -440,11 +440,27 @@ export class OAuthHandlers {
           return { retryAfterSec: Math.max(1, Math.ceil((oldest.at + keepWindowMs - Date.now()) / 1000)) };
         }
       }
+      // The grant must still be unexpired when the row is updated: an edit of its expiry that committed after the check above
+      // changes neither the hash nor, without this condition, the outcome, and the rotation would overwrite the owner's date.
       const rotated = await tx.userApiToken.updateMany({
-        where: { id: refresh.id, hash: refresh.hash },
+        where: {
+          id: refresh.id,
+          hash: refresh.hash,
+          OR: [{ expiresAt: null }, { expiresAt: { gte: new Date(Date.now()) } }],
+        },
         data: { hash: createHash(newRefreshSecret), expiresAt: newExpiresAt, lastUsed: new Date() },
       });
-      if (rotated.count === 0) return null; // concurrent rotation already consumed this token
+      if (rotated.count === 0) {
+        // either a concurrent rotation consumed this token, or the grant has been expired in the meantime
+        const now = await tx.userApiToken.findUnique({
+          where: { id: refresh.id },
+          select: { hash: true, expiresAt: true },
+        });
+        if (now?.hash === refresh.hash && now.expiresAt && now.expiresAt.getTime() < Date.now()) {
+          return { expired: true as const };
+        }
+        return null;
+      }
       if (trackReplays) {
         // The update above holds the row lock, so no other rotation of this token can write the list until this commits.
         const before = await this.readReplaced(tx, refresh.id);
@@ -473,6 +489,7 @@ export class OAuthHandlers {
       };
     });
     if (!issued) return jsonError(res, 400, "invalid_grant", "refresh token already rotated, please retry");
+    if ("expired" in issued) return jsonError(res, 400, "invalid_grant", "refresh token expired");
     if ("retryAfterSec" in issued) {
       res.setHeader("Retry-After", String(issued.retryAfterSec));
       return jsonError(res, 429, "too_many_requests", "Too many refreshes of this authorization. Try again later.");
@@ -568,12 +585,16 @@ export class OAuthHandlers {
         include: { oauthClient: { select: { name: true } } },
       });
       if (updated.oauthClientId && Object.prototype.hasOwnProperty.call(data, "expiresAt")) {
-        const key = REPLACED_REFRESH_PREFIX + refreshTokenId;
-        const history = await tx.kvStoreEntry.findUnique({ where: { key } });
-        // a history that never expires stays so; otherwise it only moves to a later date, or to never
-        if (history?.expiresAt && (updated.expiresAt === null || updated.expiresAt > history.expiresAt)) {
-          await tx.kvStoreEntry.update({ where: { key }, data: { expiresAt: updated.expiresAt } });
-        }
+        // One conditional statement: the KV cleanup of expired rows runs outside of this transaction and can delete the row at
+        // any moment, so a read followed by an update could fail on a row that is gone. A history that never expires stays so
+        // (a null expiry is neither "not null" nor "before" any date); otherwise it only moves to a later date, or to never.
+        await tx.kvStoreEntry.updateMany({
+          where:
+            updated.expiresAt === null
+              ? { key: REPLACED_REFRESH_PREFIX + refreshTokenId, expiresAt: { not: null } }
+              : { key: REPLACED_REFRESH_PREFIX + refreshTokenId, expiresAt: { lt: updated.expiresAt } },
+          data: { expiresAt: updated.expiresAt },
+        });
       }
       return updated;
     });

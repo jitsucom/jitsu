@@ -575,6 +575,8 @@ describe("replay history and revocation under concurrency", () => {
       refresh(handlers, reg, tokens.refresh_token),
     ]);
     expect([a.statusCode, b.statusCode].sort()).toEqual([200, 400]);
+    const loser = a.statusCode === 200 ? b : a;
+    expect(loser.body.error_description).toMatch(/already rotated|mismatch/); // not "expired": the grant is not expired
     const winner = a.statusCode === 200 ? a : b;
     const next = await refresh(handlers, reg, winner.body.refresh_token);
     expect(next.statusCode).toBe(200);
@@ -1395,6 +1397,113 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
     const replay = await refresh(handlers, reg, original);
     expect(replay.body.error_description).toMatch(/revoked/); // the retired token is still recognised
     expect(await tokenRow(current)).toBeNull();
+  });
+
+  // A request held just before its transaction, after it passed the checks that happen outside of it
+  function heldBeforeTransaction() {
+    let release!: () => void;
+    const gate = new Promise<void>(r => (release = r));
+    let reached!: () => void;
+    const atGate = new Promise<void>(r => (reached = r));
+    const real = deps().prisma as any;
+    const held = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop !== "$transaction") return Reflect.get(target, prop, receiver);
+        return async (...args: any[]) => {
+          reached();
+          await gate;
+          return target.$transaction(...args);
+        };
+      },
+    });
+    return { held, release, atGate };
+  }
+
+  it.each([
+    ["with the rotation limit", () => 3_600_000],
+    ["without the rotation limit", undefined],
+  ])("a refresh that read a valid grant while the owner expires it does not renew it (%s)", async (_label, window) => {
+    const { reg, user, original, current } = await rotatedGrant();
+    const id = original.split(":")[0];
+    const { held, release, atGate } = heldBeforeTransaction();
+    const racing = new OAuthHandlers({
+      prisma: held,
+      kv: memoryKv(),
+      accessTokenTtlSec: 3600,
+      refreshTokenTtlDays: 30,
+      ...(window ? { refreshLimitWindowMs: window } : {}),
+    });
+    const refreshing = refresh(racing, reg, current); // it passes the expiry check, then waits before its transaction
+    await atGate;
+    const yesterday = new Date(realNow() - day);
+    expect((await patch(user, id, { expiresAt: yesterday.toISOString() })).res.statusCode).toBe(200); // the owner expires it
+    release();
+    const result = await refreshing;
+    expect(result.statusCode).toBe(400);
+    expect(result.body.error_description).toMatch(/expired/);
+    expect((await tokenRow(current))!.expiresAt!.getTime()).toBe(yesterday.getTime()); // and nothing renewed it
+  });
+
+  it("a stale refresh that lost to a rotation is told it was already rotated, even if the owner then expired the grant", async () => {
+    const { reg, user, original, current } = await rotatedGrant();
+    const id = original.split(":")[0];
+    const { held, release, atGate } = heldBeforeTransaction();
+    const slow = new OAuthHandlers({ prisma: held, kv: memoryKv(), accessTokenTtlSec: 3600, refreshTokenTtlDays: 30 });
+    const stale = refresh(slow, reg, current); // passes the checks, then waits before its transaction
+    await atGate;
+    const winner = await refresh(newHandlers(), reg, current); // meanwhile the same token is rotated
+    expect(winner.statusCode).toBe(200);
+    expect((await patch(user, id, { expiresAt: new Date(realNow() - day).toISOString() })).res.statusCode).toBe(200);
+    release();
+    const result = await stale;
+    expect(result.statusCode).toBe(400);
+    expect(result.body.error_description).toMatch(/already rotated/);
+  });
+
+  it("a KV cleanup that deletes the history between its read and its write does not fail the edit", async () => {
+    const { original } = await rotatedGrant();
+    const id = original.split(":")[0];
+    const real = deps().prisma as any;
+    // right after the history is read inside the edit's transaction, the cleanup deletes it from another connection
+    const sweeping = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop !== "$transaction") return Reflect.get(target, prop, receiver);
+        return (fn: any, ...rest: any[]) =>
+          target.$transaction(
+            (tx: any) =>
+              fn(
+                new Proxy(tx, {
+                  get(t, p, r) {
+                    if (p !== "kvStoreEntry") return Reflect.get(t, p, r);
+                    return new Proxy(t.kvStoreEntry, {
+                      get(d, m, dr) {
+                        if (m !== "findUnique") return Reflect.get(d, m, dr);
+                        return async (...a: any[]) => {
+                          const row = await d.findUnique(...a);
+                          await real.kvStoreEntry.deleteMany({ where: { key: historyKey(original) } });
+                          return row;
+                        };
+                      },
+                    });
+                  },
+                })
+              ),
+            ...rest
+          );
+      },
+    });
+    const handlers = new OAuthHandlers({
+      prisma: sweeping,
+      kv: memoryKv(),
+      accessTokenTtlSec: 3600,
+      refreshTokenTtlDays: 30,
+    });
+    const later = new Date(realNow() + 365 * day);
+    const updated = await handlers.updateUserApiTokenWithMcpHistory(id, { expiresAt: later });
+    expect(updated.expiresAt!.getTime()).toBe(later.getTime());
+    expect((await deps().prisma.userApiToken.findUnique({ where: { id } }))!.expiresAt!.getTime()).toBe(
+      later.getTime()
+    ); // committed
   });
 
   it("renaming the grant leaves its history alone", async () => {
