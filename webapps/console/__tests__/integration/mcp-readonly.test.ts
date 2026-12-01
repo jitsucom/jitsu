@@ -253,7 +253,7 @@ describe("a refused call is logged and says whose role refused it", () => {
     logged.lines.length = 0;
     const result = await registeredTools({}).get("run_sync")!(
       { workspaceId: "w1", syncId: "secret-sync-id" },
-      { authInfo: { extra: { userId: "u1", role: "analyst" } } }
+      { authInfo: { extra: { userId: "u1", role: "analyst", refreshTokenId: "rt1" } } }
     );
     const text = result.content[0].text;
     expect(text).toContain("'run_sync'");
@@ -262,10 +262,28 @@ describe("a refused call is logged and says whose role refused it", () => {
     const refusals = logged.lines.filter(l => /run_sync/.test(l.message) && /refus/i.test(l.message));
     expect(refusals).toHaveLength(1);
     expect(refusals[0].message).toContain("analyst");
+    // whose connection it was: the user and the token (ids only, never the token secret), so the line can be followed up
+    expect(refusals[0].message).toMatch(/user u1\b/);
+    expect(refusals[0].message).toMatch(/token rt1\b/);
+    // the answer to the caller does not carry them: it is the caller's own role, nothing more
+    expect(text).not.toMatch(/u1|rt1/);
     // nothing else reaches the log: no extra argument to log(), no cause or other call on the chain, the payload nowhere
     expect(refusals[0].args).toEqual([]);
     expect(refusals[0].chainArgs).toEqual([]);
     expect(JSON.stringify(refusals[0])).not.toContain("secret-sync-id");
+  });
+
+  it("says so when the connection carries no user or token id, instead of printing undefined", async () => {
+    logged.lines.length = 0;
+    await registeredTools({}).get("run_sync")!(
+      { workspaceId: "w1", syncId: "s1" },
+      { authInfo: { extra: { role: "analyst" } } }
+    );
+    const refusals = logged.lines.filter(l => /run_sync/.test(l.message) && /refus/i.test(l.message));
+    expect(refusals).toHaveLength(1);
+    expect(refusals[0].message).not.toMatch(/undefined|null/);
+    expect(refusals[0].message).toMatch(/user unknown/);
+    expect(refusals[0].message).toMatch(/token unknown/);
   });
 
   it("logs nothing for an allowed call", async () => {

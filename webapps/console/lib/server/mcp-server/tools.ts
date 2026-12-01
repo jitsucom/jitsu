@@ -137,8 +137,14 @@ export function registerTools(sdkServer: SdkMcpServer, deps: ToolDeps) {
     sdkServer.registerTool(name, config, (async (args: any, extra: any) => {
       const tokenRole = extra?.authInfo?.extra?.role as WorkspaceRoleType | null | undefined;
       if (!config.annotations?.readOnlyHint && tokenRole && !hasPermission(tokenRole, "editEntities")) {
-        // the role is the same whether it comes from the consent page or from an API key; the arguments are not logged
-        log.atInfo().log(`Tool ${name} refused: the role of this connection (${tokenRole}) cannot make changes`);
+        // the role is the same whether it comes from the consent page or from an API key; the arguments are not logged. The user
+        // and the token are named so that the line can be followed up (ids only: the token id is not its secret).
+        const who = `user ${extra?.authInfo?.extra?.userId ?? "unknown"}, token ${
+          extra?.authInfo?.extra?.refreshTokenId ?? "unknown"
+        }`;
+        log
+          .atInfo()
+          .log(`Tool ${name} refused: the role of this connection (${tokenRole}) cannot make changes (${who})`);
         return {
           content: [
             {
