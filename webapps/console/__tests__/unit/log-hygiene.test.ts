@@ -122,6 +122,13 @@ describe("the checker finds a credential in the arguments of a log call", () => 
     ['log.inDebug(l => { if (ok) { l.log("x", token); } })', "token"],
     ['log.inDebug(l => { log.inDebug(m => m.log("x", token)); })', "token"],
     ['log.inDebug(l => l.log("a"), console.error(token))', "token"],
+    ['log.inDebug((console.error(token), l => l.log("ok")))', "token"],
+    ['log.inDebug((0, (console.error(token), l => l.log("ok"))))', "token"],
+    // a fact-only method still hands a value over when it is only part of what is logged, or its argument is a log call
+    ["console.debug(allowed.has(a) ? token : 1)", "token"],
+    ["console.debug(tokens.has(token) && token)", "token"],
+    ["console.debug(tokens.has(console.error(token)))", "token"],
+    ["console.debug(cookies.get(token))", "cookies"],
     ['(console.error(token), log).inDebug(l => l.log("a"))', "token"],
     ['log.inDebug(l => l.log("a"), l => 1); log.at("info").log(token)', "token"],
     // the other methods of console and the trace level print their arguments too
@@ -280,6 +287,19 @@ describe("the checker leaves alone what cannot carry a secret", () => {
     // an index that is not a credential name, behind a type assertion or parentheses
     'log.atInfo().log("x", req.headers["user-agent" as const])',
     'log.atInfo().log("x", req.headers[("user-agent")])',
+    // a method that answers a boolean or a position says nothing about its arguments either
+    'log.atInfo().log("x", allowedTokens.has(token))',
+    'log.atInfo().log("x", tokens.includes(token))',
+    'log.atInfo().log("x", header.startsWith(token))',
+    'log.atInfo().log("x", header.endsWith(token))',
+    'log.atInfo().log("x", list.indexOf(token), list.lastIndexOf(token))',
+    'log.atInfo().log("x", re.test(token))',
+    'log.atInfo().log("x", obj.hasOwnProperty(token))',
+    'log.atInfo().log("x", allowed.search(token))',
+    'log.atInfo().log("x", allowed.findIndex(t => t.token === a), allowed.findLastIndex(t => t.token))',
+    'log.atInfo().log("x", tokens.some(t => t.token), tokens.every(t => t.token))',
+    'log.atInfo().log("x", JSON.stringify({ ok: allowed.has(token) }))',
+    "log.atInfo().log(`ok ${allowed.has(token)}`)",
     // a builder from `inDebug` that logs only ids, and a callback that is not given to `inDebug`
     "log.inDebug(l => l.log(`Processing ${message.type} for ${connection.id}`))",
     'log.inDebug(l => l.withCause(err).log("x", id))',

@@ -302,8 +302,10 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
             const name = literalText(a);
             if (name !== undefined) out.push(name);
           });
+          n.arguments.forEach(a => inspect(a, out));
         }
-        n.arguments.forEach(a => inspect(a, out));
+        // a method that only answers a boolean or a position gives nothing back of what it is called on or with:
+        // `allowed.has(token)` logs a boolean
         return;
       }
       // `getHeader(req, "authorization")`
@@ -355,7 +357,7 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
       if (fn && param && ts.isIdentifier(param)) {
         visit(node.expression);
         builders.push(param.text);
-        visit(fn);
+        visit(callback as ts.Node);
         builders.pop();
         node.arguments.slice(1).forEach(visit);
         return;
