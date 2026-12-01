@@ -136,12 +136,18 @@ describe("role-limited API keys", () => {
     });
   });
 
-  it("applies to platform admins too", async () => {
+  // A limited key of a platform admin is not a platform admin anywhere (JITSU-264, isPlatformAdmin): it reaches the workspaces the
+  // admin is a member of at the key's role, and no other workspace, not even to read. This used to expect the read to succeed,
+  // which was the behaviour before verifyAccess and verifyAccessWithRole were moved to isPlatformAdmin.
+  it("applies to platform admins too: no reach into a workspace the admin is not a member of, not even to read", async () => {
     const admin = await seedWorkspace({ admin: true });
     const other = await seedWorkspace();
     const key = await bearerUser(admin.user.internalId, undefined, "analyst");
     await expect(verifyAccessWithRole(key, other.workspace.id, "editEntities")).rejects.toMatchObject({ status: 403 });
-    await expect(verifyAccessWithRole(key, other.workspace.id, "readEntities")).resolves.toBeDefined();
+    await expect(verifyAccessWithRole(key, other.workspace.id, "readEntities")).rejects.toMatchObject({ status: 403 });
+    // the admin's own workspace: reads allowed, edits refused at the key's role
+    await expect(verifyAccessWithRole(key, admin.workspace.id, "readEntities")).resolves.toBeDefined();
+    await expect(verifyAccessWithRole(key, admin.workspace.id, "editEntities")).rejects.toMatchObject({ status: 403 });
   });
 });
 

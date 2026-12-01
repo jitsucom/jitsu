@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash, randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
-import { getUser, verifyAccessWithRole, verifyAdmin } from "../../lib/api";
+import { getUser, verifyAccess, verifyAccessWithRole, verifyAdmin } from "../../lib/api";
 import changePasswordRoute from "../../pages/api/user/change-password";
 import keysRoute from "../../pages/api/user/keys";
 import cliKeyRoute from "../../pages/api/user/cli-key";
@@ -402,32 +402,71 @@ describe("the workspace lists of an admin's limited key are the admin's own (isP
 });
 
 describe("the role cap tells the branches apart (limitToTokenRole)", () => {
-  // This test pins what the code does today. It is a design question whether it should: the comment on isPlatformAdmin says a
-  // limited key of an admin must not carry admin reach and that userProfile.admin must not be read for it, yet verifyAccess
-  // and verifyAccessWithRole do read it, so an admin's limited key reaches workspaces the admin is not a member of, capped at
-  // the key's role. If the behaviour is changed, or the comment, on purpose, this test is the one to change with it.
-  it("an admin without a membership gets the permissions of the key's role, not an owner's", async () => {
+  // A limited key of a platform admin does not carry the admin's reach (isPlatformAdmin says so, and verifyAdmin refuses it): it
+  // reaches the workspaces the admin is a member of, at the lower of the key's role and the admin's role there, and nothing else.
+  // Only an unrestricted key of an admin reaches a workspace the admin is not a member of.
+  it("a limited key of an admin does not reach a workspace the admin is not a member of; an unrestricted key does", async () => {
     const admin = await seedWorkspace({ admin: true });
     const foreign = await seedWorkspace();
     const analyst = await bearerUser(await keyString(admin.user.internalId, undefined, "analyst"));
     const editor = await bearerUser(await keyString(admin.user.internalId, undefined, "editor"));
     const unrestricted = await bearerUser(await keyString(admin.user.internalId));
-    // the admin has no membership in the foreign workspace: the answer comes from the admin branch
-    await expect(verifyAccessWithRole(analyst, foreign.workspace.id, "readEntities")).resolves.toEqual({
+    for (const limited of [analyst, editor]) {
+      await expect(verifyAccessWithRole(limited, foreign.workspace.id, "readEntities")).rejects.toMatchObject({
+        status: 403,
+        message: expect.stringMatching(/doesn't have access to workspace/),
+      });
+      await expect(verifyAccess(limited, foreign.workspace.id)).rejects.toMatchObject({
+        status: 403,
+        message: expect.stringMatching(/doesn't have access to workspace/),
+      });
+    }
+    // the admin's own workspace is still reachable, at the key's role
+    await expect(verifyAccessWithRole(analyst, admin.workspace.id, "readEntities")).resolves.toMatchObject({
       role: "analyst",
-      readEntities: true,
       editEntities: false,
-      deleteEntities: false,
-      manageUsers: false,
     });
-    await expect(verifyAccessWithRole(editor, foreign.workspace.id, "readEntities")).resolves.toMatchObject({
-      role: "editor",
-      editEntities: true,
-      manageUsers: false,
-    });
+    // an unrestricted key keeps the admin's reach
     await expect(verifyAccessWithRole(unrestricted, foreign.workspace.id, "readEntities")).resolves.toMatchObject({
       role: "owner",
       manageUsers: true,
+    });
+    await expect(verifyAccess(unrestricted, foreign.workspace.id)).resolves.toBeUndefined();
+  });
+
+  // The billing lock (the `readonly` workspace feature) is bypassed by a platform admin, also one with a membership. A limited key of an
+  // admin is not that admin for this purpose: its role alone decides, so it is held to the lock like any editor.
+  it("a limited key of an admin is held to the billing read-only lock; an unrestricted key of the admin is not", async () => {
+    const admin = await seedWorkspace({ admin: true, role: "editor" });
+    await deps().prisma.workspace.update({
+      where: { id: admin.workspace.id },
+      data: { featuresEnabled: ["readonly"] },
+    });
+    const scoped = await bearerUser(await keyString(admin.user.internalId, admin.workspace.id));
+    const asEditor = await bearerUser(await keyString(admin.user.internalId, undefined, "editor"));
+    const unrestricted = await bearerUser(await keyString(admin.user.internalId));
+    for (const limited of [scoped, asEditor]) {
+      await expect(verifyAccessWithRole(limited, admin.workspace.id, "editEntities")).rejects.toMatchObject({
+        status: 403,
+        responseObject: expect.objectContaining({ readonly: true }),
+      });
+    }
+    await expect(verifyAccessWithRole(unrestricted, admin.workspace.id, "editEntities")).resolves.toMatchObject({
+      editEntities: true,
+    });
+    // reads stay open for the limited key
+    await expect(verifyAccessWithRole(scoped, admin.workspace.id, "readEntities")).resolves.toMatchObject({
+      readEntities: true,
+    });
+    // and a member who is not an admin is refused, as before
+    const member = await seedWorkspace({ role: "editor" });
+    await deps().prisma.workspace.update({
+      where: { id: member.workspace.id },
+      data: { featuresEnabled: ["readonly"] },
+    });
+    const plain = await bearerUser(await keyString(member.user.internalId));
+    await expect(verifyAccessWithRole(plain, member.workspace.id, "editEntities")).rejects.toMatchObject({
+      responseObject: expect.objectContaining({ readonly: true }),
     });
   });
 
