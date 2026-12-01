@@ -340,7 +340,13 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
       if (methods.length > 0 && (m || ts.isElementAccessExpression(callee))) {
         const object = m ? m.object : (callee as ts.ElementAccessExpression).expression;
         out.push(...methods);
-        if (!methods.every(name => ANSWERS_A_FACT.has(name))) {
+        // exempt only when every method it can be is known, and every one of them answers a boolean or a position
+        const known =
+          m !== undefined ||
+          valueBranches((callee as ts.ElementAccessExpression).argumentExpression).every(b =>
+            ts.isStringLiteralLike(b)
+          );
+        if (!known || !methods.every(name => ANSWERS_A_FACT.has(name))) {
           inspect(object, out);
           // a name given as a string is a lookup: `req.headers.get("authorization")` reads the header
           n.arguments.forEach(a => out.push(...literalTexts(a)));
@@ -384,8 +390,10 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
       const m = member(logFunction);
       // `console.assert(condition, message...)` only tests the condition; with `.call` the first argument is `this`
       const way = unwrap(node.expression) === logFunction ? undefined : member(node.expression)?.name;
-      const skipped =
+      const wanted =
         m?.name === "assert" && lastName(m.object) === "console" ? (way === "call" ? 2 : way === "apply" ? 0 : 1) : 0;
+      // a spread among the skipped arguments hides how many values it holds: skip nothing then
+      const skipped = node.arguments.slice(0, wanted).some(ts.isSpreadElement) ? 0 : wanted;
       node.arguments.slice(skipped).forEach(a => inspect(a, names));
       if (m) causeArguments(m.object).forEach(a => inspect(a, names));
       for (const name of names) {
