@@ -1666,6 +1666,179 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
     expect((await historyRow(original))!.expiresAt!.getTime()).toBe(before!.expiresAt!.getTime());
   });
 
+  // Deleting a key deletes its OAuth client when no grant is left. A code exchange for the same client by another user inserts a
+  // grant at the same time. The cleanup's NOT EXISTS reads a snapshot taken when the statement starts, so it cannot see an
+  // insert that is not committed yet; the foreign key from a grant to its client is ON DELETE SET NULL, so deleting the client
+  // would silently turn the new grant into a row with no client: the bearer check lets a grant with no client in as a Console
+  // API key. The cleanup now locks the client row first and reads after it.
+  function openGrantInsert(clientId: string, userId: string) {
+    let release!: () => void;
+    const gate = new Promise<void>(r => (release = r));
+    let inserted!: () => void;
+    const wasInserted = new Promise<void>(r => (inserted = r));
+    const id = randomId(16);
+    const done = deps().prisma.$transaction(
+      async tx => {
+        await tx.userApiToken.create({
+          data: {
+            id,
+            hint: "n***",
+            hash: createHash(randomId(24)),
+            userId,
+            oauthClientId: clientId,
+            expiresAt: new Date(Date.now() + 86_400_000),
+          },
+        });
+        inserted();
+        await gate;
+      },
+      { timeout: 60_000 }
+    );
+    return { id, release, wasInserted, done };
+  }
+
+  it("a key deletion does not detach, or delete the client of, a grant that another exchange has inserted but not committed", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const other = (await seedWorkspace()).user;
+    const open = openGrantInsert(reg.client_id, other.internalId);
+    await open.wasInserted;
+    let finished = false;
+    const del = handlers
+      .deleteUserApiTokenWithMcpCascade(tokens.refresh_token.split(":")[0])
+      .then(() => (finished = true));
+    await new Promise(r => setTimeout(r, 1000));
+    expect(finished).toBe(false); // it waits for the open insert
+    open.release();
+    await Promise.all([open.done, del]);
+    const row = await deps().prisma.userApiToken.findUnique({ where: { id: open.id } });
+    expect(row?.oauthClientId).toBe(reg.client_id);
+    expect(await deps().prisma.oAuthClient.findUnique({ where: { id: reg.client_id } })).not.toBeNull();
+  }, 60_000);
+
+  it("a code exchange that arrives while the cleanup is deleting the client is told the client is gone, and creates no grant", async () => {
+    const handlers = newHandlers();
+    const reg = (await register(handlers, { token_endpoint_auth_method: "none" })).body;
+    const { code, verifier } = await approveCode(handlers, reg.client_id);
+    let release!: () => void;
+    const gate = new Promise<void>(r => (release = r));
+    let locked!: () => void;
+    const wasLocked = new Promise<void>(r => (locked = r));
+    // what the cleanup does: lock the client row, then delete it
+    const cleanup = deps().prisma.$transaction(
+      async tx => {
+        await tx.$queryRaw`SELECT id FROM newjitsu."OAuthClient" WHERE id = ${reg.client_id} FOR UPDATE`;
+        locked();
+        await gate;
+        await tx.$executeRaw`DELETE FROM newjitsu."OAuthClient" WHERE id = ${reg.client_id}`;
+      },
+      { timeout: 60_000 }
+    );
+    await wasLocked;
+    let answer: any;
+    const exchanged = exchange(handlers, { code, code_verifier: verifier, client_id: reg.client_id }).then(
+      r => (answer = r),
+      e => (answer = { thrown: String(e).slice(0, 120) })
+    );
+    await new Promise(r => setTimeout(r, 800));
+    expect(answer).toBeUndefined(); // it waits for the client row
+    release();
+    await Promise.all([cleanup, exchanged]);
+    expect(answer.thrown).toBeUndefined();
+    expect(answer.statusCode).toBe(400);
+    expect(answer.body.error).toBe("invalid_grant");
+    expect(await deps().prisma.userApiToken.count({ where: { oauthClientId: reg.client_id } })).toBe(0);
+  }, 60_000);
+
+  it("exchanges for one client by several users and the deletion of its first key, all at once, never deadlock or detach a grant", async () => {
+    for (let round = 0; round < 3; round++) {
+      const handlers = newHandlers();
+      const { reg, user, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+      // one of the exchanges is by the owner of the grant that is being deleted: it takes that grant's row lock too
+      const codes = [await approveCode(handlers, reg.client_id, user)];
+      for (let i = 0; i < 4; i++) codes.push(await approveCode(handlers, reg.client_id));
+      const first = tokens.refresh_token.split(":")[0];
+      const results = await Promise.allSettled([
+        handlers.deleteUserApiTokenWithMcpCascade(first),
+        ...codes.map(c => exchange(handlers, { code: c.code, code_verifier: c.verifier, client_id: reg.client_id })),
+      ]);
+      // no error out of the database (a deadlock would be one), and every exchange got an answer
+      expect(results.filter(r => r.status === "rejected").map((r: any) => String(r.reason).slice(0, 160))).toEqual([]);
+      const answers = results.slice(1).map((r: any) => r.value.statusCode);
+      // 401: the cleanup deleted the then-unused client before this exchange looked it up, which is the right answer
+      expect(answers.every((c: number) => c === 200 || c === 400 || c === 401)).toBe(true);
+      // every grant that was issued is still attached to its client, and the client is there for as long as one exists
+      const issued = results
+        .slice(1)
+        .flatMap((r: any) => (r.value.statusCode === 200 ? [r.value.body.refresh_token.split(":")[0]] : []));
+      const rows = await deps().prisma.userApiToken.findMany({ where: { id: { in: issued } } });
+      expect(rows.map(r => r.oauthClientId)).toEqual(issued.map(() => reg.client_id));
+      expect(!!(await deps().prisma.oAuthClient.findUnique({ where: { id: reg.client_id } }))).toBe(issued.length > 0);
+    }
+  }, 120_000);
+
+  // A rotation that passes the expiry check just before the grant expires must keep the replay history. The history lives under
+  // the grant's own expiry, so a read that happens just after the deadline sees none of it; writing back then would replace the
+  // retained hashes with only the one just retired, and a replay of an older token would no longer revoke the grant. Simulated
+  // by moving the clock past the expiry when the rotation writes the new secret, which is after the expiry check and before the
+  // history is read for the write.
+  function clockJumpsAtRotationWrite(ms: number) {
+    const real = deps().prisma as any;
+    const onTx = (tx: any) =>
+      new Proxy(tx, {
+        get(t, p, r) {
+          if (p !== "userApiToken") return Reflect.get(t, p, r);
+          return new Proxy(t.userApiToken, {
+            get(k, q, rr) {
+              if (q !== "updateMany") return Reflect.get(k, q, rr);
+              return (arg: any) => {
+                advanceClock(ms);
+                return k.updateMany(arg);
+              };
+            },
+          });
+        },
+      });
+    return new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop !== "$transaction") return Reflect.get(target, prop, receiver);
+        return (fn: any, ...rest: any[]) => target.$transaction((tx: any) => fn(onTx(tx)), ...rest);
+      },
+    });
+  }
+
+  it.each([
+    ["without the rotation limit", undefined],
+    ["with the rotation limit", () => PUBLIC_CLIENT_REFRESH_WINDOW_MS],
+  ])("a refresh that crosses the expiry deadline keeps the replay history (%s)", async (_label, window) => {
+    const base = newHandlers(undefined, undefined, window);
+    const { reg, tokens } = await connect(base, none);
+    const t1 = await refresh(base, reg, tokens.refresh_token);
+    const t2 = await refresh(base, reg, t1.body.refresh_token);
+    expect(t2.statusCode).toBe(200);
+    expect(((await historyRow(tokens.refresh_token))!.value as any).replaced).toHaveLength(2);
+    // the grant expires in 3 seconds, and so does its history
+    const soon = new Date(Date.now() + 3000);
+    await deps().prisma.userApiToken.update({
+      where: { id: tokens.refresh_token.split(":")[0] },
+      data: { expiresAt: soon },
+    });
+    await deps().prisma.kvStoreEntry.update({
+      where: { key: historyKey(tokens.refresh_token) },
+      data: { expiresAt: soon },
+    });
+    const crossing = new OAuthHandlers({
+      prisma: clockJumpsAtRotationWrite(10_000),
+      kv: memoryKv(),
+      accessTokenTtlSec: 3600,
+      refreshTokenTtlDays: 30,
+      ...(window ? { refreshLimitWindowMs: window } : {}),
+    });
+    const t3 = await refresh(crossing, reg, t2.body.refresh_token);
+    expect(t3.statusCode).toBe(200);
+    expect(((await historyRow(tokens.refresh_token))!.value as any).replaced).toHaveLength(3);
+  });
+
   async function ownKey(user: any) {
     return deps().prisma.userApiToken.create({
       data: { hint: "y***", hash: createHash(randomId(24)), userId: user.internalId },

@@ -373,8 +373,15 @@ export class OAuthHandlers {
           where: { key: { in: lockedPrior.map(id => REPLACED_REFRESH_PREFIX + id) } },
         });
       }
+      // Same order as the cleanup that deletes an unused client: the grant rows first, then the client row. Taking it shared
+      // makes the cleanup wait for this grant, and tells this exchange if the client was deleted while it waited.
+      const clientRow = await tx.$queryRaw<
+        { id: string }[]
+      >`SELECT id FROM newjitsu."OAuthClient" WHERE id = ${client.id} FOR SHARE`;
+      if (!clientRow.length) return null;
       return this.createTokenPair(tx, client, codePayload.userId, codePayload.readOnly === true);
     });
+    if (!issued) return jsonError(res, 400, "invalid_grant", "client no longer exists");
 
     res.status(200).json(issued);
   }
@@ -423,7 +430,6 @@ export class OAuthHandlers {
     // stable). CAS on the current hash prevents two concurrent rotations both
     // succeeding — the second updateMany sees count=0 and we return null.
     const newRefreshSecret = randomId({ digits: 48, strongRandom: true });
-    const newExpiresAt = new Date(Date.now() + this.deps.refreshTokenTtlDays * 86400 * 1000);
     const issued = await this.deps.prisma.$transaction(async tx => {
       // Take the row lock first, for every client: it is the same lock the update below takes, and everything is decided under it,
       // with the time read after it was obtained. Without it (1) the hash and the history are read by two statements that can see
@@ -438,11 +444,16 @@ export class OAuthHandlers {
         select: { hash: true, expiresAt: true },
       });
       if (current?.hash !== refresh.hash) return null; // a concurrent rotation already consumed this token
+      // One reading of the clock for everything below. The history lives under the grant's own expiry: a grant that is still
+      // valid at this reading has a history that is too, but a second reading taken a few milliseconds later can fall after the
+      // deadline, read the history as gone, and write back only the hash just retired.
+      const now = Date.now();
+      const newExpiresAt = new Date(now + this.deps.refreshTokenTtlDays * 86400 * 1000);
       // The owner may have expired the grant after the check above and before this lock; the hash does not show that. It is
       // answered before the quota: a 429 is not an error the MCP SDK recovers from, "expired" (invalid_grant) is.
-      if (current.expiresAt && current.expiresAt.getTime() < Date.now()) return { expired: true as const };
+      if (current.expiresAt && current.expiresAt.getTime() < now) return { expired: true as const };
       if (keepWindowMs) {
-        const known = await this.readReplaced(tx, refresh.id);
+        const known = await this.readReplaced(tx, refresh.id, now);
         const oldest = known.length >= REPLACED_REFRESH_KEEP ? known[known.length - 1] : undefined; // the list is newest first
         if (oldest && Date.now() - oldest.at < keepWindowMs) {
           return { retryAfterSec: Math.max(1, Math.ceil((oldest.at + keepWindowMs - Date.now()) / 1000)) };
@@ -457,8 +468,8 @@ export class OAuthHandlers {
       if (rotated.count === 0) return null;
       if (trackReplays) {
         // The update above holds the row lock, so no other rotation of this token can write the list until this commits.
-        const before = await this.readReplaced(tx, refresh.id);
-        const replaced = [{ hash: refresh.hash, at: Date.now() }, ...before.filter(r => r.hash !== refresh.hash)].slice(
+        const before = await this.readReplaced(tx, refresh.id, now);
+        const replaced = [{ hash: refresh.hash, at: now }, ...before.filter(r => r.hash !== refresh.hash)].slice(
           0,
           REPLACED_REFRESH_KEEP
         );
@@ -491,9 +502,13 @@ export class OAuthHandlers {
     res.status(200).json(issued);
   }
 
-  private async readReplaced(db: Prisma.TransactionClient, refreshId: string): Promise<ReplacedRefresh[]> {
+  private async readReplaced(
+    db: Prisma.TransactionClient,
+    refreshId: string,
+    now = Date.now()
+  ): Promise<ReplacedRefresh[]> {
     const row = await db.kvStoreEntry.findUnique({ where: { key: REPLACED_REFRESH_PREFIX + refreshId } });
-    if (!row || (row.expiresAt && row.expiresAt.getTime() <= Date.now())) return [];
+    if (!row || (row.expiresAt && row.expiresAt.getTime() <= now)) return [];
     return (row.value as { replaced?: ReplacedRefresh[] } | null)?.replaced ?? [];
   }
 
@@ -619,6 +634,11 @@ export class OAuthHandlers {
         // still reference it. A plain count-then-delete races with concurrent
         // token issuance, so we use a single DELETE ... WHERE NOT EXISTS to make
         // it atomic. Prisma doesn't support subquery filters, so raw SQL here.
+        // The client row is locked first, as its own statement: the DELETE below then starts after every grant insert that
+        // holds the client row (a code exchange for another user) has committed, and its NOT EXISTS sees that grant. Without
+        // it the DELETE reads a snapshot taken before the insert commits, deletes the client, and the foreign key (ON DELETE
+        // SET NULL) detaches the new grant from its client, which the bearer check in lib/api.ts then accepts as an API key.
+        await tx.$queryRaw`SELECT id FROM newjitsu."OAuthClient" WHERE id = ${token.oauthClientId} FOR UPDATE`;
         await tx.$executeRaw`
           DELETE FROM newjitsu."OAuthClient"
           WHERE id = ${token.oauthClientId}
