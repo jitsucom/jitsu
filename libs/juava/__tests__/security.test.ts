@@ -39,6 +39,9 @@ describe("constant time compares", () => {
     expect(safeEqual("päss", "pass")).toBe(false);
   });
 
+  // These spy tests pin that the comparison goes through crypto.timingSafeEqual, which catches a revert to ===. They cannot
+  // prove the property itself: a function that calls it and then returns a === b would pass, and importing the function by name
+  // instead of through the crypto module would fail them. Constant time is not something a unit test can show.
   test("checkRawToken compares through crypto.timingSafeEqual", () => {
     const spy = vi.spyOn(crypto, "timingSafeEqual");
     expect(checkRawToken("plain-token-1", "plain-token-1")).toBe(true);

@@ -47,7 +47,10 @@ export function isLocalPath(url: string): boolean {
   if (/[\\\u0000-\u001f\u007f]/.test(url)) {
     return false;
   }
-  // and whatever it is, it has to resolve to this origin
+  // and whatever it is, it has to resolve to this origin. Once the checks above pass the parser always keeps the base origin
+  // (a brute force over hostile strings found none that leaves it), so this is defence in depth and has no test of its own.
+  // A raw backslash is refused anywhere in the string, also after "?" or "#": such a deep link falls back to "/" after sign-in,
+  // which is the safe side, and nothing in the console builds one.
   try {
     return new URL(url, "http://local.invalid").origin === "http://local.invalid";
   } catch {
