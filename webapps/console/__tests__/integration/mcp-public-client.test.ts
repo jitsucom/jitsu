@@ -1359,11 +1359,42 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
     expect(replay.body.error_description).toMatch(/revoked/);
   });
 
-  it("shortening the grant shortens its history with it", async () => {
+  it("shortening the grant leaves its history as it was: the history is only ever extended", async () => {
     const { user, original } = await rotatedGrant();
+    const before = await historyRow(original);
     const soon = new Date(realNow() + 5 * day);
     expect((await patch(user, original.split(":")[0], { expiresAt: soon.toISOString() })).res.statusCode).toBe(200);
-    expect((await historyRow(original))!.expiresAt!.getTime()).toBe(soon.getTime());
+    expect((await historyRow(original))!.expiresAt!.getTime()).toBe(before!.expiresAt!.getTime());
+  });
+
+  it("a history that never expires stays so when the grant is given a date", async () => {
+    const { user, original } = await rotatedGrant();
+    const id = original.split(":")[0];
+    expect((await patch(user, id, { expiresAt: null })).res.statusCode).toBe(200);
+    expect((await historyRow(original))!.expiresAt).toBeNull();
+    expect((await patch(user, id, { expiresAt: new Date(realNow() + 5 * day).toISOString() })).res.statusCode).toBe(
+      200
+    );
+    expect((await historyRow(original))!.expiresAt).toBeNull();
+  });
+
+  it("a grant shortened into the past, cleaned up by the KV sweep and then reactivated still recognises its retired tokens", async () => {
+    const { handlers, reg, user, original, current } = await rotatedGrant();
+    const id = original.split(":")[0];
+    expect((await patch(user, id, { expiresAt: new Date(realNow() - day).toISOString() })).res.statusCode).toBe(200);
+    // the real KV cleanup: any mutating KV operation runs it in about 5% of the cases, forced here, and it deletes every
+    // expired row
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    await new PgKvStore(deps().prisma).get("anything");
+    await new Promise(r => setTimeout(r, 300));
+    vi.spyOn(Math, "random").mockRestore();
+    // the owner clears the expiry of the expired grant: the same refresh token works again
+    expect((await patch(user, id, { expiresAt: null })).res.statusCode).toBe(200);
+    expect((await tokenRow(current))!.expiresAt).toBeNull();
+    advanceClock(60_000); // past the leeway
+    const replay = await refresh(handlers, reg, original);
+    expect(replay.body.error_description).toMatch(/revoked/); // the retired token is still recognised
+    expect(await tokenRow(current)).toBeNull();
   });
 
   it("renaming the grant leaves its history alone", async () => {

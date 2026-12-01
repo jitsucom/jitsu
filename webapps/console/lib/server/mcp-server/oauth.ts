@@ -551,10 +551,12 @@ export class OAuthHandlers {
   }
 
   // Called from the PATCH /api/user/keys handler. A plain update for any key. For an MCP grant whose expiry is edited, the replay
-  // history gets the same expiry in the same transaction: it is kept for as long as the grant can be refreshed, so a grant that
-  // is extended (or set never to expire) would otherwise outlive its history, and a replayed token would then be a plain
-  // mismatch that leaves the grant active. The update takes the row lock first, so it runs one after the other with a rotation
-  // of the same grant, which writes both expiries too.
+  // history is EXTENDED to the new expiry in the same transaction (to never, when the grant is set never to expire): it is kept
+  // for as long as the grant can be refreshed, so a grant that is extended would otherwise outlive its history, and a replayed
+  // token would then be a plain mismatch that leaves the grant active. It is never shortened: an owner can shorten a grant and
+  // later clear its expiry to reactivate the same refresh token, and a history cut short in between would have been deleted by
+  // the KV cleanup of expired rows. The update takes the row lock first, so it runs one after the other with a rotation of the
+  // same grant, which writes both expiries too.
   updateUserApiTokenWithMcpHistory = async (
     refreshTokenId: string,
     data: { name?: string | null; expiresAt?: Date | null }
@@ -566,10 +568,12 @@ export class OAuthHandlers {
         include: { oauthClient: { select: { name: true } } },
       });
       if (updated.oauthClientId && Object.prototype.hasOwnProperty.call(data, "expiresAt")) {
-        await tx.kvStoreEntry.updateMany({
-          where: { key: REPLACED_REFRESH_PREFIX + refreshTokenId },
-          data: { expiresAt: updated.expiresAt },
-        });
+        const key = REPLACED_REFRESH_PREFIX + refreshTokenId;
+        const history = await tx.kvStoreEntry.findUnique({ where: { key } });
+        // a history that never expires stays so; otherwise it only moves to a later date, or to never
+        if (history?.expiresAt && (updated.expiresAt === null || updated.expiresAt > history.expiresAt)) {
+          await tx.kvStoreEntry.update({ where: { key }, data: { expiresAt: updated.expiresAt } });
+        }
       }
       return updated;
     });
