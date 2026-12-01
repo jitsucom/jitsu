@@ -8,6 +8,10 @@ import ts from "typescript";
  * ignored (a message may say "token"); every other value is looked at: an identifier, the last name of a property access, a
  * shorthand property, the parts of a template. Values that cannot carry the secret (`!!token`, `typeof token`, `x.length`,
  * `Object.keys(x)`, `Boolean(x)`) are skipped.
+ *
+ * The receiver of a method call is looked at too: `processedParams.join(",")` and `req.headers.authorization.substring(7)` hand
+ * the parameters and the header to the log. Only a method that answers a yes/no or a position says nothing about the value it
+ * is called on (see ANSWERS_A_FACT).
  */
 export type Finding = { line: number; name: string; call: string };
 
@@ -40,6 +44,22 @@ const DENIED = new Set(
   ].map(n => n.toLowerCase())
 );
 const norm = (name: string) => name.toLowerCase().replace(/[_-]/g, "");
+
+// methods whose answer is a yes/no or a position: `cookies.has("a")` or `authorization.startsWith("Bearer ")` does not hand the
+// value to the log, so what they are called on is not looked at. Every other method (`join`, `slice`, `substring`, `toString`,
+// `trim`, `split`, `filter`, ...) returns something made from its receiver, so the receiver is.
+const ANSWERS_A_FACT = new Set([
+  "has",
+  "includes",
+  "startsWith",
+  "endsWith",
+  "indexOf",
+  "lastIndexOf",
+  "some",
+  "every",
+  "test",
+  "hasOwnProperty",
+]);
 
 export function findSecretsInLogCalls(source: string, fileName = "file.ts", extraDenied: string[] = []): Finding[] {
   const denied = new Set([...DENIED, ...extraDenied.map(norm)]);
@@ -127,6 +147,22 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
       inspect(n.whenTrue, out);
       inspect(n.whenFalse, out);
       return;
+    }
+    if (ts.isCallExpression(n)) {
+      // `x.join(",")` and `x["join"](",")`: the name of the method is looked at like any other name, the arguments as before,
+      // and so is the receiver, because the value of the call is made from it
+      const callee = n.expression;
+      const method = ts.isPropertyAccessExpression(callee)
+        ? callee.name.text
+        : ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression)
+        ? callee.argumentExpression.text
+        : undefined;
+      if (method !== undefined && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))) {
+        out.push(method);
+        if (!ANSWERS_A_FACT.has(method)) inspect(callee.expression, out);
+        n.arguments.forEach(a => inspect(a, out));
+        return;
+      }
     }
     ts.forEachChild(n, c => inspect(c, out));
   };

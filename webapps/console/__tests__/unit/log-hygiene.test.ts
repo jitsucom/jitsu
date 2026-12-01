@@ -34,6 +34,20 @@ describe("the checker finds a credential in the arguments of a log call", () => 
     ['log.atInfo().log("x", user["password"])', "password"],
     ["log.atInfo().log(`got ${body[`token`]}`)", "token"],
     ['log.atInfo().log("x", cookies[name])', "cookies"],
+    // a method call is made from what it is called on: the receiver is looked at, not only the name of the method
+    ['log.atDebug().log("query", processedParams.join(","))', "processedParams"],
+    ['console.error(req.headers.authorization.substring("bearer ".length))', "authorization"],
+    ["console.error(token.slice(0, 8))", "token"],
+    ['log.atInfo().log("x", token.toString())', "token"],
+    ['log.atInfo().log("x", password?.trim())', "password"],
+    ['log.atInfo().log("x", token["slice"](0, 4))', "token"],
+    ['log.atInfo().log("x", authorization.trim().toLowerCase())', "authorization"],
+    ['log.atInfo().log("x", getHeaders().authorization.split(" ")[1])', "authorization"],
+    ['log.atInfo().log("x", { value: cookies.get("session") })', "cookies"],
+    ['log.atError().withCause(new Error(token.slice(0, 4))).log("x")', "token"],
+    ["log.atInfo().log(`got ${apiKey.substring(0, 4)}`)", "apiKey"],
+    // the name of the method is looked at like any other name: a method called password() returns one
+    ['log.atInfo().log("x", vault.password())', "password"],
   ])("%s", (code, name) => {
     expect(names(code)).toContain(name);
   });
@@ -103,6 +117,17 @@ describe("the checker leaves alone what cannot carry a secret", () => {
     'log.atInfo().log("x", { n: stats["cookies_total"] })',
     'log.atInfo().log("x", { n: req.headers["user-agent"] })',
     'log.atInfo().log("x", !!user["password"])',
+    // a method that only answers a yes/no or a position does not hand the value over
+    'log.atInfo().log("x", { present: cookies.has("session") })',
+    'log.atInfo().log("x", { bearer: authorization.startsWith("Bearer ") })',
+    'log.atInfo().log("x", { found: token.includes("x"), at: token.indexOf("x") })',
+    'log.atInfo().log("x", { any: tokens.some(t => t.expired), all: tokens.every(t => t.ok) })',
+    // a receiver that is not a credential, and a safe wrapper as the receiver
+    'log.atInfo().log("x", names.join(","))',
+    'log.atInfo().log("x", ms.elapsedMs())',
+    'log.atInfo().log("x", users.map(u => u.id))',
+    'log.atInfo().log("x", { n: processedParams.length })',
+    'log.atInfo().log("x", Object.keys(userInfo).join(","))',
   ])("%s", code => {
     expect(names(code)).toEqual([]);
   });
