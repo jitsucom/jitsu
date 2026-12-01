@@ -125,6 +125,12 @@ export class McpServer {
     }
   };
 
+  // ─── Used by /api/user/keys PATCH handler ───────────────────────────────
+  updateUserApiTokenWithMcpHistory = (
+    refreshTokenId: string,
+    data: { name?: string | null; expiresAt?: Date | null }
+  ) => this.oauth.updateUserApiTokenWithMcpHistory(refreshTokenId, data);
+
   // ─── Used by /api/user/keys DELETE handler ──────────────────────────────
   deleteUserApiTokenWithMcpCascade = (refreshTokenId: string) =>
     this.oauth.deleteUserApiTokenWithMcpCascade(refreshTokenId);

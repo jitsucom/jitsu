@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import crypto from "node:crypto";
-import { randomId } from "juava";
+import { createHash, randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
 import { OAuthHandlers } from "../../lib/server/mcp-server/oauth";
 import { PUBLIC_CLIENT_MARKER } from "../../lib/server/mcp-server/clients";
 import { PgKvStore } from "../../lib/server/kv";
 import { McpServer } from "../../lib/server/mcp-server";
+import keysRoute from "../../pages/api/user/keys";
 import { PUBLIC_CLIENT_REFRESH_LIMIT, PUBLIC_CLIENT_REFRESH_WINDOW_MS } from "../../lib/server/mcp-server/oauth";
 
 // JITSU-207 item 3: a client that registers with token_endpoint_auth_method "none" is a public client. It gets no secret
@@ -1274,4 +1275,137 @@ describe("a real rotation racing a real revocation of the same grant", () => {
       expect(await deps().prisma.oAuthAccessToken.count({ where: { refreshTokenId: id } })).toBe(0);
     }
   });
+});
+
+describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
+  const day = 86_400_000;
+  const none = { token_endpoint_auth_method: "none" };
+  // the route authenticates with a key of the user's own, like the key editor's session would
+  async function patch(user: any, id: string, body: any) {
+    const secret = randomId(24);
+    const key = await deps().prisma.userApiToken.create({
+      data: { hint: "x***", hash: createHash(secret), userId: user.internalId },
+    });
+    const res: any = {
+      statusCode: 200,
+      body: undefined as any,
+      headers: {} as Record<string, any>,
+      status(code: number) {
+        this.statusCode = code;
+        return this;
+      },
+      json(b: any) {
+        this.body = b;
+        return this;
+      },
+      send(b: any) {
+        this.body = b;
+        return this;
+      },
+      setHeader(k: string, v: any) {
+        this.headers[k] = v;
+      },
+      getHeader(k: string) {
+        return this.headers[k];
+      },
+      end() {},
+    };
+    await (keysRoute as any)(
+      {
+        method: "PATCH",
+        headers: { authorization: `Bearer ${key.id}:${secret}` },
+        query: { id },
+        body,
+        cookies: {},
+        url: "/",
+      },
+      res
+    );
+    return { res };
+  }
+  const historyKey = (refreshToken: string) => "oauth:refresh-replaced:" + refreshToken.split(":")[0];
+  const historyRow = (refreshToken: string) =>
+    deps().prisma.kvStoreEntry.findUnique({ where: { key: historyKey(refreshToken) } });
+
+  async function rotatedGrant() {
+    const handlers = newHandlers();
+    const { reg, user, tokens } = await connect(handlers, none);
+    const t1 = await refresh(handlers, reg, tokens.refresh_token); // the first token is now in the history
+    expect(t1.statusCode).toBe(200);
+    return { handlers, reg, user, original: tokens.refresh_token, current: t1.body.refresh_token as string };
+  }
+
+  it("extending the grant extends its history, so a replay long after the last rotation still revokes it", async () => {
+    const { handlers, reg, user, original, current } = await rotatedGrant();
+    const inAYear = new Date(realNow() + 365 * day);
+    const { res } = await patch(user, original.split(":")[0], { expiresAt: inAYear.toISOString() });
+    expect(res.statusCode).toBe(200);
+    expect((await tokenRow(current))!.expiresAt!.getTime()).toBe(inAYear.getTime());
+    expect((await historyRow(original))!.expiresAt!.getTime()).toBe(inAYear.getTime());
+    advanceClock(40 * day); // past the 30 days of the last rotation, well inside the grant
+    const replay = await refresh(handlers, reg, original);
+    expect(replay.body.error_description).toMatch(/revoked/);
+    expect(await tokenRow(current)).toBeNull();
+  });
+
+  it("setting the grant never to expire sets its history never to expire too", async () => {
+    const { handlers, reg, user, original, current } = await rotatedGrant();
+    const { res } = await patch(user, original.split(":")[0], { expiresAt: null });
+    expect(res.statusCode).toBe(200);
+    expect((await tokenRow(current))!.expiresAt).toBeNull();
+    expect((await historyRow(original))!.expiresAt).toBeNull();
+    advanceClock(200 * day);
+    const replay = await refresh(handlers, reg, original);
+    expect(replay.body.error_description).toMatch(/revoked/);
+  });
+
+  it("shortening the grant shortens its history with it", async () => {
+    const { user, original } = await rotatedGrant();
+    const soon = new Date(realNow() + 5 * day);
+    expect((await patch(user, original.split(":")[0], { expiresAt: soon.toISOString() })).res.statusCode).toBe(200);
+    expect((await historyRow(original))!.expiresAt!.getTime()).toBe(soon.getTime());
+  });
+
+  it("renaming the grant leaves its history alone", async () => {
+    const { user, original } = await rotatedGrant();
+    // give the history an expiry of its own, so that any write to it would show
+    const marker = new Date(realNow() + 12 * day);
+    await deps().prisma.kvStoreEntry.update({ where: { key: historyKey(original) }, data: { expiresAt: marker } });
+    const { res } = await patch(user, original.split(":")[0], { name: "renamed" });
+    expect(res.statusCode).toBe(200);
+    expect(res.body.name).toBe("renamed");
+    expect((await historyRow(original))!.expiresAt!.getTime()).toBe(marker.getTime());
+  });
+
+  it("a grant with no history yet and a key that is not an MCP grant are edited as before", async () => {
+    const fresh = await connect(newHandlers(), none); // never rotated: no history row
+    const soon = new Date(realNow() + 5 * day);
+    const grant = await patch(fresh.user, fresh.tokens.refresh_token.split(":")[0], { expiresAt: soon.toISOString() });
+    expect(grant.res.statusCode).toBe(200);
+    expect(new Date(grant.res.body.expiresAt).getTime()).toBe(soon.getTime());
+    expect(await historyRow(fresh.tokens.refresh_token)).toBeNull(); // nothing was created
+    const plain = await ownKey(fresh.user);
+    const edited = await patch(fresh.user, plain.id, { name: "plain key", expiresAt: soon.toISOString() });
+    expect(edited.res.statusCode).toBe(200);
+    expect(edited.res.body.name).toBe("plain key");
+    expect(edited.res.body.mcpClientName).toBeNull();
+    expect(
+      await deps().prisma.kvStoreEntry.findUnique({ where: { key: "oauth:refresh-replaced:" + plain.id } })
+    ).toBeNull();
+  });
+
+  it("another user's grant is still a 404 and its history is not touched", async () => {
+    const { original } = await rotatedGrant();
+    const stranger = (await seedWorkspace()).user;
+    const before = await historyRow(original);
+    const { res } = await patch(stranger, original.split(":")[0], { expiresAt: null });
+    expect(res.statusCode).toBe(404);
+    expect((await historyRow(original))!.expiresAt!.getTime()).toBe(before!.expiresAt!.getTime());
+  });
+
+  async function ownKey(user: any) {
+    return deps().prisma.userApiToken.create({
+      data: { hint: "y***", hash: createHash(randomId(24)), userId: user.internalId },
+    });
+  }
 });

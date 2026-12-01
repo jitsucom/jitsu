@@ -550,6 +550,30 @@ export class OAuthHandlers {
     };
   }
 
+  // Called from the PATCH /api/user/keys handler. A plain update for any key. For an MCP grant whose expiry is edited, the replay
+  // history gets the same expiry in the same transaction: it is kept for as long as the grant can be refreshed, so a grant that
+  // is extended (or set never to expire) would otherwise outlive its history, and a replayed token would then be a plain
+  // mismatch that leaves the grant active. The update takes the row lock first, so it runs one after the other with a rotation
+  // of the same grant, which writes both expiries too.
+  updateUserApiTokenWithMcpHistory = async (
+    refreshTokenId: string,
+    data: { name?: string | null; expiresAt?: Date | null }
+  ) =>
+    this.deps.prisma.$transaction(async tx => {
+      const updated = await tx.userApiToken.update({
+        where: { id: refreshTokenId },
+        data,
+        include: { oauthClient: { select: { name: true } } },
+      });
+      if (updated.oauthClientId && Object.prototype.hasOwnProperty.call(data, "expiresAt")) {
+        await tx.kvStoreEntry.updateMany({
+          where: { key: REPLACED_REFRESH_PREFIX + refreshTokenId },
+          data: { expiresAt: updated.expiresAt },
+        });
+      }
+      return updated;
+    });
+
   // Called from the DELETE /api/user/keys handler for every key delete.
   // For non-MCP tokens (oauthClientId null) this is a plain delete; for MCP
   // tokens it also nukes the access tokens and the OAuthClient row, in the
