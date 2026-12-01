@@ -213,23 +213,93 @@ const EVENT_HANDLERS = [
   "webkittransitionend",
   "wheel",
 ];
-const NAMES = EVENT_HANDLERS.join("|");
-const INLINE_HANDLER = new RegExp(
-  `(?<![\\w.-])on(?:${NAMES})\\s*=\\s*\\\\?["'\`]` + // a quoted value, anywhere
-    `|<[a-z][^<>]*?\\son(?:${NAMES})\\s*=\\s*[^\\s"'\`=<>{]` + // an unquoted value, inside an opening tag
-    `|setAttribute\\(\\s*["'\`]on[a-z]+`,
-  "i"
+const HANDLER_NAMES = new Set(EVENT_HANDLERS);
+
+// Reads the opening tag that starts at `start` (the "<") the way a browser does: an attribute value in quotes is one unit, so a
+// ">" or the text "onclick=x" inside `title="..."` is not part of the tag's syntax. Returns where the tag ends and the handler
+// attributes in it, or undefined when this is not an HTML tag (a comparison, a generic type, a JSX prop with an expression),
+// which is then left alone. Attribute names are restricted to what real ones look like, so code is not mistaken for a tag.
+function readTag(source: string, start: number) {
+  const limit = Math.min(source.length, start + 4000);
+  const isSpace = (c: string) => c === " " || c === "\n" || c === "\t" || c === "\r";
+  let i = start + 1;
+  while (i < limit && /[\w:.-]/.test(source[i])) i++;
+  const hits: { index: number; text: string }[] = [];
+  while (i < limit) {
+    while (i < limit && isSpace(source[i])) i++;
+    const c = source[i];
+    if (c === ">") return { end: i + 1, hits };
+    if (c === "/") {
+      i++;
+      continue;
+    }
+    const nameStart = i;
+    while (i < limit && /[\w:.@$\-{}[\]]/.test(source[i])) i++;
+    if (i === nameStart) return undefined; // not an attribute name: this is code, or a "<" in text
+    const name = source.slice(nameStart, i).toLowerCase();
+    let j = i;
+    while (j < limit && isSpace(source[j])) j++;
+    if (source[j] !== "=") continue; // an attribute without a value
+    j++;
+    while (j < limit && isSpace(source[j])) j++;
+    // a quote, possibly escaped by a backslash when the markup sits in a JS string ( onclick=\"go()\" )
+    const q = source[j] === "\\" ? source[j + 1] : source[j];
+    const quoted = q === '"' || q === "'" || q === "`";
+    let valueStart = j;
+    if (quoted) {
+      valueStart = j + (source[j] === "\\" ? 2 : 1);
+      const close = source.indexOf(q, valueStart);
+      if (close < 0 || close >= limit) return undefined;
+      i = close + 1;
+    } else {
+      while (i < limit && j < limit && !isSpace(source[j]) && source[j] !== ">") j++;
+      if (j === valueStart) return undefined;
+      i = j;
+    }
+    // an unquoted value that starts with "{" is a JSX expression (a prop), not an HTML attribute; "${" is a template placeholder
+    const jsxExpression = !quoted && source[valueStart] === "{";
+    if (name.startsWith("on") && HANDLER_NAMES.has(name.slice(2)) && !jsxExpression) {
+      hits.push({ index: nameStart, text: source.slice(nameStart, Math.min(i, nameStart + 60)) });
+    }
+  }
+  return undefined;
+}
+
+// A handler written outside any tag: markup built up piece by piece (`html += ' onmouseover="x"'`), and setAttribute.
+const LOOSE_HANDLER = new RegExp(
+  `(?<![\\w.-])on(?:${[...HANDLER_NAMES].join("|")})\\s*=\\s*\\\\?["'\`]|setAttribute\\(\\s*["'\`]on[a-z]+`,
+  "gi"
 );
 
-// Every inline handler in a source text, with the line it starts on. The pattern is matched against the whole text, not line by
-// line: a quoted value or an attribute name that starts on the next line (`onclick=\n"go()"`, `setAttribute(\n"onclick"`) is
-// the same handler, and formatters break lines like that.
-const INLINE_HANDLERS = new RegExp(INLINE_HANDLER.source, "gi");
-const inlineHandlers = (source: string) =>
-  [...source.matchAll(INLINE_HANDLERS)].map(m => ({
-    line: source.slice(0, m.index).split("\n").length,
-    text: m[0].replace(/\s+/g, " ").slice(0, 60),
-  }));
+// Every inline handler in a source text, with the line it starts on. The text is read as a whole, not line by line: a value or a
+// name on the next line is the same handler, and formatters break lines like that.
+const inlineHandlers = (source: string) => {
+  const found: { index: number; text: string }[] = [];
+  const spans: [number, number][] = [];
+  let tagEnd = 0;
+  for (const m of source.matchAll(/<[a-z]/gi)) {
+    if (m.index! < tagEnd) continue; // inside a tag that was already read
+    const tag = readTag(source, m.index!);
+    if (!tag) continue;
+    found.push(...tag.hits);
+    spans.push([m.index!, tag.end]);
+    tagEnd = tag.end;
+  }
+  // what is outside the tags that were read: the tags are blanked (newlines kept) so a quoted value in them is not read twice
+  let outside = "";
+  let from = 0;
+  for (const [a, b] of spans) {
+    outside += source.slice(from, a) + source.slice(a, b).replace(/[^\n]/g, " ");
+    from = b;
+  }
+  outside += source.slice(from);
+  for (const m of outside.matchAll(LOOSE_HANDLER)) {
+    found.push({ index: m.index!, text: m[0].replace(/\s+/g, " ").slice(0, 60) });
+  }
+  return found
+    .sort((x, y) => x.index - y.index)
+    .map(h => ({ line: source.slice(0, h.index).split("\n").length, text: h.text.replace(/\s+/g, " ") }));
+};
 
 describe("the inline event-handler pattern", () => {
   it.each([
@@ -247,7 +317,7 @@ describe("the inline event-handler pattern", () => {
     '<div onpointerrawupdate="p()"></div>',
     "`<form onsubmit=${handler}>`",
   ])("matches %s", sample => {
-    expect(INLINE_HANDLER.test(sample)).toBe(true);
+    expect(inlineHandlers(sample).length).toBeGreaterThan(0);
   });
 
   it.each([
@@ -268,7 +338,7 @@ describe("the inline event-handler pattern", () => {
     '<Step onDone="next" />',
     "a < b && onclick = c",
   ])("does not match %s", sample => {
-    expect(INLINE_HANDLER.test(sample)).toBe(false);
+    expect(inlineHandlers(sample)).toEqual([]);
   });
 });
 
@@ -290,6 +360,67 @@ describe("inlineHandlers", () => {
     expect(inlineHandlers("<Button\n  onClick={run}\n  onChange={e => set(e)}\n/>")).toEqual([]);
     expect(inlineHandlers('<script\n  data-onload="Loaded"\n></script>')).toEqual([]);
     expect(inlineHandlers('const onboarding =\n  "yes";')).toEqual([]);
+  });
+});
+
+describe("inlineHandlers reads attributes the way the browser does: a quoted value is one unit", () => {
+  it.each([
+    '<a title="Use onclick=save()">x</a>',
+    "<a title='say onclick=\"go()\" to run it'>x</a>",
+    '<a title="onclick=go()" href="/x">x</a>',
+    '<div data-help="set onerror=handler on the img">x</div>',
+    '`<a title="Use onclick=save() here">${label}</a>`',
+    '<a\n  title="two\nonclick=go()\nlines">x</a>',
+  ])("does not match text inside a quoted attribute value: %s", sample => {
+    expect(inlineHandlers(sample)).toEqual([]);
+  });
+
+  it.each([
+    '<a title="Amount > limit" onclick=save()>x</a>',
+    '<a title="Amount > limit" onclick="save()">x</a>',
+    "<a title='a > b' onmouseover=go()>x</a>",
+    '<a href="/x?a=1&b=2" title="x" onclick=go()>x</a>',
+    '`<a title="${t}" onclick=${handler}>x</a>`',
+    '<img alt="a > b" src="/x.png" onerror=alert(1)>',
+  ])("matches a real handler that follows a quoted value, also one containing > : %s", sample => {
+    expect(inlineHandlers(sample)).toHaveLength(1);
+  });
+
+  it.each([
+    // names are not case sensitive in HTML
+    '<a ONCLICK="go()">x</a>',
+    "<a onClick=go()>x</a>",
+    // markup inside a JS string, with escaped quotes around a value that contains >
+    '<a title=\\"a > b\\" onclick=go()>x</a>',
+    "<a title=\\'a > b\\' onclick=\\'go()\\'>x</a>",
+    // a comparison before markup in the same source must not swallow the markup
+    "if (a<b) { html = '<i onclick=\"x\">y</i>'; } const t = c>d;",
+    "const ok = x<y && z>w; el.innerHTML = `<p onmouseover=${f}>t</p>`;",
+  ])("matches %s", sample => {
+    expect(inlineHandlers(sample)).toHaveLength(1);
+  });
+
+  it("finds a handler at the end of a long tag, up to the 3000 characters of attributes that real markup can have", () => {
+    const attrs = 'data-x="1" '.repeat(270); // about 3000 characters
+    expect(inlineHandlers(`<a ${attrs} onclick=go()>x</a>`)).toHaveLength(1);
+  });
+
+  it.each([
+    // a tag that is only text inside a quoted value is not a tag
+    '<a title="see <b onclick=go()> for details">x</a>',
+    "<a title='<img onerror=alert(1)>'>x</a>",
+  ])("does not read a tag that sits inside a quoted attribute value: %s", sample => {
+    expect(inlineHandlers(sample)).toEqual([]);
+  });
+
+  it("reports one hit per handler and the line it is on", () => {
+    const source = '<a title="Amount > limit"\n  onclick=save()\n  onmouseover="go()">x</a>';
+    expect(inlineHandlers(source).map(h => h.line)).toEqual([2, 3]);
+  });
+
+  it("does not let a tag that is not HTML (a comparison, a generic type) hide or invent a handler", () => {
+    expect(inlineHandlers("if (a<b && c>d) {}\nconst x: Array<string> = [];")).toEqual([]);
+    expect(inlineHandlers("const a = 1 < 2;\nel.innerHTML = '<b onclick=\"x\">y</b>';")).toHaveLength(1);
   });
 });
 
