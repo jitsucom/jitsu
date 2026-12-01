@@ -7,7 +7,8 @@ import path from "node:path";
 const recorded = vi.hoisted(() => {
   const lines: string[] = [];
   const text = (v: unknown): string => {
-    if (v instanceof Error) return `${v.name}: ${v.message}`;
+    // the logger prints the stack of a cause, which can hold what the message no longer does
+    if (v instanceof Error) return `${v.name}: ${v.message}${v.stack ? "\n" + v.stack : ""}`;
     if (typeof v === "string") return v;
     try {
       return JSON.stringify(v) ?? String(v);

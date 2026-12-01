@@ -79,6 +79,22 @@ describe("the checker finds a credential in the arguments of a log call", () => 
     ["console.error((0, token.slice)(0, 4))", "token"],
     ["console.error((token?.slice)(0, 4))", "token"],
     ["console.error(token.slice.bind(token)(0, 4))", "token"],
+    // an index written as a literal behind a type assertion or parentheses is still that property
+    ['console.error(req.headers["authorization" as const])', "authorization"],
+    ['console.error(req.headers[("authorization")])', "authorization"],
+    ['console.error(req.headers[<const>"authorization"])', "authorization"],
+    ['console.error(req.headers["authorization" satisfies string])', "authorization"],
+    ['console.error(req.cookies["oidc-session" as const])', "cookies"],
+    ['console.error(req.headers.get("authorization" as const))', "authorization"],
+    ['console.error(getHeader(req, "authorization" as const))', "authorization"],
+    ['console.error(req["cookies" as const]["oidc-session"])', "cookies"],
+    ['console.error(req[("cookies")]?.["oidc-session"])', "cookies"],
+    ['console.error(token["slice" as const](0, 4))', "token"],
+    // a built-in written with a bracket or through globalThis is the same built-in
+    ['console.error(Object["keys"]({ [token]: 1 }))', "token"],
+    ['console.error(Object.keys(Object["assign"]({}, { [token]: true })))', "token"],
+    ["console.error(globalThis.Object.keys({ [token]: 1 }))", "token"],
+    ['console.error(Object["keys"](Object["assign"]({}, { ...{ [token]: 1 } })))', "token"],
     // the keys of an object are the value when the key is computed from it
     ["console.error(Object.keys({ [token]: true }))", "token"],
     ["console.error(Object.keys({ [`k_${token}`]: 1 }))", "token"],
@@ -232,6 +248,20 @@ describe("the checker leaves alone what cannot carry a secret", () => {
     'log.atInfo().log("x", (cookies.has)("a"))',
     'log.atInfo().log("x", (Object.keys)(userInfo))',
     'log.atInfo().log("x", (Object.hasOwn)(req.cookies, "oidc-session"))',
+    // the same built-ins written with brackets or through globalThis keep their exemption
+    'log.atInfo().log("x", Object["keys"](userInfo))',
+    'log.atInfo().log("x", Object["hasOwn"](req.cookies, "a"))',
+    'log.atInfo().log("x", Object["prototype"]["hasOwnProperty"]["call"](cookies, "a"))',
+    'log.atInfo().log("x", Array["isArray"](tokens))',
+    'log.atInfo().log("x", Reflect["has"](tokens, "a"))',
+    'log.atInfo().log("x", globalThis.Object.keys(userInfo))',
+    'log.atInfo().log("x", window.Object.keys(userInfo))',
+    'log.atInfo().log("x", global.Object.hasOwn(cookies, "a"))',
+    'log.atInfo().log("x", self.Array.isArray(tokens))',
+    'log.atInfo().log("x", (Boolean)(token))',
+    // an index that is not a credential name, behind a type assertion or parentheses
+    'log.atInfo().log("x", req.headers["user-agent" as const])',
+    'log.atInfo().log("x", req.headers[("user-agent")])',
     // not a log call, however it is written
     'notALogger["push"](token)',
     'something["log"](token)',

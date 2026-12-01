@@ -93,6 +93,9 @@ const ANSWERS_A_BOOLEAN_CALLEES = new Set([
   "Number.isInteger",
 ]);
 
+// `globalThis.Object.keys` is `Object.keys`
+const GLOBAL_OBJECTS = new Set(["globalThis", "window", "global", "self"]);
+
 // an expression with the wrappers that do not change its value taken off: `x!`, `(x)`, `x as T`, `<T>x`, `x satisfies T`,
 // and the comma form `(0, x)`
 function unwrap(e: ts.Expression): ts.Expression {
@@ -109,14 +112,33 @@ function unwrap(e: ts.Expression): ts.Expression {
   return e;
 }
 
+// the text of a string written as a literal, also behind `as const`, `<const>` or parentheses: `"authorization" as const`
+function literalText(e: ts.Expression): string | undefined {
+  const x = unwrap(e);
+  return ts.isStringLiteralLike(x) ? x.text : undefined;
+}
+
 // the name after the dot or in a literal bracket, and what it is read from: `console.error` and `console["error"]`
 function member(e: ts.Expression): { name: string; object: ts.Expression } | undefined {
   const x = unwrap(e);
   if (ts.isPropertyAccessExpression(x)) return { name: x.name.text, object: x.expression };
-  if (ts.isElementAccessExpression(x) && ts.isStringLiteralLike(x.argumentExpression)) {
-    return { name: x.argumentExpression.text, object: x.expression };
+  if (ts.isElementAccessExpression(x)) {
+    const name = literalText(x.argumentExpression);
+    if (name !== undefined) return { name, object: x.expression };
   }
   return undefined;
+}
+
+// the name of a chain as written with dots, whatever way each part is spelled: `Object.keys`, `Object["keys"]` and
+// `globalThis.Object.keys` are all "Object.keys"; "" when a part is not a plain name
+function dottedName(raw: ts.Expression): string {
+  const e = unwrap(raw);
+  if (ts.isIdentifier(e)) return e.text;
+  const m = member(e);
+  if (!m) return "";
+  const object = dottedName(m.object);
+  if (object === "") return "";
+  return GLOBAL_OBJECTS.has(object) ? m.name : `${object}.${m.name}`;
 }
 
 // the last name of a chain, however it is written: `req.cookies`, `req["cookies"]`, `cookies`, `req.cookies!`,
@@ -125,7 +147,7 @@ function lastName(raw: ts.Expression): string {
   const e = unwrap(raw);
   if (ts.isPropertyAccessExpression(e)) return e.name.text;
   if (ts.isIdentifier(e)) return e.text;
-  if (ts.isElementAccessExpression(e) && ts.isStringLiteralLike(e.argumentExpression)) return e.argumentExpression.text;
+  if (ts.isElementAccessExpression(e)) return literalText(e.argumentExpression) ?? "";
   return "";
 }
 
@@ -183,8 +205,8 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
     return undefined;
   };
 
-  // `Object.keys`, `(Object.keys)`, `Object . keys`
-  const calleeText = (call: ts.CallExpression) => unwrap(call.expression).getText(sf).replace(/\s+/g, "");
+  // `Object.keys`, `(Object.keys)`, `Object["keys"]`, `globalThis.Object.keys`: all "Object.keys"
+  const calleeText = (call: ts.CallExpression) => dottedName(call.expression);
 
   // what the keys of an object are made from: only an object literal with a computed key can hand a value to the list of keys
   // (`Object.keys({ [token]: 1 })` is `[token]`; `Object.keys(userInfo)` and `Object.keys({ a: token })` are names)
@@ -229,7 +251,7 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
       return;
     }
     if (ts.isElementAccessExpression(n)) {
-      const index = n.argumentExpression;
+      const index = unwrap(n.argumentExpression);
       // `x["0"]` reads the same element as `x[0]`: an index made of digits is a position, not a property name
       if (ts.isStringLiteralLike(index) && !/^\d+$/.test(index.text)) {
         // a literal index is a property name, like the name after a dot: `req.headers["authorization"]` is the
@@ -271,14 +293,20 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
         if (!ANSWERS_A_FACT.has(m.name)) {
           inspect(m.object, out);
           // a name given as a string is a lookup: `req.headers.get("authorization")` reads the header
-          n.arguments.forEach(a => ts.isStringLiteralLike(a) && out.push(a.text));
+          n.arguments.forEach(a => {
+            const name = literalText(a);
+            if (name !== undefined) out.push(name);
+          });
         }
         n.arguments.forEach(a => inspect(a, out));
         return;
       }
       // `getHeader(req, "authorization")`
       if (ts.isIdentifier(unwrap(n.expression)))
-        n.arguments.forEach(a => ts.isStringLiteralLike(a) && out.push(a.text));
+        n.arguments.forEach(a => {
+          const name = literalText(a);
+          if (name !== undefined) out.push(name);
+        });
     }
     ts.forEachChild(n, c => inspect(c, out));
   };
