@@ -128,6 +128,29 @@ describe("the checker finds a credential in the arguments of a log call", () => 
     ['log.inDebug(sd ? l => l.log("no") : l => l.log("x", token))', "token"],
     ['log.inDebug(sd && (l => l.log("x", token)))', "token"],
     ['log.inDebug(cb || (l => l.log("x", token)))', "token"],
+    // a builder name is a builder only inside its own callback: each branch's own builder is checked
+    ['log.inDebug(v ? l => l.log("x", token) : m => m.log("b"))', "token"],
+    ['log.inDebug(v ? l => l.log("b") : m => m.log("x", token))', "token"],
+    // a name that is picked by a condition: every possible name is looked at
+    ['console.error(req.headers[c ? "authorization" : "user-agent"])', "authorization"],
+    ['console.error(req.headers[c ? "user-agent" : "authorization"])', "authorization"],
+    ['console.error(req.headers[a || "authorization"])', "authorization"],
+    ['console.error(req.headers[(a ?? "authorization") as string])', "authorization"],
+    ['console.error(req.headers.get(c ? "authorization" : "x"))', "authorization"],
+    ['console.error(req.headers.get(a ?? "authorization"))', "authorization"],
+    ['console.error(getHeader(req, c ? "authorization" : "x"))', "authorization"],
+    ['console.error(req[c ? "cookies" : "cookie"]["oidc-session"])', "cookies"],
+    ['console.error(req.cookies[c ? "a" : "b"])', "cookies"],
+    ['console.error(token[c ? "slice" : "trim"](0))', "token"],
+    ['console.error(req.headers[c ? "user-agent" : token])', "token"],
+    ['console.error(req[c ? "other" : "cookies"]["oidc-session"])', "cookies"],
+    ['console.error(token[c ? "includes" : "slice"](0))', "token"],
+    ['console.error(processedParams[c ? "0" : name])', "processedParams"],
+    // only the message of console.assert is printed, but the rest is
+    ["console.assert(false, token)", "token"],
+    ['console.assert(ok, "m", token)', "token"],
+    ['console.assert(console.error(token), "m")', "token"],
+    ['console.assert.apply(console, [token, "m"])', "token"],
     ['log.inDebug(cb ?? (l => l.log("x", token)))', "token"],
     ['log.inDebug((l => l.log("x", token)) ?? cb)', "token"],
     ['log.inDebug((l => l.log("x", token)) || cb)', "token"],
@@ -339,6 +362,23 @@ describe("the checker leaves alone what cannot carry a secret", () => {
     'log.inDebug(l => 1); l.log("x", token)',
     'log.inDebug(l => l.log("x")); log.inDebug(m => l.log("x", token))',
     'log.at("info").log("x", id)',
+    // the first argument of console.assert is a condition, not printed
+    'console.assert(token, "missing access token")',
+    'console["assert"](token, "m")',
+    'console.assert.call(console, token, "m")',
+    'console.assert(!token, "m")',
+    'console.assert(tokens.has(a), "m")',
+    'console.assert(authorization, "no header", req.url)',
+    // a builder name from one callback is not a builder outside it, nor in the other callback
+    'log.inDebug(verbose ? math => math.log("debug") : (math.log(token), l => l.log("ok")))',
+    'log.inDebug(v ? l => l.log("a") : (l.log(token), m => m.log("b")))',
+    'log.inDebug(v ? l => m.log("x", token) : m => l.log("b"))',
+    // methods picked by a condition that both only answer a boolean or a position
+    'log.atInfo().log("x", tokens[c ? "includes" : "startsWith"](token))',
+    // names picked by a condition that are not credentials
+    'log.atInfo().log("x", req.headers[c ? "user-agent" : "x-id"])',
+    'log.atInfo().log("x", req.headers.get(c ? "user-agent" : "x-id"))',
+    'log.atInfo().log("x", getHeader(req, c ? "a" : "b"))',
     // not a log call, however it is written
     'notALogger["push"](token)',
     'something["log"](token)',

@@ -134,6 +134,13 @@ const PICKS_AN_OPERAND = new Set<ts.SyntaxKind>([
   ts.SyntaxKind.AmpersandAmpersandToken,
 ]);
 
+// every string literal a value can be: `c ? "authorization" : "user-agent"` is both, `a || "authorization"` is one
+function literalTexts(raw: ts.Expression): string[] {
+  return valueBranches(raw)
+    .filter(ts.isStringLiteralLike)
+    .map(l => l.text);
+}
+
 // the name after the dot or in a literal bracket, and what it is read from: `console.error` and `console["error"]`
 function member(e: ts.Expression): { name: string; object: ts.Expression } | undefined {
   const x = unwrap(e);
@@ -160,11 +167,16 @@ function dottedName(raw: ts.Expression): string {
 // the last name of a chain, however it is written: `req.cookies`, `req["cookies"]`, `cookies`, `req.cookies!`,
 // `(req.cookies as Jar)`
 function lastName(raw: ts.Expression): string {
+  return lastNames(raw)[0] ?? "";
+}
+
+// the same, when the bracket holds a condition: `req[c ? "cookies" : "cookie"]` is both
+function lastNames(raw: ts.Expression): string[] {
   const e = unwrap(raw);
-  if (ts.isPropertyAccessExpression(e)) return e.name.text;
-  if (ts.isIdentifier(e)) return e.text;
-  if (ts.isElementAccessExpression(e)) return literalText(e.argumentExpression) ?? "";
-  return "";
+  if (ts.isPropertyAccessExpression(e)) return [e.name.text];
+  if (ts.isIdentifier(e)) return [e.text];
+  if (ts.isElementAccessExpression(e)) return literalTexts(e.argumentExpression);
+  return [];
 }
 
 export function findSecretsInLogCalls(source: string, fileName = "file.ts", extraDenied: string[] = []): Finding[] {
@@ -200,6 +212,8 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
   ]);
   // the names of the log builders given to the callbacks of `log.inDebug(l => ...)` that the scan is inside of
   const builders: string[] = [];
+  // the callbacks given to `inDebug` and the name each calls its builder: the name is a builder only inside that callback
+  const builderOf = new Map<ts.Node, string>();
   // `log.atError()`, `log.atInfo().withCause(e)`, also written with brackets or `?.`
   const levelCallInChain = (raw: ts.Expression): boolean => {
     const e = unwrap(raw);
@@ -273,21 +287,27 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
       return;
     }
     if (ts.isElementAccessExpression(n)) {
-      const index = unwrap(n.argumentExpression);
+      // the index can be picked by a condition (`headers[c ? "authorization" : "user-agent"]`): look at each possible value
+      const branches = valueBranches(n.argumentExpression);
       // `x["0"]` reads the same element as `x[0]`: an index made of digits is a position, not a property name
-      if (ts.isStringLiteralLike(index) && !/^\d+$/.test(index.text)) {
-        // a literal index is a property name, like the name after a dot: `req.headers["authorization"]` is the
-        // Authorization header and `tokens["expires_in"]` is a number
-        out.push(index.text);
+      const isName = (b: ts.Expression) => ts.isStringLiteralLike(b) && !/^\d+$/.test(b.text);
+      const names = branches.filter(isName).map(b => (b as ts.StringLiteralLike).text);
+      // a literal index is a property name, like the name after a dot: `req.headers["authorization"]` is the
+      // Authorization header and `tokens["expires_in"]` is a number
+      out.push(...names);
+      if (names.length > 0) {
         // except on a cookie jar: there the key is just the name of one cookie, and what is read is the cookie
         // (`req.cookies?.["oidc-session"]` and `req["cookies"]["oidc-session"]` are a signed session token)
-        const jar = lastName(n.expression);
-        if (norm(jar) === "cookies" || norm(jar) === "cookie") out.push(jar);
-        return;
+        for (const jar of lastNames(n.expression)) {
+          if (norm(jar) === "cookies" || norm(jar) === "cookie") out.push(jar);
+        }
       }
       // a computed or numeric index: the object may be the secret (`cookies[name]`, `processedParams[0]`), and so may the index
-      inspect(n.expression, out);
-      inspect(index, out);
+      const others = branches.filter(b => !isName(b));
+      if (others.length > 0) {
+        inspect(n.expression, out);
+        others.forEach(b => inspect(b, out));
+      }
       return;
     }
     if (ts.isShorthandPropertyAssignment(n)) {
@@ -309,16 +329,21 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
     if (ts.isCallExpression(n)) {
       // `x.join(",")`, `x["join"](",")` and `(x.join)(",")`: the name of the method is looked at like any other name, the
       // arguments as before, and so is the receiver, because the value of the call is made from it
+      // the method can be picked by a condition too: `token[c ? "slice" : "trim"](0)`
+      const callee = unwrap(n.expression);
       const m = member(n.expression);
-      if (m) {
-        out.push(m.name);
-        if (!ANSWERS_A_FACT.has(m.name)) {
-          inspect(m.object, out);
+      const methods = m
+        ? [m.name]
+        : ts.isElementAccessExpression(callee)
+        ? literalTexts(callee.argumentExpression)
+        : [];
+      if (methods.length > 0 && (m || ts.isElementAccessExpression(callee))) {
+        const object = m ? m.object : (callee as ts.ElementAccessExpression).expression;
+        out.push(...methods);
+        if (!methods.every(name => ANSWERS_A_FACT.has(name))) {
+          inspect(object, out);
           // a name given as a string is a lookup: `req.headers.get("authorization")` reads the header
-          n.arguments.forEach(a => {
-            const name = literalText(a);
-            if (name !== undefined) out.push(name);
-          });
+          n.arguments.forEach(a => out.push(...literalTexts(a)));
           n.arguments.forEach(a => inspect(a, out));
         }
         // a method that only answers a boolean or a position gives nothing back of what it is called on or with:
@@ -326,11 +351,7 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
         return;
       }
       // `getHeader(req, "authorization")`
-      if (ts.isIdentifier(unwrap(n.expression)))
-        n.arguments.forEach(a => {
-          const name = literalText(a);
-          if (name !== undefined) out.push(name);
-        });
+      if (ts.isIdentifier(unwrap(n.expression))) n.arguments.forEach(a => out.push(...literalTexts(a)));
     }
     ts.forEachChild(n, c => inspect(c, out));
   };
@@ -350,11 +371,22 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
   };
 
   const visit = (node: ts.Node) => {
+    const ownBuilder = builderOf.get(node);
+    if (ownBuilder !== undefined) {
+      builders.push(ownBuilder);
+      ts.forEachChild(node, visit);
+      builders.pop();
+      return;
+    }
     const logFunction = ts.isCallExpression(node) ? logFunctionOf(node) : undefined;
     if (ts.isCallExpression(node) && logFunction) {
       const names: string[] = [];
-      node.arguments.forEach(a => inspect(a, names));
       const m = member(logFunction);
+      // `console.assert(condition, message...)` only tests the condition; with `.call` the first argument is `this`
+      const way = unwrap(node.expression) === logFunction ? undefined : member(node.expression)?.name;
+      const skipped =
+        m?.name === "assert" && lastName(m.object) === "console" ? (way === "call" ? 2 : way === "apply" ? 0 : 1) : 0;
+      node.arguments.slice(skipped).forEach(a => inspect(a, names));
       if (m) causeArguments(m.object).forEach(a => inspect(a, names));
       for (const name of names) {
         if (denied.has(norm(name))) {
@@ -369,16 +401,22 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
     // `log.inDebug(l => l.log("x", token))`: in the callback, its first parameter is a log builder
     if (ts.isCallExpression(node)) {
       const callback = member(node.expression)?.name === "inDebug" ? node.arguments[0] : undefined;
-      // the callback can be picked by a condition: `log.inDebug(detailed ? l => l.log(x) : l => l.log(y))`
-      const names = (callback ? valueBranches(callback) : [])
-        .map(f => ((ts.isArrowFunction(f) || ts.isFunctionExpression(f)) && f.parameters[0]?.name) || undefined)
-        .filter((name): name is ts.Identifier => !!name && ts.isIdentifier(name))
-        .map(name => name.text);
-      if (callback && names.length > 0) {
+      // the callback can be picked by a condition: `log.inDebug(detailed ? l => l.log(x) : l => l.log(y))`; each one names its
+      // own builder
+      const fns = (callback ? valueBranches(callback) : []).filter(
+        (f): f is ts.ArrowFunction | ts.FunctionExpression => ts.isArrowFunction(f) || ts.isFunctionExpression(f)
+      );
+      let found = false;
+      for (const f of fns) {
+        const param = f.parameters[0]?.name;
+        if (param && ts.isIdentifier(param)) {
+          builderOf.set(f, param.text);
+          found = true;
+        }
+      }
+      if (callback && found) {
         visit(node.expression);
-        builders.push(...names);
         visit(callback);
-        names.forEach(() => builders.pop());
         node.arguments.slice(1).forEach(visit);
         return;
       }
