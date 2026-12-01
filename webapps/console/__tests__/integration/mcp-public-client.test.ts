@@ -5,6 +5,7 @@ import { deps, seedWorkspace } from "./support/harness";
 import { OAuthHandlers } from "../../lib/server/mcp-server/oauth";
 import { PUBLIC_CLIENT_MARKER } from "../../lib/server/mcp-server/clients";
 import { PgKvStore } from "../../lib/server/kv";
+import { McpServer } from "../../lib/server/mcp-server";
 
 // JITSU-207 item 3: a client that registers with token_endpoint_auth_method "none" is a public client. It gets no secret
 // and is accepted at the token endpoint on PKCE alone. Every other client keeps today's behaviour: a secret is issued
@@ -55,8 +56,14 @@ function makeRes() {
 const req = (body: any) => ({ method: "POST", headers: {}, socket: {}, query: {}, cookies: {}, body } as any);
 const redirect = "https://client.example/callback";
 
-function newHandlers(kv: any = memoryKv()) {
-  return new OAuthHandlers({ prisma: deps().prisma, kv, accessTokenTtlSec: 3600, refreshTokenTtlDays: 30 });
+function newHandlers(kv: any = memoryKv(), publicClientsEnabled?: () => boolean) {
+  return new OAuthHandlers({
+    prisma: deps().prisma,
+    kv,
+    accessTokenTtlSec: 3600,
+    refreshTokenTtlDays: 30,
+    ...(publicClientsEnabled ? { publicClientsEnabled } : {}),
+  });
 }
 
 async function register(handlers: OAuthHandlers, extra: Record<string, unknown> = {}) {
@@ -424,7 +431,7 @@ describe("refresh-token replay on a public client", () => {
     expect(await tokenRow(current)).toBeNull();
   });
 
-  it("within the leeway it is only a mismatch and nothing is revoked (two refreshes sent at once)", async () => {
+  it("within the leeway it is only a mismatch and nothing is revoked (a second refresh straight after the first)", async () => {
     const handlers = newHandlers();
     const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
     const first = await refresh(handlers, reg, tokens.refresh_token);
@@ -715,5 +722,206 @@ describe("a grant is locked refresh row first on every path", () => {
     expect(await tokenRow(tokens.refresh_token)).toBeNull();
     expect(await deps().prisma.oAuthAccessToken.count({ where: { refreshTokenId: id } })).toBe(0);
     expect(await deps().prisma.oAuthClient.findUnique({ where: { id: reg.client_id } })).toBeNull();
+  });
+});
+
+// ─── Review round 5 (PR 1678): the public-clients switch, and the bounds of the replay detection pinned ───
+
+describe("the public-clients switch", () => {
+  const asksForNone = { token_endpoint_auth_method: "none" };
+
+  it("off: a client that asks for none gets a secret and client_secret_post, as before public clients existed", async () => {
+    const handlers = newHandlers(memoryKv(), () => false);
+    const res = await register(handlers, asksForNone);
+    expect(res.statusCode).toBe(201);
+    expect(res.body.token_endpoint_auth_method).toBe("client_secret_post");
+    expect(res.body.client_secret).toEqual(expect.any(String));
+    expect(res.body.client_secret_expires_at).toBe(0);
+    const row = await deps().prisma.oAuthClient.findUnique({ where: { id: res.body.client_id } });
+    expect(row!.clientSecretHash).not.toBe(PUBLIC_CLIENT_MARKER);
+  });
+
+  it("off: the discovery document lists only client_secret_post", async () => {
+    const res = makeRes();
+    await newHandlers(memoryKv(), () => false).authServerMetadata({} as any, res);
+    expect(res.body.token_endpoint_auth_methods_supported).toEqual(["client_secret_post"]);
+  });
+
+  it("off: a client registered that way is a client with a secret all the way (the secret is required)", async () => {
+    const handlers = newHandlers(memoryKv(), () => false);
+    const reg = (await register(handlers, asksForNone)).body;
+    const { code, verifier } = await approveCode(handlers, reg.client_id);
+    const without = await exchange(handlers, { code, code_verifier: verifier, client_id: reg.client_id });
+    expect(without.statusCode).toBe(401);
+  });
+
+  it("on: public registration and discovery, as before", async () => {
+    const handlers = newHandlers(memoryKv(), () => true);
+    const res = await register(handlers, asksForNone);
+    expect(res.body.token_endpoint_auth_method).toBe("none");
+    expect(res.body).not.toHaveProperty("client_secret");
+    const meta = makeRes();
+    await handlers.authServerMetadata({} as any, meta);
+    expect(meta.body.token_endpoint_auth_methods_supported).toEqual(["client_secret_post", "none"]);
+  });
+
+  it("it is read on every call, and a public client registered while it was on keeps working after it is turned off", async () => {
+    let on = true;
+    const handlers = newHandlers(memoryKv(), () => on);
+    const { reg, tokens } = await connect(handlers, asksForNone);
+    expect(reg.token_endpoint_auth_method).toBe("none");
+    on = false;
+    expect((await refresh(handlers, reg, tokens.refresh_token)).statusCode).toBe(200); // the token endpoint is not behind it
+    const another = await register(handlers, asksForNone);
+    expect(another.body.token_endpoint_auth_method).toBe("client_secret_post");
+    expect(another.body.client_secret).toEqual(expect.any(String));
+  });
+
+  describe("the console wiring (MCP_PUBLIC_CLIENTS_ENABLED)", () => {
+    afterEach(() => vi.unstubAllEnvs());
+    const mcp = () =>
+      new McpServer({ prisma: deps().prisma, kv: memoryKv(), clickhouse: {} as any, pgPool: {} as any });
+    const registerVia = async (server: McpServer) => {
+      const res = makeRes();
+      await server.handleRegister(req({ client_name: "Some client", redirect_uris: [redirect], ...asksForNone }), res);
+      return res;
+    };
+
+    it("is off when the variable is not set", async () => {
+      vi.stubEnv("MCP_PUBLIC_CLIENTS_ENABLED", undefined);
+      const res = await registerVia(mcp());
+      expect(res.body.token_endpoint_auth_method).toBe("client_secret_post");
+      expect(res.body.client_secret).toEqual(expect.any(String));
+    });
+
+    it.each(["true", "1"])("is on when the variable is %s", async value => {
+      vi.stubEnv("MCP_PUBLIC_CLIENTS_ENABLED", value);
+      const res = await registerVia(mcp());
+      expect(res.body.token_endpoint_auth_method).toBe("none");
+      expect(res.body).not.toHaveProperty("client_secret");
+    });
+
+    it("an explicit setting given to McpServer wins over the variable", async () => {
+      vi.stubEnv("MCP_PUBLIC_CLIENTS_ENABLED", "true");
+      const off = new McpServer({
+        prisma: deps().prisma,
+        kv: memoryKv(),
+        clickhouse: {} as any,
+        pgPool: {} as any,
+        publicClientsEnabled: () => false,
+      });
+      expect((await registerVia(off)).body.token_endpoint_auth_method).toBe("client_secret_post");
+      vi.stubEnv("MCP_PUBLIC_CLIENTS_ENABLED", "false");
+      const on = new McpServer({
+        prisma: deps().prisma,
+        kv: memoryKv(),
+        clickhouse: {} as any,
+        pgPool: {} as any,
+        publicClientsEnabled: () => true,
+      });
+      expect((await registerVia(on)).body.token_endpoint_auth_method).toBe("none");
+    });
+
+    it.each(["false", "0"])("is off when the variable is %s", async value => {
+      vi.stubEnv("MCP_PUBLIC_CLIENTS_ENABLED", value);
+      const res = await registerVia(mcp());
+      expect(res.body.token_endpoint_auth_method).toBe("client_secret_post");
+    });
+  });
+});
+
+describe("registration input", () => {
+  it("a token_endpoint_auth_method that is not a string is refused (the base build ignored the field)", async () => {
+    const res = await register(newHandlers(), { token_endpoint_auth_method: 5 });
+    expect(res.statusCode).toBe(400);
+    expect(res.body.error).toBe("invalid_client_metadata");
+  });
+});
+
+describe("the bounds of the replay detection are pinned", () => {
+  const key = (refreshToken: string) => "oauth:refresh-replaced:" + refreshToken.split(":")[0];
+  const historyRow = (refreshToken: string) =>
+    deps().prisma.kvStoreEntry.findUnique({ where: { key: key(refreshToken) } });
+  const rotate = async (handlers: OAuthHandlers, reg: any, from: string, steps: number) => {
+    const all = [from];
+    for (let k = 0; k < steps; k++) {
+      advanceClock(60_000);
+      const r = await refresh(handlers, reg, all[all.length - 1]);
+      expect(r.statusCode).toBe(200);
+      all.push(r.body.refresh_token);
+    }
+    return all;
+  };
+
+  it("exactly the last 5 replaced tokens are remembered: the 5th back revokes, the 6th back is a plain mismatch", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const all = await rotate(handlers, reg, tokens.refresh_token, 7); // all[0..6] replaced, all[7] current
+    expect(((await historyRow(all[7]))!.value as any).replaced).toHaveLength(5);
+    advanceClock(60_000);
+    const sixthBack = await refresh(handlers, reg, all[1]);
+    expect(sixthBack.statusCode).toBe(400);
+    expect(sixthBack.body.error_description).toMatch(/mismatch/);
+    expect(await tokenRow(all[7])).not.toBeNull(); // nothing was revoked
+    const fifthBack = await refresh(handlers, reg, all[2]);
+    expect(fifthBack.body.error_description).toMatch(/revoked/);
+    expect(await tokenRow(all[7])).toBeNull();
+  });
+
+  it("the leeway is 10 seconds: 9 seconds after the replacement is a mismatch, 11 seconds is a revocation", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const t1 = await refresh(handlers, reg, tokens.refresh_token);
+    advanceClock(9_000);
+    const early = await refresh(handlers, reg, tokens.refresh_token);
+    expect(early.body.error_description).toMatch(/mismatch/);
+    expect(await tokenRow(t1.body.refresh_token)).not.toBeNull();
+    advanceClock(2_000);
+    const late = await refresh(handlers, reg, tokens.refresh_token);
+    expect(late.body.error_description).toMatch(/revoked/);
+    expect(await tokenRow(t1.body.refresh_token)).toBeNull();
+  });
+
+  it("the history expires with the refresh token, and an expired history is not used", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const t1 = await refresh(handlers, reg, tokens.refresh_token);
+    const row = await historyRow(t1.body.refresh_token);
+    const refreshRow = await tokenRow(t1.body.refresh_token);
+    expect(row!.expiresAt!.getTime()).toBe(refreshRow!.expiresAt!.getTime());
+    // a history row that has expired, before the sweep removed it, does not revoke anything
+    await deps().prisma.kvStoreEntry.update({
+      where: { key: key(t1.body.refresh_token) },
+      data: { expiresAt: new Date(realNow() - 1000) },
+    });
+    advanceClock(60_000);
+    const replay = await refresh(handlers, reg, tokens.refresh_token);
+    expect(replay.body.error_description).toMatch(/mismatch/);
+    expect(await tokenRow(t1.body.refresh_token)).not.toBeNull();
+  });
+
+  it("the history of a grant goes with it when the grant is replaced by a new authorization", async () => {
+    const handlers = newHandlers();
+    const { reg, user, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const t1 = await refresh(handlers, reg, tokens.refresh_token);
+    expect(await historyRow(t1.body.refresh_token)).not.toBeNull();
+    const again = await approveCode(handlers, reg.client_id, user);
+    const reauth = await exchange(handlers, {
+      code: again.code,
+      code_verifier: again.verifier,
+      client_id: reg.client_id,
+    });
+    expect(reauth.statusCode).toBe(200);
+    expect(await tokenRow(t1.body.refresh_token)).toBeNull();
+    expect(await historyRow(t1.body.refresh_token)).toBeNull();
+  });
+
+  it("the history of a grant goes with it when the key is deleted by hand", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const t1 = await refresh(handlers, reg, tokens.refresh_token);
+    expect(await historyRow(t1.body.refresh_token)).not.toBeNull();
+    await handlers.deleteUserApiTokenWithMcpCascade(t1.body.refresh_token.split(":")[0]);
+    expect(await historyRow(t1.body.refresh_token)).toBeNull();
   });
 });

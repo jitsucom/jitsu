@@ -23,7 +23,11 @@ const log = getServerLog("oauth");
 // rotation that did not happen: the row lock taken by that update serializes every rotation of one token. It is read and
 // written with Prisma directly (same table the KV store uses) because the KV object cannot join a transaction.
 // A replaced token shown again within this many ms of its replacement is the ordinary case of a client that sent two refreshes
-// at once (the loser is told "already rotated, retry"), not a theft, so it is refused without revoking anything.
+// at once, not a theft, so it is refused without revoking anything. (The loser of two refreshes that race is told "already
+// rotated, retry" by the compare-and-swap; one that arrives after the winner has finished is told "secret mismatch".)
+// Only the last REPLACED_REFRESH_KEEP replaced tokens are remembered: a token that is older than that (more rotations ago) is
+// a plain mismatch and revokes nothing. And the revocation cuts off the other holder only once the client authorizes again
+// with the same client id, which replaces the grant (one grant per user and client).
 const REPLACED_REFRESH_PREFIX = "oauth:refresh-replaced:";
 const REPLACED_REFRESH_KEEP = 5;
 const REPLACED_REFRESH_LEEWAY_MS = 10_000;
@@ -35,6 +39,14 @@ export interface OAuthHandlersDeps {
   kv: KvStore;
   accessTokenTtlSec: number;
   refreshTokenTtlDays: number;
+  /**
+   * Whether `/oauth/register` may create public clients (token_endpoint_auth_method "none") and discovery advertises it.
+   * Off, a client that asks for "none" gets a secret and `client_secret_post`, exactly as before public clients existed, so
+   * a release can go out with public clients dark and be rolled back without stranding any (an old build cannot serve a
+   * public client). The token endpoint accepts public clients either way, so clients created while it was on keep working.
+   * Read on every call. Defaults to true here; the console wires it to MCP_PUBLIC_CLIENTS_ENABLED, which defaults to false.
+   */
+  publicClientsEnabled?: () => boolean;
 }
 
 const RegisterBody = z.object({
@@ -119,6 +131,10 @@ export class OAuthHandlers {
     this.codes = new OAuthCodesRepo(deps.kv);
   }
 
+  private publicClientsEnabled(): boolean {
+    return this.deps.publicClientsEnabled?.() ?? true;
+  }
+
   // ─── Discovery: RFC 8414 ────────────────────────────────────────────────
   authServerMetadata = async (_req: NextApiRequest, res: NextApiResponse) => {
     const base = getPublicOrigin();
@@ -130,7 +146,9 @@ export class OAuthHandlers {
       response_types_supported: ["code"],
       grant_types_supported: ["authorization_code", "refresh_token"],
       code_challenge_methods_supported: ["S256"],
-      token_endpoint_auth_methods_supported: ["client_secret_post", "none"],
+      token_endpoint_auth_methods_supported: this.publicClientsEnabled()
+        ? ["client_secret_post", "none"]
+        : ["client_secret_post"],
       scopes_supported: [],
     });
   };
@@ -179,7 +197,10 @@ export class OAuthHandlers {
       }
     }
     try {
-      const authMethod = parsed.data.token_endpoint_auth_method === "none" ? "none" : "client_secret_post";
+      const authMethod =
+        this.publicClientsEnabled() && parsed.data.token_endpoint_auth_method === "none"
+          ? "none"
+          : "client_secret_post";
       const c = await this.clients.register(parsed.data.client_name, parsed.data.redirect_uris, authMethod);
       // RFC 7591 response shape.
       res.status(201).json({
@@ -331,6 +352,10 @@ export class OAuthHandlers {
           where: { refreshTokenId: { in: lockedPrior } },
         });
         await tx.userApiToken.deleteMany({ where: { id: { in: lockedPrior } } });
+        // the replay history of a grant that is replaced goes with it
+        await tx.kvStoreEntry.deleteMany({
+          where: { key: { in: lockedPrior.map(id => REPLACED_REFRESH_PREFIX + id) } },
+        });
       }
       return this.createTokenPair(tx, client, codePayload.userId, codePayload.readOnly === true);
     });
@@ -358,7 +383,11 @@ export class OAuthHandlers {
       // public client is checked, because a confidential client's token is useless without its client secret too.
       if (isPublicClient(client) && (await this.isReplacedRefreshSecret(refresh.id, refreshSecret))) {
         await this.revokeGrant(refresh.id);
-        log.atWarn().log(`Refresh token reuse by public OAuth client ${client.id}: the grant was revoked`);
+        log
+          .atWarn()
+          .log(
+            `Refresh token reuse by public OAuth client ${client.id} (user ${refresh.userId}, refresh token ${refresh.id}): the grant was revoked`
+          );
         return jsonError(
           res,
           400,
@@ -502,6 +531,7 @@ export class OAuthHandlers {
         // Order matters: access tokens FK → UserApiToken; UserApiToken FK → OAuthClient.
         await tx.oAuthAccessToken.deleteMany({ where: { refreshTokenId: token.id } });
         await tx.userApiToken.delete({ where: { id: token.id } });
+        await tx.kvStoreEntry.deleteMany({ where: { key: REPLACED_REFRESH_PREFIX + token.id } });
         // Guarded delete: remove the OAuthClient only when no UserApiToken rows
         // still reference it. A plain count-then-delete races with concurrent
         // token issuance, so we use a single DELETE ... WHERE NOT EXISTS to make
