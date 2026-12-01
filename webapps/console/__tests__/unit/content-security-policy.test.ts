@@ -97,6 +97,16 @@ const INLINE_HANDLER = new RegExp(
   "i"
 );
 
+// Every inline handler in a source text, with the line it starts on. The pattern is matched against the whole text, not line by
+// line: a quoted value or an attribute name that starts on the next line (`onclick=\n"go()"`, `setAttribute(\n"onclick"`) is
+// the same handler, and formatters break lines like that.
+const INLINE_HANDLERS = new RegExp(INLINE_HANDLER.source, "gi");
+const inlineHandlers = (source: string) =>
+  [...source.matchAll(INLINE_HANDLERS)].map(m => ({
+    line: source.slice(0, m.index).split("\n").length,
+    text: m[0].replace(/\s+/g, " ").slice(0, 60),
+  }));
+
 describe("the inline event-handler pattern", () => {
   it.each([
     '<img src=x onerror="alert(1)">',
@@ -122,6 +132,27 @@ describe("the inline event-handler pattern", () => {
   });
 });
 
+describe("inlineHandlers", () => {
+  it("finds a handler whose quoted value starts on the next line", () => {
+    expect(inlineHandlers('<a onclick=\n  "go()">x</a>')).toHaveLength(1);
+  });
+
+  it("finds a setAttribute whose attribute name starts on the next line", () => {
+    expect(inlineHandlers('el.setAttribute(\n  "onclick",\n  "go()"\n);')).toHaveLength(1);
+  });
+
+  it("reports the line a handler starts on and finds each one", () => {
+    const source = "const a = 1;\nconst b = `<img onerror=\"x\">`;\n\nconst c = `<a\n onclick='y'>`;\n";
+    expect(inlineHandlers(source).map(h => h.line)).toEqual([2, 5]);
+  });
+
+  it("finds nothing in React props, data attributes or ordinary names, also across lines", () => {
+    expect(inlineHandlers("<Button\n  onClick={run}\n  onChange={e => set(e)}\n/>")).toEqual([]);
+    expect(inlineHandlers('<script\n  data-onload="Loaded"\n></script>')).toEqual([]);
+    expect(inlineHandlers('const onboarding =\n  "yes";')).toEqual([]);
+  });
+});
+
 describe("the console source", () => {
   const root = path.resolve(__dirname, "../..");
   const files = (dir: string): string[] =>
@@ -135,7 +166,9 @@ describe("the console source", () => {
 
   it("scans the code it is meant to scan", () => {
     expect(all.length).toBeGreaterThan(200);
-    expect(all.some(f => f.endsWith("components/TrackingIntegrationDocumentation/Html.tsx"))).toBe(true);
+    expect(all.some(f => f.endsWith(path.join("components", "TrackingIntegrationDocumentation", "Html.tsx")))).toBe(
+      true
+    );
   });
 
   // The guard behind the claim in the policy file, "the console renders no inline event-handler attribute". It reads the
@@ -143,11 +176,7 @@ describe("the console source", () => {
   // its reach, which is why the policy is also seen in RUM.
   it("renders no inline event-handler attribute in its own markup strings", () => {
     const hits = all.flatMap(file =>
-      readFileSync(file, "utf8")
-        .split("\n")
-        .flatMap((line, i) =>
-          INLINE_HANDLER.test(line) ? [`${path.relative(root, file)}:${i + 1}: ${line.trim().slice(0, 100)}`] : []
-        )
+      inlineHandlers(readFileSync(file, "utf8")).map(h => `${path.relative(root, file)}:${h.line}: ${h.text}`)
     );
     expect(hits).toEqual([]);
   });
