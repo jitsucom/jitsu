@@ -84,16 +84,140 @@ describe("the headers the console sends", () => {
   });
 });
 
-// An inline event-handler attribute in markup the console builds as a string (`<img onerror="...">`), or set through
-// setAttribute, is blocked by script-src-attr 'none' without any visible error. React's own `onClick={...}` props are not
-// attributes and do not match: the pattern needs a quote right after the `=`, no word character or `-` before `on`
-// (`data-onload="..."` is a data attribute), and a real HTML event name (a variable called `onboarding` is not one).
-const EVENTS =
-  "error|load|click|dblclick|auxclick|mouse\\w+|key\\w+|focus\\w*|blur|change|input|beforeinput|submit|reset|select|invalid|" +
-  "scroll|wheel|touch\\w+|pointer\\w+|drag\\w*|drop|toggle|animation\\w+|transition\\w+|copy|cut|paste|contextmenu|resize|" +
-  "unload|beforeunload|hashchange|popstate|message|storage|abort|play|pause|ended|canplay|volumechange";
+// An inline event-handler attribute in markup the console builds as a string (`<img onerror="...">`, `<button onclick=go()>`),
+// or set through setAttribute, is blocked by script-src-attr 'none' without any visible error. What does not match: React's own
+// `onClick={...}` props (not attributes), `data-onload="..."` (a data attribute), and names that only start with "on"
+// (`onboarding`), because the name has to be one of the HTML event-handler attributes below. A quoted value matches anywhere; an
+// unquoted one only inside an opening tag, so an assignment in code (`const onError = fn`, `window.onload = fn`) does not.
+const EVENT_HANDLERS = [
+  "abort",
+  "afterprint",
+  "animationcancel",
+  "animationend",
+  "animationiteration",
+  "animationstart",
+  "auxclick",
+  "beforeinput",
+  "beforeprint",
+  "beforetoggle",
+  "beforeunload",
+  "begin",
+  "blur",
+  "cancel",
+  "canplay",
+  "canplaythrough",
+  "change",
+  "click",
+  "close",
+  "contextlost",
+  "contextmenu",
+  "contextrestored",
+  "copy",
+  "cuechange",
+  "cut",
+  "dblclick",
+  "drag",
+  "dragend",
+  "dragenter",
+  "dragleave",
+  "dragover",
+  "dragstart",
+  "drop",
+  "durationchange",
+  "emptied",
+  "end",
+  "ended",
+  "error",
+  "focus",
+  "focusin",
+  "focusout",
+  "formdata",
+  "fullscreenchange",
+  "gotpointercapture",
+  "hashchange",
+  "input",
+  "invalid",
+  "keydown",
+  "keypress",
+  "keyup",
+  "languagechange",
+  "load",
+  "loadeddata",
+  "loadedmetadata",
+  "loadstart",
+  "lostpointercapture",
+  "message",
+  "messageerror",
+  "mousedown",
+  "mouseenter",
+  "mouseleave",
+  "mousemove",
+  "mouseout",
+  "mouseover",
+  "mouseup",
+  "mousewheel",
+  "offline",
+  "online",
+  "pagehide",
+  "pageshow",
+  "paste",
+  "pause",
+  "play",
+  "playing",
+  "pointercancel",
+  "pointerdown",
+  "pointerenter",
+  "pointerleave",
+  "pointermove",
+  "pointerout",
+  "pointerover",
+  "pointerrawupdate",
+  "pointerup",
+  "popstate",
+  "progress",
+  "ratechange",
+  "rejectionhandled",
+  "repeat",
+  "reset",
+  "resize",
+  "scroll",
+  "scrollend",
+  "securitypolicyviolation",
+  "seeked",
+  "seeking",
+  "select",
+  "selectionchange",
+  "selectstart",
+  "slotchange",
+  "stalled",
+  "storage",
+  "submit",
+  "suspend",
+  "timeupdate",
+  "toggle",
+  "touchcancel",
+  "touchend",
+  "touchmove",
+  "touchstart",
+  "transitioncancel",
+  "transitionend",
+  "transitionrun",
+  "transitionstart",
+  "unhandledrejection",
+  "unload",
+  "volumechange",
+  "waiting",
+  "webkitanimationend",
+  "webkitanimationiteration",
+  "webkitanimationstart",
+  "webkittransitionend",
+  "wheel",
+];
+const NAMES = EVENT_HANDLERS.join("|");
 const INLINE_HANDLER = new RegExp(
-  `(?<![\\w-])on(?:${EVENTS})\\s*=\\s*\\\\?["'\`]|setAttribute\\(\\s*["'\`]on[a-z]+`,
+  `(?<![\\w.-])on(?:${NAMES})\\s*=\\s*\\\\?["'\`]` + // a quoted value, anywhere
+    `|<[a-z][^<>]*?\\son(?:${NAMES})\\s*=\\s*[^\\s"'\`=<>{]` + // an unquoted value, inside an opening tag
+    `|setAttribute\\(\\s*["'\`]on[a-z]+`,
   "i"
 );
 
@@ -114,6 +238,14 @@ describe("the inline event-handler pattern", () => {
     '`<button onclick="run()">`',
     'el.setAttribute("onclick", "run()")',
     "html += ' onmouseover=\"x\"'",
+    // an unquoted value is valid HTML, and so are the less common event names
+    "<button onclick=track()>x</button>",
+    "<img src=x onerror=alert(1)>",
+    '<video onloadedmetadata="updateDuration()"></video>',
+    '<a\n  href="/x"\n  onclick=go()\n>x</a>',
+    '<details ontoggle="t()"></details>',
+    '<div onpointerrawupdate="p()"></div>',
+    "`<form onsubmit=${handler}>`",
   ])("matches %s", sample => {
     expect(INLINE_HANDLER.test(sample)).toBe(true);
   });
@@ -127,6 +259,14 @@ describe("the inline event-handler pattern", () => {
     'const online = "yes"',
     'const once = "x"',
     'el.setAttribute("data-onload", "x")',
+    // assignments in code, and React props that only start with "on" or are not strings
+    "const onError = (e: Error) => report(e)",
+    "const onclick = handler",
+    'el.onclick = "go()"',
+    "window.onload = () => init()",
+    '<Wizard onboarding="yes" />',
+    '<Step onDone="next" />',
+    "a < b && onclick = c",
   ])("does not match %s", sample => {
     expect(INLINE_HANDLER.test(sample)).toBe(false);
   });
@@ -174,10 +314,24 @@ describe("the console source", () => {
   // The guard behind the claim in the policy file, "the console renders no inline event-handler attribute". It reads the
   // console's own source: markup that comes from data (a tag a customer pastes in) or from third-party scripts is out of
   // its reach, which is why the policy is also seen in RUM.
+  // Where a file quotes a handler without rendering it, it goes here with the reason. The list is meant to stay short.
+  const ALLOWED: Record<string, string> = {
+    [path.join("lib", "shared", "content-security-policy.js")]:
+      "its comment quotes an example payload (<img src=x onerror=...>)",
+  };
+
   it("renders no inline event-handler attribute in its own markup strings", () => {
-    const hits = all.flatMap(file =>
-      inlineHandlers(readFileSync(file, "utf8")).map(h => `${path.relative(root, file)}:${h.line}: ${h.text}`)
-    );
+    const hits = all.flatMap(file => {
+      const rel = path.relative(root, file);
+      if (ALLOWED[rel]) return [];
+      return inlineHandlers(readFileSync(file, "utf8")).map(h => `${rel}:${h.line}: ${h.text}`);
+    });
     expect(hits).toEqual([]);
+  });
+
+  it("allows only files that exist and do contain such a handler, so the list cannot go stale", () => {
+    for (const rel of Object.keys(ALLOWED)) {
+      expect(inlineHandlers(readFileSync(path.join(root, rel), "utf8")).length).toBeGreaterThan(0);
+    }
   });
 });
