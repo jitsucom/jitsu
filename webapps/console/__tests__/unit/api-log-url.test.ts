@@ -2,9 +2,17 @@ import { beforeEach, expect, it, vi } from "vitest";
 
 const logged = vi.hoisted(() => ({ lines: [] as string[] }));
 vi.mock("../../lib/server/log", () => {
+  // the real logger writes the message and the message of the cause into the same line, so the cause is kept with it
   const chain: any = {
-    withCause: () => chain,
-    log: (message: string) => logged.lines.push(String(message)),
+    cause: undefined as any,
+    withCause: (e: any) => {
+      chain.cause = e;
+      return chain;
+    },
+    log: (message: string) => {
+      logged.lines.push(String(message) + (chain.cause ? ` | cause: ${chain.cause?.message}` : ""));
+      chain.cause = undefined;
+    },
   };
   const logger = { atDebug: () => chain, atInfo: () => chain, atWarn: () => chain, atError: () => chain };
   return { getServerLog: () => logger };
@@ -90,3 +98,48 @@ it.each(cases)(
     }
   }
 );
+
+// A request body can hold a secret too (a password, a token, a credential of a destination), and the error handler used to write the
+// body of a request that failed validation into the log, through the `responseObject` of the error, or the start of it through the
+// message of the JSON parser. The answer to the caller may repeat what the caller sent; the log may not.
+const BODY_SECRET = "bodysecret789";
+const bodyCases: [string, (route: ReturnType<typeof createRoute>) => any, any][] = [
+  [
+    "a typed body that does not match its schema",
+    r => r.POST({ auth: false, body: z.object({ a: z.string() }) }).handler(async () => ({ ok: true })),
+    { method: "POST", query: {}, body: { a: 1, password: BODY_SECRET } },
+  ],
+  [
+    "a typed body that is a string and not JSON",
+    r => r.POST({ auth: false, body: z.object({ a: z.string() }) }).handler(async () => ({ ok: true })),
+    { method: "POST", query: {}, body: `${BODY_SECRET} is { not json` },
+  ],
+  [
+    "an untyped body that is not JSON",
+    r => r.POST({ auth: false }).handler(async () => ({ ok: true })),
+    { method: "POST", query: {}, body: `${BODY_SECRET} is { not json` },
+  ],
+  [
+    "an error with a status of its own that carries the body",
+    r =>
+      r.POST({ auth: false }).handler(async ({ body }) => {
+        throw new ApiError("refused", { status: 422, responseObject: { body } });
+      }),
+    { method: "POST", query: {}, body: { password: BODY_SECRET } },
+  ],
+  [
+    "a typed body whose value is refused by an enum",
+    r => r.POST({ auth: false, body: z.object({ kind: z.enum(["a", "b"]) }) }).handler(async () => ({ ok: true })),
+    { method: "POST", query: {}, body: { kind: BODY_SECRET } },
+  ],
+];
+
+it.each(bodyCases)("does not write the body of a failed request to the log: %s", async (_name, build, partial) => {
+  const handler = build(createRoute()).toNextApiHandler();
+  await handler({ url: "/api/probe", headers: {}, cookies: {}, ...partial } as any, response());
+  const logs = logged.lines.join("\n");
+  // the failure was logged (the path is there), and the body is not
+  expect(logs).toContain("/api/probe");
+  // not the secret, and not its first characters either: the message of a JSON parser quotes the start of what it could not read
+  expect(logs).not.toContain(BODY_SECRET.slice(0, 6));
+});

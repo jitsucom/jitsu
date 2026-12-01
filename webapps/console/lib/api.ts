@@ -27,7 +27,7 @@ import {
 } from "./server/oidc-token-service";
 import { OidcSessionData } from "./server/oidc-types";
 import { isSecure } from "./server/origin";
-import { loggableUrl } from "./server/loggable-url";
+import { loggableResponseObject, loggableUrl } from "./server/loggable-url";
 import {
   WorkspaceRoleType,
   hasPermission,
@@ -444,9 +444,16 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
       }
       let body = undefined;
       if (req.body && handler.types?.body) {
-        const parseResult = handler.types?.body.safeParse(
-          req.body ? prepareZodObjectForDeserialization(parseIfNeeded(req.body)) : undefined
-        );
+        // the message of a JSON parser quotes the start of what it could not read, so it is not passed on
+        let parsedBody: any;
+        try {
+          parsedBody = prepareZodObjectForDeserialization(parseIfNeeded(req.body));
+        } catch {
+          throw new ApiError(`Can't parse request body for ${req.method} ${loggableUrl(req.url)}`, {
+            responseObject: { body: req.body },
+          });
+        }
+        const parseResult = handler.types?.body.safeParse(parsedBody);
 
         if (!parseResult.success) {
           throw new ApiError(`Can't parse request body for ${req.method} ${loggableUrl(req.url)}`, {
@@ -461,7 +468,7 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
         try {
           body = parseIfNeeded(req.body);
         } catch (e) {
-          throw new ApiError(`Body ${req.method} ${loggableUrl(req.url)} is not a JSON object: ${getErrorMessage(e)}`, {
+          throw new ApiError(`Body ${req.method} ${loggableUrl(req.url)} is not a JSON object`, {
             responseObject: {
               body: req.body,
             },
@@ -524,14 +531,18 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
           log
             .atError()
             .withCause(e)
-            .log(`Request for ${req.method} ${loggableUrl(req.url)} failed - ${JSON.stringify(e.responseObject)}`);
+            .log(
+              `Request for ${req.method} ${loggableUrl(req.url)} failed - ${JSON.stringify(
+                loggableResponseObject(e.responseObject)
+              )}`
+            );
         } else {
           log
             .atError()
             .log(
-              `Request for ${req.method} ${loggableUrl(req.url)} failed - ${JSON.stringify(e.responseObject)}: ${
-                errorBody.message
-              }`
+              `Request for ${req.method} ${loggableUrl(req.url)} failed - ${JSON.stringify(
+                loggableResponseObject(e.responseObject)
+              )}: ${errorBody.message}`
             );
         }
         res.status(status).send(errorBody);
