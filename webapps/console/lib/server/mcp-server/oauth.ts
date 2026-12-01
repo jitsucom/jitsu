@@ -32,6 +32,14 @@ const REPLACED_REFRESH_PREFIX = "oauth:refresh-replaced:";
 const REPLACED_REFRESH_KEEP = 5;
 const REPLACED_REFRESH_LEEWAY_MS = 10_000;
 
+// A public grant may be rotated at most this many times per window. The history holds the last REPLACED_REFRESH_KEEP replaced
+// tokens, so it takes more than that many rotations to push the real client's token out of it; with the limit equal to the
+// history size, doing that takes longer than the window, and a client that refreshes about once an hour (its access token
+// lifetime) shows up with its old token before that and triggers the revocation. Only rotations with the CURRENT secret are
+// counted, so nobody can lock a grant by sending wrong secrets for its id.
+export const PUBLIC_CLIENT_REFRESH_LIMIT = REPLACED_REFRESH_KEEP;
+export const PUBLIC_CLIENT_REFRESH_WINDOW_MS = 60 * 60_000;
+
 type ReplacedRefresh = { hash: string; at: number };
 
 export interface OAuthHandlersDeps {
@@ -47,6 +55,11 @@ export interface OAuthHandlersDeps {
    * Read on every call. Defaults to true here; the console wires it to MCP_PUBLIC_CLIENTS_ENABLED, which defaults to false.
    */
   publicClientsEnabled?: () => boolean;
+  /**
+   * Limit on how often one public grant may be rotated (see PUBLIC_CLIENT_REFRESH_LIMIT), read on every refresh; undefined means
+   * no limit. Defaults to no limit here; the console wires it to the rate limiter's master switch.
+   */
+  refreshRateLimit?: () => { limit: number; windowMs: number } | undefined;
 }
 
 const RegisterBody = z.object({
@@ -55,7 +68,8 @@ const RegisterBody = z.object({
   // RFC 7591. Only the exact value "none" (a public client) changes anything. Any other value, including the RFC default
   // "client_secret_basic" that some clients send, is answered as before with a client_secret_post secret, so it must not be
   // rejected here.
-  token_endpoint_auth_method: z.string().optional(),
+  // Read as unknown, like the base build did for every field it did not know: a value that is not a string is ignored.
+  token_endpoint_auth_method: z.unknown().optional(),
 });
 
 const ApproveBody = z.object({
@@ -399,6 +413,23 @@ export class OAuthHandlers {
     }
 
     const trackReplays = isPublicClient(client);
+
+    // The secret is the current one, so this is a real rotation: count it against the grant (public clients only).
+    const refreshLimit = trackReplays ? this.deps.refreshRateLimit?.() : undefined;
+    if (refreshLimit) {
+      const rl = await getRateLimiter().check({
+        authClass: "bearer",
+        principal: refresh.id,
+        method: "POST",
+        bucket: "oauth-refresh",
+        ...refreshLimit,
+      });
+      setRateLimitHeaders(res, rl);
+      if (!rl.allowed) {
+        res.setHeader("Retry-After", String(rl.retryAfterSec));
+        return jsonError(res, 429, "too_many_requests", "Too many refreshes of this authorization. Try again later.");
+      }
+    }
 
     // Rotation: replace the secret on the same row (id stays so /user UI is
     // stable). CAS on the current hash prevents two concurrent rotations both

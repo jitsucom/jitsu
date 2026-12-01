@@ -6,6 +6,7 @@ import { OAuthHandlers } from "../../lib/server/mcp-server/oauth";
 import { PUBLIC_CLIENT_MARKER } from "../../lib/server/mcp-server/clients";
 import { PgKvStore } from "../../lib/server/kv";
 import { McpServer } from "../../lib/server/mcp-server";
+import { PUBLIC_CLIENT_REFRESH_LIMIT, PUBLIC_CLIENT_REFRESH_WINDOW_MS } from "../../lib/server/mcp-server/oauth";
 
 // JITSU-207 item 3: a client that registers with token_endpoint_auth_method "none" is a public client. It gets no secret
 // and is accepted at the token endpoint on PKCE alone. Every other client keeps today's behaviour: a secret is issued
@@ -56,13 +57,18 @@ function makeRes() {
 const req = (body: any) => ({ method: "POST", headers: {}, socket: {}, query: {}, cookies: {}, body } as any);
 const redirect = "https://client.example/callback";
 
-function newHandlers(kv: any = memoryKv(), publicClientsEnabled?: () => boolean) {
+function newHandlers(
+  kv: any = memoryKv(),
+  publicClientsEnabled?: () => boolean,
+  refreshRateLimit?: () => { limit: number; windowMs: number } | undefined
+) {
   return new OAuthHandlers({
     prisma: deps().prisma,
     kv,
     accessTokenTtlSec: 3600,
     refreshTokenTtlDays: 30,
     ...(publicClientsEnabled ? { publicClientsEnabled } : {}),
+    ...(refreshRateLimit ? { refreshRateLimit } : {}),
   });
 }
 
@@ -831,11 +837,15 @@ describe("the public-clients switch", () => {
 });
 
 describe("registration input", () => {
-  it("a token_endpoint_auth_method that is not a string is refused (the base build ignored the field)", async () => {
-    const res = await register(newHandlers(), { token_endpoint_auth_method: 5 });
-    expect(res.statusCode).toBe(400);
-    expect(res.body.error).toBe("invalid_client_metadata");
-  });
+  it.each([5, ["none"], { a: 1 }, true, null])(
+    "a token_endpoint_auth_method that is not a string (%j) is ignored, as the base build ignored every unknown field",
+    async value => {
+      const res = await register(newHandlers(), { token_endpoint_auth_method: value });
+      expect(res.statusCode).toBe(201);
+      expect(res.body.token_endpoint_auth_method).toBe("client_secret_post");
+      expect(res.body.client_secret).toEqual(expect.any(String));
+    }
+  );
 });
 
 describe("the bounds of the replay detection are pinned", () => {
@@ -923,5 +933,216 @@ describe("the bounds of the replay detection are pinned", () => {
     expect(await historyRow(t1.body.refresh_token)).not.toBeNull();
     await handlers.deleteUserApiTokenWithMcpCascade(t1.body.refresh_token.split(":")[0]);
     expect(await historyRow(t1.body.refresh_token)).toBeNull();
+  });
+});
+
+describe("a per-grant limit on rotating a public client's refresh token", () => {
+  const WINDOW = 3_600_000;
+  const limited = (limit = 5) => newHandlers(memoryKv(), undefined, () => ({ limit, windowMs: WINDOW }));
+  const none = { token_endpoint_auth_method: "none" };
+  // The limiter's window is aligned to the clock: start every test in the middle of one, so that moving the clock by a few
+  // minutes stays inside it and the sliding weight of the previous window does not move the results.
+  const middleOfAWindow = () => {
+    clockOffsetMs = Math.floor(realNow() / WINDOW) * WINDOW + WINDOW / 2 - realNow();
+    advanceClock(0);
+  };
+  const rotateOnce = async (handlers: OAuthHandlers, reg: any, from: string) => {
+    advanceClock(10_000);
+    return refresh(handlers, reg, from);
+  };
+
+  it("the 6th rotation within the hour is refused with a 429 and Retry-After, and the grant is not rotated", async () => {
+    middleOfAWindow();
+    const handlers = limited();
+    const { reg, tokens } = await connect(handlers, none);
+    let current = tokens.refresh_token;
+    for (let i = 0; i < 5; i++) {
+      const r = await rotateOnce(handlers, reg, current);
+      expect(r.statusCode).toBe(200);
+      current = r.body.refresh_token;
+    }
+    const sixth = await rotateOnce(handlers, reg, current);
+    expect(sixth.statusCode).toBe(429);
+    expect(sixth.body.error).toBe("too_many_requests");
+    expect(Number(sixth.headers["Retry-After"])).toBeGreaterThan(0);
+    // refused before anything changed: the same token is still the current one, and works once the window has passed
+    expect(await tokenRow(current)).not.toBeNull();
+    advanceClock(2 * WINDOW);
+    expect((await refresh(handlers, reg, current)).statusCode).toBe(200);
+  });
+
+  it("wrong secrets are not counted: they cannot lock a grant for someone who knows its id", async () => {
+    middleOfAWindow();
+    const handlers = limited(2);
+    const { reg, tokens } = await connect(handlers, none);
+    const id = tokens.refresh_token.split(":")[0];
+    for (let i = 0; i < 20; i++) {
+      expect((await refresh(handlers, reg, `${id}:not-the-secret-${i}`)).statusCode).toBe(400);
+    }
+    expect((await refresh(handlers, reg, tokens.refresh_token)).statusCode).toBe(200);
+  });
+
+  it("a thief that rotates as fast as allowed cannot push the real client's token out of the history within the hour", async () => {
+    middleOfAWindow();
+    const handlers = limited();
+    const { reg, tokens } = await connect(handlers, none);
+    let current = tokens.refresh_token;
+    for (let i = 0; i < 5; i++) current = (await rotateOnce(handlers, reg, current)).body.refresh_token;
+    expect((await rotateOnce(handlers, reg, current)).statusCode).toBe(429); // the 6th rotation would have evicted the original
+    advanceClock(60_000);
+    const real = await refresh(handlers, reg, tokens.refresh_token); // the real client comes back with the original token
+    expect(real.statusCode).toBe(400);
+    expect(real.body.error_description).toMatch(/revoked/);
+    expect(await tokenRow(current)).toBeNull(); // and the thief's grant is gone
+  });
+
+  it("a replay is still caught while the grant is at its limit", async () => {
+    middleOfAWindow();
+    const handlers = limited(1);
+    const { reg, tokens } = await connect(handlers, none);
+    const t1 = await rotateOnce(handlers, reg, tokens.refresh_token);
+    expect(t1.statusCode).toBe(200);
+    expect((await rotateOnce(handlers, reg, t1.body.refresh_token)).statusCode).toBe(429);
+    const replay = await refresh(handlers, reg, tokens.refresh_token);
+    expect(replay.body.error_description).toMatch(/revoked/);
+  });
+
+  it("it is per grant: another grant is not affected", async () => {
+    middleOfAWindow();
+    const handlers = limited(1);
+    const a = await connect(handlers, none);
+    const b = await connect(handlers, none);
+    expect((await refresh(handlers, a.reg, a.tokens.refresh_token)).statusCode).toBe(200);
+    expect((await refresh(handlers, b.reg, b.tokens.refresh_token)).statusCode).toBe(200);
+  });
+
+  it("it is per grant, not per client: two users of the same client each have their own limit", async () => {
+    middleOfAWindow();
+    const handlers = limited(1);
+    const first = await connect(handlers, none);
+    const second = await approveCode(handlers, first.reg.client_id); // another user authorizes the same client
+    const secondTokens = await exchange(handlers, {
+      code: second.code,
+      code_verifier: second.verifier,
+      client_id: first.reg.client_id,
+    });
+    expect(secondTokens.statusCode).toBe(200);
+    expect((await refresh(handlers, first.reg, first.tokens.refresh_token)).statusCode).toBe(200);
+    expect((await refresh(handlers, first.reg, first.tokens.refresh_token)).statusCode).toBe(400); // already rotated: not counted
+    expect((await refresh(handlers, first.reg, secondTokens.body.refresh_token)).statusCode).toBe(200);
+  });
+
+  it("a client that has a secret is not limited", async () => {
+    middleOfAWindow();
+    const handlers = limited(1);
+    const { reg, tokens } = await connect(handlers, {});
+    let current = tokens.refresh_token;
+    for (let i = 0; i < 4; i++) {
+      const r = await rotateOnce(handlers, reg, current);
+      expect(r.statusCode).toBe(200);
+      current = r.body.refresh_token;
+    }
+  });
+
+  it("no limit is applied when none is configured", async () => {
+    middleOfAWindow();
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, none);
+    let current = tokens.refresh_token;
+    for (let i = 0; i < 8; i++) {
+      const r = await rotateOnce(handlers, reg, current);
+      expect(r.statusCode).toBe(200);
+      current = r.body.refresh_token;
+    }
+  });
+
+  it("the limit equals the size of the history, so exhausting the history takes longer than the window", () => {
+    expect(PUBLIC_CLIENT_REFRESH_LIMIT).toBe(5);
+    expect(PUBLIC_CLIENT_REFRESH_WINDOW_MS).toBe(3_600_000);
+  });
+
+  describe("the console wiring", () => {
+    afterEach(() => vi.unstubAllEnvs());
+    const mcp = () =>
+      new McpServer({ prisma: deps().prisma, kv: memoryKv(), clickhouse: {} as any, pgPool: {} as any });
+    const refreshVia = async (server: McpServer, reg: any, refreshToken: string) => {
+      const res = makeRes();
+      await server.handleToken(
+        req({ grant_type: "refresh_token", refresh_token: refreshToken, client_id: reg.client_id }),
+        res
+      );
+      return res;
+    };
+    const sixRotations = async (server: McpServer) => {
+      const { reg, tokens } = await connect(newHandlers(), none);
+      let current = tokens.refresh_token;
+      const statuses: number[] = [];
+      for (let i = 0; i < 6; i++) {
+        advanceClock(10_000);
+        const r = await refreshVia(server, reg, current);
+        statuses.push(r.statusCode);
+        if (r.statusCode === 200) current = r.body.refresh_token;
+      }
+      return statuses;
+    };
+
+    it("applies 5 an hour by default", async () => {
+      middleOfAWindow();
+      expect(await sixRotations(mcp())).toEqual([200, 200, 200, 200, 200, 429]);
+    });
+
+    it("an explicit setting given to McpServer wins over the default and the master switch", async () => {
+      middleOfAWindow();
+      const two = new McpServer({
+        prisma: deps().prisma,
+        kv: memoryKv(),
+        clickhouse: {} as any,
+        pgPool: {} as any,
+        refreshRateLimit: () => ({ limit: 2, windowMs: WINDOW }),
+      });
+      expect((await sixRotations(two)).slice(0, 4)).toEqual([200, 200, 429, 429]);
+      vi.stubEnv("MINUTE_RATE_LIMIT_ENABLED", "true");
+      const none_ = new McpServer({
+        prisma: deps().prisma,
+        kv: memoryKv(),
+        clickhouse: {} as any,
+        pgPool: {} as any,
+        refreshRateLimit: () => undefined,
+      });
+      expect(await sixRotations(none_)).toEqual([200, 200, 200, 200, 200, 200]);
+    });
+
+    it("is off when the rate limiter's master switch is off", async () => {
+      middleOfAWindow();
+      vi.stubEnv("MINUTE_RATE_LIMIT_ENABLED", "false");
+      expect(await sixRotations(mcp())).toEqual([200, 200, 200, 200, 200, 200]);
+    });
+  });
+});
+
+describe("a real rotation racing a real revocation of the same grant", () => {
+  it("never fails with an error and always ends with the grant gone and no access token left", async () => {
+    const handlers = newHandlers();
+    const grants = await Promise.all(
+      Array.from({ length: 24 }, async () => {
+        const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+        const t1 = await refresh(handlers, reg, tokens.refresh_token);
+        expect(t1.statusCode).toBe(200);
+        return { reg, original: tokens.refresh_token, current: t1.body.refresh_token };
+      })
+    );
+    advanceClock(60_000); // the replaced original is now past the leeway: presenting it revokes the grant
+    const outcomes = await Promise.all(
+      grants.flatMap(g => [
+        refresh(handlers, g.reg, g.current), // a rotation with the current secret
+        refresh(handlers, g.reg, g.original), // the replay that revokes the grant
+      ])
+    );
+    for (const o of outcomes) expect([200, 400]).toContain(o.statusCode);
+    for (const g of grants) {
+      const id = g.original.split(":")[0];
+      expect(await deps().prisma.userApiToken.findUnique({ where: { id } })).toBeNull();
+      expect(await deps().prisma.oAuthAccessToken.count({ where: { refreshTokenId: id } })).toBe(0);
+    }
   });
 });
