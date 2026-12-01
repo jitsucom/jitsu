@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash, randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
 import { getUser, verifyAccess, verifyAccessWithRole, verifyAdmin } from "../../lib/api";
+import { clickhouse } from "../../lib/server/clickhouse";
 import changePasswordRoute from "../../pages/api/user/change-password";
 import keysRoute from "../../pages/api/user/keys";
 import cliKeyRoute from "../../pages/api/user/cli-key";
@@ -243,6 +244,8 @@ describe("a key created through the API keeps its workspace and role (keys.ts st
     });
     expect(res.statusCode).toBe(403);
     expect(text(res)).toMatch(/member of/);
+    // the way out it names is a key with neither limit: a role limit alone also makes a key limited, so it must say both
+    expect(text(res)).toMatch(/neither a workspace limit nor a role limit/);
     expect(await deps().prisma.userApiToken.count({ where: { userId: admin.user.internalId } })).toBe(before);
     // by slug too
     const bySlug = await call(keysRoute, "POST", undefined, { name: "useless", workspaceId: foreign.workspace.slug });
@@ -257,6 +260,17 @@ describe("a key created through the API keeps its workspace and role (keys.ts st
     const unlimited = await call(keysRoute, "POST", undefined, { name: "all" });
     expect(unlimited.statusCode).toBe(200);
     expect(unlimited.body).toMatchObject({ workspaceId: null });
+    // the advice is right: the key with neither limit reaches the workspace the admin is not a member of, and a key with only a role does not
+    const everywhere = await bearerUser(`${unlimited.body.id}:${unlimited.body.plaintext}`);
+    await expect(verifyAccessWithRole(everywhere, foreign.workspace.id, "readEntities")).resolves.toMatchObject({
+      role: "owner",
+    });
+    const roleOnly = await call(keysRoute, "POST", undefined, { name: "role only", role: "analyst" });
+    expect(roleOnly.statusCode).toBe(200);
+    const analyst = await bearerUser(`${roleOnly.body.id}:${roleOnly.body.plaintext}`);
+    await expect(verifyAccessWithRole(analyst, foreign.workspace.id, "readEntities")).rejects.toMatchObject({
+      status: 403,
+    });
   });
 
   it("an unscoped key from a session stays unscoped", async () => {
@@ -376,7 +390,18 @@ describe("a limited key of a platform admin is refused by the remaining verifyAd
     const id = admin.user.internalId;
     for (const key of [await keyString(id, admin.workspace.id), await keyString(id, undefined, "analyst")]) {
       const before = await protectedState();
-      const res = await call(handler, method, key, undefined, query);
+      // ClickHouse is not in the snapshot above: a route that issued a command (a partition drop, a table creation) before its guard
+      // would still answer 403 with nothing streamed, so every call to the client is watched
+      const chCalls = (["command", "insert", "exec", "query"] as const).map(m => vi.spyOn(clickhouse as any, m));
+      let res: any;
+      try {
+        res = await call(handler, method, key, undefined, query);
+        for (const spy of chCalls) {
+          expect(spy, `${name}: ClickHouse was used before the refusal (${spy.getMockName()})`).not.toHaveBeenCalled();
+        }
+      } finally {
+        for (const spy of chCalls) spy.mockRestore();
+      }
       expect(res.statusCode, `${name}: a limited key must be refused`).toBeGreaterThanOrEqual(400);
       expect(text(res)).toMatch(NOT_FOR_ADMIN);
       // refused before anything was done: no response head and no stream output were written (a route that starts streaming before its
