@@ -426,10 +426,12 @@ export class OAuthHandlers {
     const newExpiresAt = new Date(Date.now() + this.deps.refreshTokenTtlDays * 86400 * 1000);
     const issued = await this.deps.prisma.$transaction(async tx => {
       if (keepWindowMs) {
-        // Decide before anything changes. No lock is needed: every rotation changes the hash, so a second valid rotation of
-        // this grant can only start after the first one committed, history included; two duplicates racing are decided by the
-        // compare-and-swap below. This only has to answer a duplicate that lost the race with the 400 it always got, not
-        // with a 429, so it looks at the current hash first.
+        // Decide before anything changes. Take the row lock first, the same lock the compare-and-swap below takes: without
+        // it the hash and the history are read by two statements that can see different committed states (Read Committed), so
+        // a duplicate that read the old hash just before the winner committed could read the winner's history, see it full of
+        // young tokens and answer 429, where it must answer 400 "already rotated" (the MCP SDK recovers from invalid_grant, not
+        // from a 429). With the lock, the loser waits for the winner's commit and then sees both of them.
+        if (!(await this.lockRefreshRows(tx, [refresh.id])).length) return null;
         const current = await tx.userApiToken.findUnique({ where: { id: refresh.id }, select: { hash: true } });
         if (current?.hash !== refresh.hash) return null; // a concurrent rotation already consumed this token
         const known = await this.readReplaced(tx, refresh.id);

@@ -1062,6 +1062,87 @@ describe("a public grant cannot be rotated faster than 5 times in a window", () 
     expect(late.body.error_description).toMatch(/already rotated/);
   });
 
+  it("a request held between its hash read and its history read, while another one makes the 5th rotation, is not told 429", async () => {
+    const handlers = limited();
+    const { reg, tokens } = await connect(handlers, none);
+    let current = tokens.refresh_token;
+    for (let i = 0; i < 4; i++) current = (await rotateOnce(handlers, reg, current)).body.refresh_token; // 4 replaced tokens
+    advanceClock(10_000);
+    let release!: () => void;
+    const gate = new Promise<void>(r => (release = r));
+    let reached!: () => void;
+    const atGate = new Promise<void>(r => (reached = r));
+    const real = deps().prisma as any;
+    // the first request: inside its transaction, right after it has read the hash of the grant, it waits
+    const held = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop !== "$transaction") return Reflect.get(target, prop, receiver);
+        return (fn: any, ...rest: any[]) =>
+          target.$transaction(
+            (tx: any) =>
+              fn(
+                new Proxy(tx, {
+                  get(t, p, r) {
+                    if (p !== "userApiToken") return Reflect.get(t, p, r);
+                    return new Proxy(t.userApiToken, {
+                      get(d, m, dr) {
+                        if (m !== "findUnique") return Reflect.get(d, m, dr);
+                        return async (...a: any[]) => {
+                          const value = await d.findUnique(...a);
+                          reached();
+                          await gate;
+                          return value;
+                        };
+                      },
+                    });
+                  },
+                })
+              ),
+            ...rest
+          );
+      },
+    });
+    const first = refresh(
+      new OAuthHandlers({
+        prisma: held,
+        kv: memoryKv(),
+        accessTokenTtlSec: 3600,
+        refreshTokenTtlDays: 30,
+        refreshLimitWindowMs: () => HOUR,
+      }),
+      reg,
+      current
+    );
+    await atGate;
+    // the second request for the same token: with the grant locked it waits for the first one; without the lock it would make
+    // the 5th rotation right now, and the first one would then read the history it left
+    const second = refresh(handlers, reg, current);
+    await new Promise(r => setTimeout(r, 700));
+    release();
+    const statuses = [(await first).statusCode, (await second).statusCode].sort();
+    expect(statuses).toEqual([200, 400]); // one rotation, one "already rotated"; never a 429
+  });
+
+  it("duplicates racing for the 5th rotation of many grants are always told 400 (already rotated), never 429", async () => {
+    const handlers = limited();
+    const grants = await Promise.all(
+      Array.from({ length: 16 }, async () => {
+        const { reg, tokens } = await connect(handlers, none);
+        let current = tokens.refresh_token;
+        for (let i = 0; i < 4; i++) current = (await refresh(handlers, reg, current)).body.refresh_token; // 4 replaced tokens
+        return { reg, current };
+      })
+    );
+    advanceClock(10_000);
+    const all = await Promise.all(
+      grants.map(async g => Promise.all(Array.from({ length: 6 }, () => refresh(handlers, g.reg, g.current))))
+    );
+    for (const results of all) {
+      expect(results.filter(r => r.statusCode === 200)).toHaveLength(1); // the 5th rotation
+      expect(results.filter(r => r.statusCode === 429)).toHaveLength(0); // the others are 400, "already rotated"
+    }
+  });
+
   it("a thief that rotates as fast as allowed cannot push the real client's token out of the history within the hour", async () => {
     const handlers = limited();
     const { reg, tokens } = await connect(handlers, none);
