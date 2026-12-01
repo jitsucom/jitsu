@@ -11,10 +11,30 @@ import healthcheckDbRoute from "../../pages/api/healthcheck/db";
 import domainsReportRoute from "../../pages/api/admin/domains-report";
 import emailTemplateRoute from "../../pages/api/admin/email-templates/[template]";
 import adminUsersRoute from "../../pages/api/admin/users";
+import notificationsRoute from "../../pages/api/admin/notifications";
+import catalogRefreshRoute from "../../pages/api/admin/catalog-refresh";
+import emailTemplatesIndexRoute from "../../pages/api/admin/email-templates/index";
+import eventsLogInitRoute from "../../pages/api/admin/events-log-init";
+import eventsLogTrimRoute from "../../pages/api/admin/events-log-trim";
+import syncLogsTrimRoute from "../../pages/api/admin/sync-logs-trim";
+import exportRoute from "../../pages/api/admin/export/[name]/index";
 
 // JITSU-288: guards of JITSU-264 (workspace-scoped and role-limited API keys) that no test failed without. A reviewer
 // reverted each guard one at a time and every test still passed. Each test below fails when its guard is reverted; the
 // guard is named in the test. The routes are called through their real handlers, with real keys and a real database.
+
+// admin/sync-logs-trim loads its query with require("....sql"), which the console's webpack config turns into the file's text. Node
+// cannot parse an .sql file as JavaScript, so the same is done here, before the routes are imported (vi.hoisted runs first).
+// admin/catalog-refresh reads SYNCS_ENABLED once when it is imported and answers 200 without reaching the guard when it is off,
+// so it is turned on for this file.
+vi.hoisted(() => {
+  vi.stubEnv("SYNCS_ENABLED", "true");
+  const Module = (process as any).getBuiltinModule("node:module");
+  const fs = (process as any).getBuiltinModule("node:fs");
+  Module._extensions[".sql"] = (m: any, filename: string) => {
+    m.exports = fs.readFileSync(filename, "utf8");
+  };
+});
 
 // The email templates are not what is tested: one template reduced to what mjml needs, so that the unrestricted admin
 // request of the email-template route is a real success and not a failure that happens to carry another message.
@@ -117,7 +137,8 @@ async function call(handler: any, method: string, key: string | undefined, body?
     end() {},
   };
   const headers: Record<string, string> = { host: "localhost", ...(key ? { authorization: `Bearer ${key}` } : {}) };
-  await handler({ method, headers, query, body, cookies: {}, url: "/" }, res);
+  // a remote address: events-log-init and events-log-trim let a call from the machine itself (the cron job) skip the guard
+  await handler({ method, headers, query, body, cookies: {}, url: "/", socket: { remoteAddress: "203.0.113.7" } }, res);
   return res;
 }
 
@@ -289,6 +310,39 @@ describe("a limited key of a platform admin is refused by the admin routes that 
   });
 });
 
+// The other routes that call verifyAdmin. They have side effects (a catalog refresh reaches the network, the trims delete rows,
+// the init creates tables, notifications writes), so only the refusal is called: a limited key of an admin must be stopped by
+// the guard before anything runs, and the guard's own message (not any status >= 400) is what shows it was the guard.
+describe("a limited key of a platform admin is refused by the remaining verifyAdmin routes", () => {
+  const routes: [string, any, string, any][] = [
+    ["admin/export/[name] (GET)", exportRoute, "GET", { name: "functions" }],
+    ["admin/export/[name] (OPTIONS)", exportRoute, "OPTIONS", { name: "functions" }],
+    ["admin/notifications", notificationsRoute, "GET", { dryRun: "true" }],
+    ["admin/catalog-refresh", catalogRefreshRoute, "GET", {}],
+    ["admin/events-log-init", eventsLogInitRoute, "GET", {}],
+    ["admin/events-log-trim", eventsLogTrimRoute, "GET", {}],
+    ["admin/sync-logs-trim", syncLogsTrimRoute, "GET", {}],
+    ["admin/email-templates", emailTemplatesIndexRoute, "GET", {}],
+  ];
+
+  it.each(routes)("%s", async (name, handler, method, query) => {
+    const admin = await seedWorkspace({ admin: true });
+    const id = admin.user.internalId;
+    for (const key of [await keyString(id, admin.workspace.id), await keyString(id, undefined, "analyst")]) {
+      const res = await call(handler, method, key, undefined, query);
+      expect(res.statusCode, `${name}: a limited key must be refused`).toBeGreaterThanOrEqual(400);
+      expect(text(res)).toMatch(NOT_FOR_ADMIN);
+    }
+  });
+
+  it("admin/email-templates answers an unrestricted admin key, so its refusal above is the guard and not a broken route", async () => {
+    const admin = await seedWorkspace({ admin: true });
+    const res = await call(emailTemplatesIndexRoute, "GET", await keyString(admin.user.internalId));
+    expect(res.statusCode).toBe(200);
+    expect(res.body.templates).toContain("GuardTemplate");
+  });
+});
+
 describe("verifyAdmin says why a limited key is refused (the explicit throw)", () => {
   it("names the key limit for a limited key of an admin and the missing admin flag for a non-admin", async () => {
     const admin = await seedWorkspace({ admin: true });
@@ -348,6 +402,10 @@ describe("the workspace lists of an admin's limited key are the admin's own (isP
 });
 
 describe("the role cap tells the branches apart (limitToTokenRole)", () => {
+  // This test pins what the code does today. It is a design question whether it should: the comment on isPlatformAdmin says a
+  // limited key of an admin must not carry admin reach and that userProfile.admin must not be read for it, yet verifyAccess
+  // and verifyAccessWithRole do read it, so an admin's limited key reaches workspaces the admin is not a member of, capped at
+  // the key's role. If the behaviour is changed, or the comment, on purpose, this test is the one to change with it.
   it("an admin without a membership gets the permissions of the key's role, not an owner's", async () => {
     const admin = await seedWorkspace({ admin: true });
     const foreign = await seedWorkspace();

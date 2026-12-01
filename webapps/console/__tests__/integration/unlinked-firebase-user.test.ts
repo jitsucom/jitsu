@@ -65,6 +65,9 @@ describe("a verified Firebase account that is not linked yet (no internalId)", (
     try {
       const foreign = [admin.workspace.id, member.workspace.id, admin.workspace.slug!, member.workspace.slug!];
 
+      // Note for whoever makes this answer more correct: it pins HTTP 500 from /api/workspace and an unhandled throw from /api/me
+      // as the contract today. Moving an unlinked account to 401, say, will break these two assertions on purpose: change them
+      // with it, keeping the part that matters, that no other account's workspace appears in the answer.
       // The real handlers refuse for the one reason that matters: the principal has no internalId (JITSU-288 tightened
       // this from "any error status", which a different failure would also satisfy). /api/workspace answers 500 with that
       // message, /api/me throws it; neither returns another account's workspaces.
