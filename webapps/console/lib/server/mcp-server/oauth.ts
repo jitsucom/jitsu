@@ -32,11 +32,13 @@ const REPLACED_REFRESH_PREFIX = "oauth:refresh-replaced:";
 const REPLACED_REFRESH_KEEP = 5;
 const REPLACED_REFRESH_LEEWAY_MS = 10_000;
 
-// A public grant may be rotated at most this many times per window. The history holds the last REPLACED_REFRESH_KEEP replaced
-// tokens, so it takes more than that many rotations to push the real client's token out of it; with the limit equal to the
-// history size, doing that takes longer than the window, and a client that refreshes about once an hour (its access token
-// lifetime) shows up with its old token before that and triggers the revocation. Only rotations with the CURRENT secret are
-// counted, so nobody can lock a grant by sending wrong secrets for its id.
+// A replaced token is not forgotten before it is this old: a rotation that would push a younger one out of the history (the
+// history holds the last REPLACED_REFRESH_KEEP) is refused with a 429, so a public grant can be rotated at most
+// REPLACED_REFRESH_KEEP times in any window. A thief therefore cannot push the real client's token out of the history sooner
+// than the window, and a client that refreshes about once an hour (its access token lifetime) shows up with its old token
+// before that and triggers the revocation. The rule uses the real timestamps stored with the history, inside the rotation's
+// transaction: only committed rotations count, requests that rotate nothing (wrong secrets, a duplicate that lost the
+// compare-and-swap, a refusal) cost nothing, and there is no window boundary to straddle.
 export const PUBLIC_CLIENT_REFRESH_LIMIT = REPLACED_REFRESH_KEEP;
 export const PUBLIC_CLIENT_REFRESH_WINDOW_MS = 60 * 60_000;
 
@@ -56,10 +58,10 @@ export interface OAuthHandlersDeps {
    */
   publicClientsEnabled?: () => boolean;
   /**
-   * Limit on how often one public grant may be rotated (see PUBLIC_CLIENT_REFRESH_LIMIT), read on every refresh; undefined means
-   * no limit. Defaults to no limit here; the console wires it to the rate limiter's master switch.
+   * How long a replaced token of a public grant is kept in the history at least (see PUBLIC_CLIENT_REFRESH_LIMIT), read on every
+   * refresh; undefined means no limit. Defaults to no limit here; the console wires it to the rate limiter's master switch.
    */
-  refreshRateLimit?: () => { limit: number; windowMs: number } | undefined;
+  refreshLimitWindowMs?: () => number | undefined;
 }
 
 const RegisterBody = z.object({
@@ -414,22 +416,8 @@ export class OAuthHandlers {
 
     const trackReplays = isPublicClient(client);
 
-    // The secret is the current one, so this is a real rotation: count it against the grant (public clients only).
-    const refreshLimit = trackReplays ? this.deps.refreshRateLimit?.() : undefined;
-    if (refreshLimit) {
-      const rl = await getRateLimiter().check({
-        authClass: "bearer",
-        principal: refresh.id,
-        method: "POST",
-        bucket: "oauth-refresh",
-        ...refreshLimit,
-      });
-      setRateLimitHeaders(res, rl);
-      if (!rl.allowed) {
-        res.setHeader("Retry-After", String(rl.retryAfterSec));
-        return jsonError(res, 429, "too_many_requests", "Too many refreshes of this authorization. Try again later.");
-      }
-    }
+    // Public clients: a rotation that would push a replaced token younger than this out of the history is refused (see above).
+    const keepWindowMs = trackReplays ? this.deps.refreshLimitWindowMs?.() : undefined;
 
     // Rotation: replace the secret on the same row (id stays so /user UI is
     // stable). CAS on the current hash prevents two concurrent rotations both
@@ -437,6 +425,19 @@ export class OAuthHandlers {
     const newRefreshSecret = randomId({ digits: 48, strongRandom: true });
     const newExpiresAt = new Date(Date.now() + this.deps.refreshTokenTtlDays * 86400 * 1000);
     const issued = await this.deps.prisma.$transaction(async tx => {
+      if (keepWindowMs) {
+        // Decide before anything changes. No lock is needed: every rotation changes the hash, so a second valid rotation of
+        // this grant can only start after the first one committed, history included; two duplicates racing are decided by the
+        // compare-and-swap below. This only has to answer a duplicate that lost the race with the 400 it always got, not
+        // with a 429, so it looks at the current hash first.
+        const current = await tx.userApiToken.findUnique({ where: { id: refresh.id }, select: { hash: true } });
+        if (current?.hash !== refresh.hash) return null; // a concurrent rotation already consumed this token
+        const known = await this.readReplaced(tx, refresh.id);
+        const oldest = known.length >= REPLACED_REFRESH_KEEP ? known[known.length - 1] : undefined; // the list is newest first
+        if (oldest && Date.now() - oldest.at < keepWindowMs) {
+          return { retryAfterSec: Math.max(1, Math.ceil((oldest.at + keepWindowMs - Date.now()) / 1000)) };
+        }
+      }
       const rotated = await tx.userApiToken.updateMany({
         where: { id: refresh.id, hash: refresh.hash },
         data: { hash: createHash(newRefreshSecret), expiresAt: newExpiresAt, lastUsed: new Date() },
@@ -470,6 +471,10 @@ export class OAuthHandlers {
       };
     });
     if (!issued) return jsonError(res, 400, "invalid_grant", "refresh token already rotated, please retry");
+    if ("retryAfterSec" in issued) {
+      res.setHeader("Retry-After", String(issued.retryAfterSec));
+      return jsonError(res, 429, "too_many_requests", "Too many refreshes of this authorization. Try again later.");
+    }
     res.status(200).json(issued);
   }
 

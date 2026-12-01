@@ -60,7 +60,7 @@ const redirect = "https://client.example/callback";
 function newHandlers(
   kv: any = memoryKv(),
   publicClientsEnabled?: () => boolean,
-  refreshRateLimit?: () => { limit: number; windowMs: number } | undefined
+  refreshLimitWindowMs?: () => number | undefined
 ) {
   return new OAuthHandlers({
     prisma: deps().prisma,
@@ -68,7 +68,7 @@ function newHandlers(
     accessTokenTtlSec: 3600,
     refreshTokenTtlDays: 30,
     ...(publicClientsEnabled ? { publicClientsEnabled } : {}),
-    ...(refreshRateLimit ? { refreshRateLimit } : {}),
+    ...(refreshLimitWindowMs ? { refreshLimitWindowMs } : {}),
   });
 }
 
@@ -936,58 +936,136 @@ describe("the bounds of the replay detection are pinned", () => {
   });
 });
 
-describe("a per-grant limit on rotating a public client's refresh token", () => {
-  const WINDOW = 3_600_000;
-  const limited = (limit = 5) => newHandlers(memoryKv(), undefined, () => ({ limit, windowMs: WINDOW }));
+describe("a public grant cannot be rotated faster than 5 times in a window", () => {
+  const HOUR = 3_600_000;
+  const limited = () => newHandlers(memoryKv(), undefined, () => HOUR);
   const none = { token_endpoint_auth_method: "none" };
-  // The limiter's window is aligned to the clock: start every test in the middle of one, so that moving the clock by a few
-  // minutes stays inside it and the sliding weight of the previous window does not move the results.
-  const middleOfAWindow = () => {
-    clockOffsetMs = Math.floor(realNow() / WINDOW) * WINDOW + WINDOW / 2 - realNow();
-    advanceClock(0);
-  };
-  const rotateOnce = async (handlers: OAuthHandlers, reg: any, from: string) => {
-    advanceClock(10_000);
+  const rotateOnce = async (handlers: OAuthHandlers, reg: any, from: string, ms = 10_000) => {
+    advanceClock(ms);
     return refresh(handlers, reg, from);
   };
-
-  it("the 6th rotation within the hour is refused with a 429 and Retry-After, and the grant is not rotated", async () => {
-    middleOfAWindow();
-    const handlers = limited();
-    const { reg, tokens } = await connect(handlers, none);
-    let current = tokens.refresh_token;
+  const rotateFive = async (handlers: OAuthHandlers, reg: any, from: string) => {
+    let current = from;
     for (let i = 0; i < 5; i++) {
       const r = await rotateOnce(handlers, reg, current);
       expect(r.statusCode).toBe(200);
       current = r.body.refresh_token;
     }
-    const sixth = await rotateOnce(handlers, reg, current);
+    return current;
+  };
+
+  it("the 6th rotation is refused with a 429 and a Retry-After that says when the oldest replaced token is an hour old", async () => {
+    const handlers = limited();
+    const { reg, tokens } = await connect(handlers, none);
+    const current = await rotateFive(handlers, reg, tokens.refresh_token); // replaced at +10 s, +20 s ... +50 s
+    const sixth = await rotateOnce(handlers, reg, current); // at +60 s
     expect(sixth.statusCode).toBe(429);
     expect(sixth.body.error).toBe("too_many_requests");
-    expect(Number(sixth.headers["Retry-After"])).toBeGreaterThan(0);
-    // refused before anything changed: the same token is still the current one, and works once the window has passed
+    // the oldest replaced token was replaced at +10 s, so it is an hour old at +3610 s: 3550 s from now
+    expect(Number(sixth.headers["Retry-After"])).toBeGreaterThanOrEqual(3549);
+    expect(Number(sixth.headers["Retry-After"])).toBeLessThanOrEqual(3551);
+    // refused before anything changed: the same token is still the current one
     expect(await tokenRow(current)).not.toBeNull();
-    advanceClock(2 * WINDOW);
+  });
+
+  it("it holds until the oldest replaced token is a full hour old, wherever the hour boundaries fall", async () => {
+    const handlers = limited();
+    const { reg, tokens } = await connect(handlers, none);
+    const current = await rotateFive(handlers, reg, tokens.refresh_token); // replaced at +10 s ... +50 s; now +50 s
+    // 12 minutes after the five rotations is where a counter with fixed hourly windows would let the 6th through
+    const refusals: number[] = [];
+    for (const minutes of [12, 18, 29]) {
+      advanceClock(minutes * 60_000); // now +12 min, +30 min, +59 min (all less than an hour after the first replacement)
+      refusals.push((await refresh(handlers, reg, current)).statusCode);
+    }
+    expect(refusals).toEqual([429, 429, 429]);
+    advanceClock(31_000); // now an hour and a second after the first replacement at +10 s
     expect((await refresh(handlers, reg, current)).statusCode).toBe(200);
   });
 
-  it("wrong secrets are not counted: they cannot lock a grant for someone who knows its id", async () => {
-    middleOfAWindow();
-    const handlers = limited(2);
+  it("it is allowed again once the oldest replaced token is an hour old, and refusals did not count against it", async () => {
+    const handlers = limited();
     const { reg, tokens } = await connect(handlers, none);
-    const id = tokens.refresh_token.split(":")[0];
-    for (let i = 0; i < 20; i++) {
-      expect((await refresh(handlers, reg, `${id}:not-the-secret-${i}`)).statusCode).toBe(400);
-    }
-    expect((await refresh(handlers, reg, tokens.refresh_token)).statusCode).toBe(200);
+    const current = await rotateFive(handlers, reg, tokens.refresh_token);
+    for (let i = 0; i < 5; i++) expect((await rotateOnce(handlers, reg, current, 1_000)).statusCode).toBe(429);
+    advanceClock(HOUR); // the first replaced token is now more than an hour old
+    const next = await refresh(handlers, reg, current);
+    expect(next.statusCode).toBe(200);
   });
 
-  it("a thief that rotates as fast as allowed cannot push the real client's token out of the history within the hour", async () => {
-    middleOfAWindow();
+  it("requests that rotate nothing cost nothing: concurrent duplicates and wrong secrets do not block the next refresh", async () => {
+    const handlers = limited();
+    const { reg, tokens } = await connect(handlers, none);
+    const id = tokens.refresh_token.split(":")[0];
+    for (let i = 0; i < 20; i++)
+      expect((await refresh(handlers, reg, `${id}:not-the-secret-${i}`)).statusCode).toBe(400);
+    const results = await Promise.all(Array.from({ length: 8 }, () => refresh(handlers, reg, tokens.refresh_token)));
+    expect(results.filter(r => r.statusCode === 200)).toHaveLength(1); // one rotation
+    expect(results.filter(r => r.statusCode === 429)).toHaveLength(0);
+    const winner = results.find(r => r.statusCode === 200)!;
+    advanceClock(30_000);
+    expect((await refresh(handlers, reg, winner.body.refresh_token)).statusCode).toBe(200); // not blocked by the duplicates
+  });
+
+  it("a duplicate that loses the race for the 5th rotation is told it was already rotated, not that the grant is over its limit", async () => {
     const handlers = limited();
     const { reg, tokens } = await connect(handlers, none);
     let current = tokens.refresh_token;
-    for (let i = 0; i < 5; i++) current = (await rotateOnce(handlers, reg, current)).body.refresh_token;
+    for (let i = 0; i < 4; i++) current = (await rotateOnce(handlers, reg, current)).body.refresh_token; // 4 replaced tokens
+    advanceClock(10_000);
+    const results = await Promise.all(Array.from({ length: 8 }, () => refresh(handlers, reg, current)));
+    expect(results.filter(r => r.statusCode === 200)).toHaveLength(1); // the 5th rotation
+    expect(results.filter(r => r.statusCode === 429)).toHaveLength(0);
+    for (const r of results.filter(r => r.statusCode !== 200))
+      expect(r.body.error_description).toMatch(/rotated|mismatch/);
+  });
+
+  it("a duplicate that was already past the secret check when the 5th rotation committed is told it was already rotated, not 429", async () => {
+    const handlers = limited();
+    const { reg, tokens } = await connect(handlers, none);
+    let current = tokens.refresh_token;
+    for (let i = 0; i < 4; i++) current = (await rotateOnce(handlers, reg, current)).body.refresh_token; // 4 replaced tokens
+    advanceClock(10_000);
+    // a second request for the same token, held just before its transaction, after it has passed the secret check
+    let release!: () => void;
+    const gate = new Promise<void>(r => (release = r));
+    let reached!: () => void;
+    const atGate = new Promise<void>(r => (reached = r));
+    const real = deps().prisma as any;
+    const held = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop !== "$transaction") return Reflect.get(target, prop, receiver);
+        return async (...args: any[]) => {
+          reached();
+          await gate;
+          return target.$transaction(...args);
+        };
+      },
+    });
+    const duplicate = refresh(
+      new OAuthHandlers({
+        prisma: held,
+        kv: memoryKv(),
+        accessTokenTtlSec: 3600,
+        refreshTokenTtlDays: 30,
+        refreshLimitWindowMs: () => HOUR,
+      }),
+      reg,
+      current
+    );
+    await atGate;
+    const fifth = await refresh(handlers, reg, current); // the 5th rotation commits: the history now holds 5 young tokens
+    expect(fifth.statusCode).toBe(200);
+    release();
+    const late = await duplicate;
+    expect(late.statusCode).toBe(400);
+    expect(late.body.error_description).toMatch(/already rotated/);
+  });
+
+  it("a thief that rotates as fast as allowed cannot push the real client's token out of the history within the hour", async () => {
+    const handlers = limited();
+    const { reg, tokens } = await connect(handlers, none);
+    const current = await rotateFive(handlers, reg, tokens.refresh_token);
     expect((await rotateOnce(handlers, reg, current)).statusCode).toBe(429); // the 6th rotation would have evicted the original
     advanceClock(60_000);
     const real = await refresh(handlers, reg, tokens.refresh_token); // the real client comes back with the original token
@@ -997,28 +1075,16 @@ describe("a per-grant limit on rotating a public client's refresh token", () => 
   });
 
   it("a replay is still caught while the grant is at its limit", async () => {
-    middleOfAWindow();
-    const handlers = limited(1);
+    const handlers = limited();
     const { reg, tokens } = await connect(handlers, none);
-    const t1 = await rotateOnce(handlers, reg, tokens.refresh_token);
-    expect(t1.statusCode).toBe(200);
-    expect((await rotateOnce(handlers, reg, t1.body.refresh_token)).statusCode).toBe(429);
+    const current = await rotateFive(handlers, reg, tokens.refresh_token);
+    expect((await rotateOnce(handlers, reg, current)).statusCode).toBe(429);
     const replay = await refresh(handlers, reg, tokens.refresh_token);
     expect(replay.body.error_description).toMatch(/revoked/);
   });
 
-  it("it is per grant: another grant is not affected", async () => {
-    middleOfAWindow();
-    const handlers = limited(1);
-    const a = await connect(handlers, none);
-    const b = await connect(handlers, none);
-    expect((await refresh(handlers, a.reg, a.tokens.refresh_token)).statusCode).toBe(200);
-    expect((await refresh(handlers, b.reg, b.tokens.refresh_token)).statusCode).toBe(200);
-  });
-
-  it("it is per grant, not per client: two users of the same client each have their own limit", async () => {
-    middleOfAWindow();
-    const handlers = limited(1);
+  it("it is per grant, not per client: two users of the same client each have their own", async () => {
+    const handlers = limited();
     const first = await connect(handlers, none);
     const second = await approveCode(handlers, first.reg.client_id); // another user authorizes the same client
     const secondTokens = await exchange(handlers, {
@@ -1027,17 +1093,15 @@ describe("a per-grant limit on rotating a public client's refresh token", () => 
       client_id: first.reg.client_id,
     });
     expect(secondTokens.statusCode).toBe(200);
-    expect((await refresh(handlers, first.reg, first.tokens.refresh_token)).statusCode).toBe(200);
-    expect((await refresh(handlers, first.reg, first.tokens.refresh_token)).statusCode).toBe(400); // already rotated: not counted
-    expect((await refresh(handlers, first.reg, secondTokens.body.refresh_token)).statusCode).toBe(200);
+    await rotateFive(handlers, first.reg, first.tokens.refresh_token);
+    await rotateFive(handlers, first.reg, secondTokens.body.refresh_token); // not shared with the first grant
   });
 
   it("a client that has a secret is not limited", async () => {
-    middleOfAWindow();
-    const handlers = limited(1);
+    const handlers = limited();
     const { reg, tokens } = await connect(handlers, {});
     let current = tokens.refresh_token;
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 8; i++) {
       const r = await rotateOnce(handlers, reg, current);
       expect(r.statusCode).toBe(200);
       current = r.body.refresh_token;
@@ -1045,7 +1109,6 @@ describe("a per-grant limit on rotating a public client's refresh token", () => 
   });
 
   it("no limit is applied when none is configured", async () => {
-    middleOfAWindow();
     const handlers = newHandlers();
     const { reg, tokens } = await connect(handlers, none);
     let current = tokens.refresh_token;
@@ -1063,8 +1126,8 @@ describe("a per-grant limit on rotating a public client's refresh token", () => 
 
   describe("the console wiring", () => {
     afterEach(() => vi.unstubAllEnvs());
-    const mcp = () =>
-      new McpServer({ prisma: deps().prisma, kv: memoryKv(), clickhouse: {} as any, pgPool: {} as any });
+    const mcp = (extra: Record<string, unknown> = {}) =>
+      new McpServer({ prisma: deps().prisma, kv: memoryKv(), clickhouse: {} as any, pgPool: {} as any, ...extra });
     const refreshVia = async (server: McpServer, reg: any, refreshToken: string) => {
       const res = makeRes();
       await server.handleToken(
@@ -1087,35 +1150,20 @@ describe("a per-grant limit on rotating a public client's refresh token", () => 
     };
 
     it("applies 5 an hour by default", async () => {
-      middleOfAWindow();
       expect(await sixRotations(mcp())).toEqual([200, 200, 200, 200, 200, 429]);
     });
 
-    it("an explicit setting given to McpServer wins over the default and the master switch", async () => {
-      middleOfAWindow();
-      const two = new McpServer({
-        prisma: deps().prisma,
-        kv: memoryKv(),
-        clickhouse: {} as any,
-        pgPool: {} as any,
-        refreshRateLimit: () => ({ limit: 2, windowMs: WINDOW }),
-      });
-      expect((await sixRotations(two)).slice(0, 4)).toEqual([200, 200, 429, 429]);
-      vi.stubEnv("MINUTE_RATE_LIMIT_ENABLED", "true");
-      const none_ = new McpServer({
-        prisma: deps().prisma,
-        kv: memoryKv(),
-        clickhouse: {} as any,
-        pgPool: {} as any,
-        refreshRateLimit: () => undefined,
-      });
-      expect(await sixRotations(none_)).toEqual([200, 200, 200, 200, 200, 200]);
-    });
-
     it("is off when the rate limiter's master switch is off", async () => {
-      middleOfAWindow();
       vi.stubEnv("MINUTE_RATE_LIMIT_ENABLED", "false");
       expect(await sixRotations(mcp())).toEqual([200, 200, 200, 200, 200, 200]);
+    });
+
+    it("an explicit setting given to McpServer wins over the default and the master switch", async () => {
+      expect(await sixRotations(mcp({ refreshLimitWindowMs: () => undefined }))).toEqual([
+        200, 200, 200, 200, 200, 200,
+      ]);
+      vi.stubEnv("MINUTE_RATE_LIMIT_ENABLED", "false");
+      expect(await sixRotations(mcp({ refreshLimitWindowMs: () => HOUR }))).toEqual([200, 200, 200, 200, 200, 429]);
     });
   });
 });

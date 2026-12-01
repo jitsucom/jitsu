@@ -10,7 +10,7 @@ import { clickhouse } from "../clickhouse";
 import { getServerLog } from "../log";
 import { getServerEnv } from "../serverEnv";
 import { AuthChecker } from "./auth";
-import { OAuthHandlers, PUBLIC_CLIENT_REFRESH_LIMIT, PUBLIC_CLIENT_REFRESH_WINDOW_MS } from "./oauth";
+import { OAuthHandlers, PUBLIC_CLIENT_REFRESH_WINDOW_MS } from "./oauth";
 import { registerTools } from "./tools";
 import { ConfigObjectsService } from "../config-objects-service";
 import { EventsLogService } from "../events-log-service";
@@ -36,8 +36,8 @@ export interface McpServerDeps {
   refreshTokenTtlDays?: number;
   /** Whether /oauth/register may create public clients. Defaults to the MCP_PUBLIC_CLIENTS_ENABLED env var (off). */
   publicClientsEnabled?: () => boolean;
-  /** Limit on rotations of one public grant. Defaults to PUBLIC_CLIENT_REFRESH_LIMIT per hour, off with the rate limiter's master switch. */
-  refreshRateLimit?: () => { limit: number; windowMs: number } | undefined;
+  /** How long a replaced token of a public grant is kept at least, which limits its rotations (PUBLIC_CLIENT_REFRESH_LIMIT per window). Defaults to an hour, off with the rate limiter's master switch. */
+  refreshLimitWindowMs?: () => number | undefined;
   /** Override the fire-and-forget scheduler (e.g. pass `after` from next/server
    *  when running inside an App Router route handler). Defaults to a plain
    *  detached promise, safe in Pages Router and non-request contexts. */
@@ -65,12 +65,9 @@ export class McpServer {
       accessTokenTtlSec: deps.accessTokenTtlSec ?? 3600,
       refreshTokenTtlDays: deps.refreshTokenTtlDays ?? 90,
       publicClientsEnabled: deps.publicClientsEnabled ?? (() => getServerEnv().MCP_PUBLIC_CLIENTS_ENABLED),
-      refreshRateLimit:
-        deps.refreshRateLimit ??
-        (() =>
-          getServerEnv().MINUTE_RATE_LIMIT_ENABLED
-            ? { limit: PUBLIC_CLIENT_REFRESH_LIMIT, windowMs: PUBLIC_CLIENT_REFRESH_WINDOW_MS }
-            : undefined),
+      refreshLimitWindowMs:
+        deps.refreshLimitWindowMs ??
+        (() => (getServerEnv().MINUTE_RATE_LIMIT_ENABLED ? PUBLIC_CLIENT_REFRESH_WINDOW_MS : undefined)),
     });
     this.auth = new AuthChecker(deps.prisma, deps.fireAndForget);
     this.configObjects = new ConfigObjectsService({ prisma: deps.prisma });
