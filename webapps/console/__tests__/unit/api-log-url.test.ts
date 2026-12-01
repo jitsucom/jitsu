@@ -143,3 +143,29 @@ it.each(bodyCases)("does not write the body of a failed request to the log: %s",
   // not the secret, and not its first characters either: the message of a JSON parser quotes the start of what it could not read
   expect(logs).not.toContain(BODY_SECRET.slice(0, 6));
 });
+
+// A body that is not JSON used to be answered through the generic branch of the error handler: HTTP 500 with `error`, `details` and
+// `stackArray`. The answer keeps that shape, with the parser's message replaced by one that does not quote the body, and it does not
+// repeat the body (the log and an intermediary that records the answer are both places the body should not go).
+it("answers a typed body that is not JSON with the same envelope as before, without the body in it", async () => {
+  const handler = createRoute()
+    .POST({ auth: false, body: z.object({ a: z.string() }) })
+    .handler(async () => ({ ok: true }))
+    .toNextApiHandler();
+  const res = response();
+  await handler(
+    {
+      url: "/api/probe",
+      method: "POST",
+      headers: {},
+      cookies: {},
+      query: {},
+      body: `${BODY_SECRET} is { not json`,
+    } as any,
+    res
+  );
+  expect(res.statusCode).toBe(500);
+  expect(Object.keys(res.body).sort()).toEqual(["details", "error", "stackArray"]);
+  expect(res.body.error).toContain("/api/probe");
+  expect(JSON.stringify(res.body)).not.toContain(BODY_SECRET.slice(0, 6));
+});

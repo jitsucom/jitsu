@@ -449,9 +449,9 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
         try {
           parsedBody = prepareZodObjectForDeserialization(parseIfNeeded(req.body));
         } catch {
-          throw new ApiError(`Can't parse request body for ${req.method} ${loggableUrl(req.url)}`, {
-            responseObject: { body: req.body },
-          });
+          // A plain Error, as the parser's own SyntaxError was: the generic branch of the handler answers it (HTTP 500 with `error`,
+          // `details` and `stackArray`), so the answer keeps its shape, and the message does not carry the body.
+          throw new Error(`Can't parse request body for ${req.method} ${loggableUrl(req.url)}`);
         }
         const parseResult = handler.types?.body.safeParse(parsedBody);
 
