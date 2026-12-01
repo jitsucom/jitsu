@@ -43,6 +43,21 @@ describe("the checker finds a credential in the arguments of a log call", () => 
     ['console.error(req["cookies"]["oidc-session"])', "cookies"],
     ['console.error(req.cookies!["oidc-session"])', "cookies"],
     ['console.error((req.cookies)["oidc-session"])', "cookies"],
+    // the same jar behind a type assertion
+    ['console.error((req.cookies as any)["oidc-session"])', "cookies"],
+    ['console.error((<any>req.cookies)["oidc-session"])', "cookies"],
+    ['console.error((req.cookies satisfies Jar)["oidc-session"])', "cookies"],
+    ['console.error((req["cookies"] as Jar)!["oidc-session"])', "cookies"],
+    // a computed property name is printed by the logger as the name of the property
+    ["console.error({ [token]: 1 })", "token"],
+    ["console.error({ [req.headers.authorization]: 1 })", "authorization"],
+    ["console.error({ [`k_${token}`]: 1 })", "token"],
+    ["console.error({ a: { [apiKey]: 1 } })", "apiKey"],
+    // a credential read by its name given as a string
+    ['console.error(req.headers.get("authorization"))', "authorization"],
+    ['console.error(req.header("authorization"))', "authorization"],
+    ['console.error(getHeader(req, "authorization"))', "authorization"],
+    ['console.error(headers["get"]("authorization"))', "authorization"],
     // an operator that returns an operand, not a boolean, still hands the value over
     ['console.error(token ?? "x")', "token"],
     ['console.error(token || "x")', "token"],
@@ -153,6 +168,13 @@ describe("the checker leaves alone what cannot carry a secret", () => {
     'log.atInfo().log("x", { same: token === other, longer: password > "a", n: (tokens) instanceof Array })',
     'log.atInfo().log("x", { a: password < "a", b: password <= "a", c: password >= "a" })',
     'log.atInfo().log("x", { has: "session" in cookies })',
+    // `void` returns undefined, and a lookup by a name that is not a credential reads nothing secret
+    'log.atInfo().log("x", void token)',
+    'log.atInfo().log("x", req.headers.get("user-agent"))',
+    'log.atInfo().log("x", getHeader(req, "x-request-id"))',
+    // a name given as a string to a method that only answers a yes/no is not a read
+    'log.atInfo().log("x", { has: req.headers.has("authorization") })',
+    'log.atInfo().log("x", { key: { [name]: 1 }, other: { [`k_${id}`]: 1 } })',
     // an index that is not a credential name, written as digits
     'log.atInfo().log("x", params["0"])',
     // a receiver that is not a credential, and a safe wrapper as the receiver

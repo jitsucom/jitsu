@@ -79,9 +79,24 @@ const ANSWERS_A_BOOLEAN = new Set<ts.SyntaxKind>([
   ts.SyntaxKind.InKeyword,
 ]);
 
-// the last name of a chain, however it is written: `req.cookies`, `req["cookies"]`, `cookies`, `req.cookies!`, `(req.cookies)`
-function lastName(e: ts.Expression): string {
-  if (ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e)) return lastName(e.expression);
+// an expression with the wrappers that do not change its value taken off: `x!`, `(x)`, `x as T`, `<T>x`, `x satisfies T`
+function unwrap(e: ts.Expression): ts.Expression {
+  while (
+    ts.isNonNullExpression(e) ||
+    ts.isParenthesizedExpression(e) ||
+    ts.isAsExpression(e) ||
+    ts.isTypeAssertionExpression(e) ||
+    ts.isSatisfiesExpression(e)
+  ) {
+    e = e.expression;
+  }
+  return e;
+}
+
+// the last name of a chain, however it is written: `req.cookies`, `req["cookies"]`, `cookies`, `req.cookies!`,
+// `(req.cookies as Jar)`
+function lastName(raw: ts.Expression): string {
+  const e = unwrap(raw);
   if (ts.isPropertyAccessExpression(e)) return e.name.text;
   if (ts.isIdentifier(e)) return e.text;
   if (ts.isElementAccessExpression(e) && ts.isStringLiteralLike(e.argumentExpression)) return e.argumentExpression.text;
@@ -120,7 +135,7 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
   // a value that is only used to say whether or how much of something exists cannot leak it
   const isSafeWrapper = (n: ts.Node): boolean => {
     if (ts.isPrefixUnaryExpression(n) && n.operator === ts.SyntaxKind.ExclamationToken) return true;
-    if (ts.isTypeOfExpression(n)) return true;
+    if (ts.isTypeOfExpression(n) || ts.isVoidExpression(n)) return true;
     // `authorization === undefined`, `token == null`, `n > 3`: the result is a boolean, whatever the operands are
     if (ts.isBinaryExpression(n) && ANSWERS_A_BOOLEAN.has(n.operatorToken.kind)) return true;
     if (ts.isPropertyAccessExpression(n) && ["length", "size"].includes(n.name.text)) return true;
@@ -165,6 +180,8 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
       return;
     }
     if (ts.isPropertyAssignment(n)) {
+      // `{ [token]: 1 }` is logged with the value of `token` as the name of the property
+      if (ts.isComputedPropertyName(n.name)) inspect(n.name.expression, out);
       inspect(n.initializer, out);
       return;
     }
@@ -185,10 +202,16 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
         : undefined;
       if (method !== undefined && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))) {
         out.push(method);
-        if (!ANSWERS_A_FACT.has(method)) inspect(callee.expression, out);
+        if (!ANSWERS_A_FACT.has(method)) {
+          inspect(callee.expression, out);
+          // a name given as a string is a lookup: `req.headers.get("authorization")` reads the header
+          n.arguments.forEach(a => ts.isStringLiteralLike(a) && out.push(a.text));
+        }
         n.arguments.forEach(a => inspect(a, out));
         return;
       }
+      // `getHeader(req, "authorization")`
+      if (ts.isIdentifier(callee)) n.arguments.forEach(a => ts.isStringLiteralLike(a) && out.push(a.text));
     }
     ts.forEachChild(n, c => inspect(c, out));
   };
