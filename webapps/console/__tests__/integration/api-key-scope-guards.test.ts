@@ -128,7 +128,9 @@ async function call(handler: any, method: string, key: string | undefined, body?
     getHeader(k: string) {
       return this.headers[k];
     },
+    wroteHead: false,
     writeHead(code: number) {
+      this.wroteHead = true;
       this.statusCode = code;
     },
     write(chunk: string) {
@@ -224,6 +226,37 @@ describe("a key created through the API keeps its workspace and role (keys.ts st
     await expect(verifyAccessWithRole(principal, a.id, "readEntities")).resolves.toMatchObject({ role: "analyst" });
     await expect(verifyAccessWithRole(principal, a.id, "editEntities")).rejects.toMatchObject({ status: 403 });
     await expect(verifyAccessWithRole(principal, b.id, "readEntities")).rejects.toMatchObject({ status: 403 });
+  });
+
+  // A key limited to a workspace reaches that workspace as the user's own membership, not as a platform admin (a limited key of an admin is
+  // not one), so a key for a workspace the admin is not a member of would be refused everywhere, including on the one workspace it names.
+  // It is refused when it is created, and nothing is stored.
+  it("a platform admin cannot create a key limited to a workspace the admin is not a member of", async () => {
+    const admin = await seedWorkspace({ admin: true });
+    const foreign = await seedWorkspace();
+    asSession(admin.user);
+    const before = await deps().prisma.userApiToken.count({ where: { userId: admin.user.internalId } });
+    const res = await call(keysRoute, "POST", undefined, {
+      name: "useless",
+      workspaceId: foreign.workspace.id,
+      role: "analyst",
+    });
+    expect(res.statusCode).toBe(403);
+    expect(text(res)).toMatch(/member of/);
+    expect(await deps().prisma.userApiToken.count({ where: { userId: admin.user.internalId } })).toBe(before);
+    // by slug too
+    const bySlug = await call(keysRoute, "POST", undefined, { name: "useless", workspaceId: foreign.workspace.slug });
+    expect(bySlug.statusCode).toBe(403);
+    // the admin's own workspace is fine, and the key works there; a key without a workspace limit is still the way to reach every workspace
+    const own = await call(keysRoute, "POST", undefined, { name: "own", workspaceId: admin.workspace.id });
+    expect(own.statusCode).toBe(200);
+    const principal = await bearerUser(`${own.body.id}:${own.body.plaintext}`);
+    await expect(verifyAccessWithRole(principal, admin.workspace.id, "readEntities")).resolves.toMatchObject({
+      role: "owner",
+    });
+    const unlimited = await call(keysRoute, "POST", undefined, { name: "all" });
+    expect(unlimited.statusCode).toBe(200);
+    expect(unlimited.body).toMatchObject({ workspaceId: null });
   });
 
   it("an unscoped key from a session stays unscoped", async () => {
@@ -325,13 +358,33 @@ describe("a limited key of a platform admin is refused by the remaining verifyAd
     ["admin/email-templates", emailTemplatesIndexRoute, "GET", {}],
   ];
 
+  // What a refused request must leave alone: rows that these routes write (a global property row that notifications creates even in
+  // dry-run mode, the connector packages of a catalog refresh, KV rows) are counted before and after.
+  const protectedState = async () => {
+    const prisma = deps().prisma;
+    return {
+      globalProps: await prisma.globalProps.count(),
+      notificationsLastRun: await prisma.globalProps.count({ where: { name: "notificationsLastRun" } }),
+      connectorPackages: await prisma.connectorPackage.count(),
+      kvEntries: await prisma.kvStoreEntry.count(),
+      taskLog: await prisma.$queryRaw`SELECT count(*)::int AS n FROM newjitsu.task_log`,
+    };
+  };
+
   it.each(routes)("%s", async (name, handler, method, query) => {
     const admin = await seedWorkspace({ admin: true });
     const id = admin.user.internalId;
     for (const key of [await keyString(id, admin.workspace.id), await keyString(id, undefined, "analyst")]) {
+      const before = await protectedState();
       const res = await call(handler, method, key, undefined, query);
       expect(res.statusCode, `${name}: a limited key must be refused`).toBeGreaterThanOrEqual(400);
       expect(text(res)).toMatch(NOT_FOR_ADMIN);
+      // refused before anything was done: no response head and no stream output were written (a route that starts streaming before its
+      // guard keeps the bytes in `written` and would still end in this 403), and nothing it writes to was changed
+      expect(res.wroteHead, `${name}: a response head was written before the refusal`).toBe(false);
+      expect(res.written, `${name}: output was streamed before the refusal`).toBe("");
+      expect(res.headers["Last-Modified"], `${name}: a header of the real answer was set`).toBeUndefined();
+      expect(await protectedState(), `${name}: state changed before the refusal`).toEqual(before);
     }
   });
 
@@ -386,6 +439,21 @@ describe("the workspace lists of an admin's limited key are the admin's own (isP
       expect(text(res)).toContain(admin.workspace.id);
       expect(text(res)).not.toContain(other.workspace.id);
     }
+  });
+
+  // The key picker of the console lists the workspaces of this endpoint. A platform admin sees every workspace there, and a key can be
+  // limited only to one the admin is a member of, so each item says whether the user is a member.
+  it("GET /api/workspace tells a platform admin which workspaces they are a member of", async () => {
+    const { admin, other, unrestricted } = await setup();
+    const res = await call(workspaceRoute, "GET", unrestricted);
+    expect(res.statusCode).toBe(200);
+    const byId = new Map<string, any>(res.body.map((w: any) => [w.id, w]));
+    expect(byId.get(admin.workspace.id)?.member).toBe(true);
+    expect(byId.get(other.workspace.id)?.member).toBe(false);
+    // a user who is not an admin only sees workspaces they are a member of
+    const member = await seedWorkspace();
+    const own = await call(workspaceRoute, "GET", await keyString(member.user.internalId));
+    expect(own.body.map((w: any) => [w.id, w.member])).toEqual([[member.workspace.id, true]]);
   });
 
   it("GET /api/me?workspaces=true", async () => {

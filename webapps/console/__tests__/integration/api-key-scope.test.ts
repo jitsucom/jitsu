@@ -175,6 +175,17 @@ describe("creating keys", () => {
     await expect(resolveKeyWorkspace(prisma, mine.user, foreign.workspace.id)).rejects.toMatchObject({ status: 403 });
     await expect(resolveKeyWorkspace(prisma, mine.user, "no-such-workspace")).rejects.toMatchObject({ status: 404 });
   });
+
+  it("refuses a workspace a platform admin is not a member of, and accepts one the admin is a member of", async () => {
+    const admin = await seedWorkspace({ admin: true });
+    const foreign = await seedWorkspace();
+    const prisma = deps().prisma;
+    await expect(resolveKeyWorkspace(prisma, admin.user, foreign.workspace.id)).rejects.toMatchObject({ status: 403 });
+    await expect(resolveKeyWorkspace(prisma, admin.user, foreign.workspace.slug!)).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(await resolveKeyWorkspace(prisma, admin.user, admin.workspace.id)).toBe(admin.workspace.id);
+  });
 });
 
 describe("restricted keys on platform admin routes", () => {

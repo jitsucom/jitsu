@@ -68,6 +68,12 @@ export const WorkspaceListItemSchema = WorkspaceDbModel.omit({ deleted: true })
   .extend({
     lastUsed: z.string().datetime().optional().describe("Last time the current user accessed this workspace"),
     entities: z.number().optional().describe("Number of configuration objects in the workspace (admin-only)"),
+    member: z
+      .boolean()
+      .optional()
+      .describe(
+        "Whether the current user is a member of the workspace (a platform admin also lists workspaces they are not a member of)"
+      ),
   })
   .openapi("WorkspaceListItem", {
     title: "Workspace (list item)",

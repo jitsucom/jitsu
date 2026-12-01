@@ -16,8 +16,13 @@ export function assertCanCreateKey(user: Pick<SessionUser, "authType">): void {
 }
 
 /**
- * Resolves the workspace a new key is limited to (id or slug) and checks the creating user belongs to it.
+ * Resolves the workspace a new key is limited to (id or slug) and checks the creating user is a member of it.
  * Returns undefined for an unscoped key.
+ *
+ * Membership is required also of a platform admin: a key limited to a workspace is not a platform admin (isPlatformAdmin), so it
+ * reaches that workspace only through the user's own membership. For a workspace the admin is not a member of, the key would be
+ * refused everywhere, including on the workspace it names. An admin who wants to reach every workspace creates a key without a
+ * workspace limit.
  */
 export async function resolveKeyWorkspace(
   prisma: PrismaClient,
@@ -35,5 +40,12 @@ export async function resolveKeyWorkspace(
     throw new ApiError(`Workspace ${workspace} not found`, { status: 404 });
   }
   await verifyAccess(user, found.id);
+  const userId = user.internalId;
+  if (!userId || (await prisma.workspaceAccess.count({ where: { userId, workspaceId: found.id } })) === 0) {
+    throw new ApiError(
+      `A key can be limited only to a workspace you are a member of. To reach every workspace as a platform admin, create a key without a workspace limit.`,
+      { status: 403, responseObject: { workspaceId: found.id } }
+    );
+  }
   return found.id;
 }
