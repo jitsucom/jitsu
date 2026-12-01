@@ -1,6 +1,9 @@
 package main
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"testing"
 
 	"github.com/jitsucom/bulker/jitsubase/appbase"
@@ -31,4 +34,40 @@ func TestCheckHash(t *testing.T) {
 	// not in the format `${salt}.${hash}`
 	require.False(t, r.checkHash("nodothere", "key-secret"))
 	require.False(t, r.checkHash("", "key-secret"))
+}
+
+// The behaviour above is the same with a plain `==`, so on its own it cannot tell the two apart. This pins the call: checkHash
+// must compare through appbase.SecureEqual and must not compare with == or != anywhere. It pins the call, not the property:
+// that the time does not depend on the content is something no unit test can show.
+func TestCheckHashComparesThroughSecureEqual(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "router.go", nil, 0)
+	require.NoError(t, err)
+	var fn *ast.FuncDecl
+	for _, d := range file.Decls {
+		if f, ok := d.(*ast.FuncDecl); ok && f.Name.Name == "checkHash" {
+			fn = f
+		}
+	}
+	require.NotNil(t, fn, "checkHash was not found in router.go")
+
+	secureEqualCalls := 0
+	var equalityTests []string
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.CallExpr:
+			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "SecureEqual" {
+				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "appbase" {
+					secureEqualCalls++
+				}
+			}
+		case *ast.BinaryExpr:
+			if x.Op == token.EQL || x.Op == token.NEQ {
+				equalityTests = append(equalityTests, fset.Position(x.Pos()).String())
+			}
+		}
+		return true
+	})
+	require.Equal(t, 1, secureEqualCalls, "checkHash must compare the hash through appbase.SecureEqual")
+	require.Empty(t, equalityTests, "checkHash must not compare with == or != (use appbase.SecureEqual)")
 }
