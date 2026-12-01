@@ -1468,6 +1468,39 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
     expect((await tokenRow(current))!.expiresAt!.getTime()).toBe(yesterday.getTime());
   });
 
+  it.each([
+    ["with the rotation limit", () => 3_600_000],
+    ["without the rotation limit", undefined],
+  ])(
+    "a refresh that waits for the row while an edit that sets a near expiry holds it past that date does not renew the grant (%s)",
+    async (_label, window) => {
+      const { reg, original, current } = await rotatedGrant();
+      const id = original.split(":")[0];
+      const handlers = new OAuthHandlers({
+        prisma: deps().prisma,
+        kv: memoryKv(),
+        accessTokenTtlSec: 3600,
+        refreshTokenTtlDays: 30,
+        ...(window ? { refreshLimitWindowMs: window } : {}),
+      });
+      const soon = new Date(realNow() + 1500); // real time: this is about the moment a lock wait ends
+      const editing = deps().prisma.$transaction(
+        async tx => {
+          await tx.userApiToken.update({ where: { id }, data: { expiresAt: soon } });
+          await new Promise(r => setTimeout(r, 2500)); // the edit holds the row beyond the date it sets
+        },
+        { timeout: 15_000 }
+      );
+      await new Promise(r => setTimeout(r, 300)); // the edit has the row, and the grant is still valid
+      const refreshing = refresh(handlers, reg, current); // it reads a valid grant, then waits for the row
+      await editing;
+      const result = await refreshing;
+      expect(result.statusCode).toBe(400);
+      expect(result.body.error_description).toMatch(/expired/);
+      expect((await tokenRow(current))!.expiresAt!.getTime()).toBe(soon.getTime()); // the owner's date stays
+    }
+  );
+
   it("a stale refresh that lost to a rotation is told it was already rotated, even if the owner then expired the grant", async () => {
     const { reg, user, original, current } = await rotatedGrant();
     const id = original.split(":")[0];

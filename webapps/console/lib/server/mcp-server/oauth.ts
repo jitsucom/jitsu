@@ -425,49 +425,36 @@ export class OAuthHandlers {
     const newRefreshSecret = randomId({ digits: 48, strongRandom: true });
     const newExpiresAt = new Date(Date.now() + this.deps.refreshTokenTtlDays * 86400 * 1000);
     const issued = await this.deps.prisma.$transaction(async tx => {
+      // Take the row lock first, for every client: it is the same lock the update below takes, and everything is decided under it,
+      // with the time read after it was obtained. Without it (1) the hash and the history are read by two statements that can see
+      // different committed states (Read Committed), so a duplicate that read the old hash just before the winner committed could
+      // read the winner's history, see it full of young tokens and answer 429, where it must answer 400 "already rotated" (the MCP
+      // SDK recovers from invalid_grant, not from a 429); and (2) a time read before the lock is stale after waiting for it: an
+      // edit that sets an expiry date and holds the row past it would be overwritten by this rotation, which would renew the
+      // grant. The loser of two rotations waits here for the winner's commit and then sees all of it.
+      if (!(await this.lockRefreshRows(tx, [refresh.id])).length) return null;
+      const current = await tx.userApiToken.findUnique({
+        where: { id: refresh.id },
+        select: { hash: true, expiresAt: true },
+      });
+      if (current?.hash !== refresh.hash) return null; // a concurrent rotation already consumed this token
+      // The owner may have expired the grant after the check above and before this lock; the hash does not show that. It is
+      // answered before the quota: a 429 is not an error the MCP SDK recovers from, "expired" (invalid_grant) is.
+      if (current.expiresAt && current.expiresAt.getTime() < Date.now()) return { expired: true as const };
       if (keepWindowMs) {
-        // Decide before anything changes. Take the row lock first, the same lock the compare-and-swap below takes: without
-        // it the hash and the history are read by two statements that can see different committed states (Read Committed), so
-        // a duplicate that read the old hash just before the winner committed could read the winner's history, see it full of
-        // young tokens and answer 429, where it must answer 400 "already rotated" (the MCP SDK recovers from invalid_grant, not
-        // from a 429). With the lock, the loser waits for the winner's commit and then sees both of them.
-        if (!(await this.lockRefreshRows(tx, [refresh.id])).length) return null;
-        const current = await tx.userApiToken.findUnique({
-          where: { id: refresh.id },
-          select: { hash: true, expiresAt: true },
-        });
-        if (current?.hash !== refresh.hash) return null; // a concurrent rotation already consumed this token
-        // The owner may have expired the grant after the check above and before this lock; the hash does not show that. It is
-        // answered here, before the quota: a 429 is not an error the MCP SDK recovers from, "expired" (invalid_grant) is. The
-        // conditional update below checks it again for the path without a limit.
-        if (current.expiresAt && current.expiresAt.getTime() < Date.now()) return { expired: true as const };
         const known = await this.readReplaced(tx, refresh.id);
         const oldest = known.length >= REPLACED_REFRESH_KEEP ? known[known.length - 1] : undefined; // the list is newest first
         if (oldest && Date.now() - oldest.at < keepWindowMs) {
           return { retryAfterSec: Math.max(1, Math.ceil((oldest.at + keepWindowMs - Date.now()) / 1000)) };
         }
       }
-      // The grant must still be unexpired when the row is updated: an edit of its expiry that committed after the check above
-      // changes neither the hash nor, without this condition, the outcome, and the rotation would overwrite the owner's date.
+      // Rotation: replace the secret on the same row. The row is locked and its hash and expiry were just read, so this update
+      // cannot miss; the hash condition stays as a guard.
       const rotated = await tx.userApiToken.updateMany({
-        where: {
-          id: refresh.id,
-          hash: refresh.hash,
-          OR: [{ expiresAt: null }, { expiresAt: { gte: new Date(Date.now()) } }],
-        },
+        where: { id: refresh.id, hash: refresh.hash },
         data: { hash: createHash(newRefreshSecret), expiresAt: newExpiresAt, lastUsed: new Date() },
       });
-      if (rotated.count === 0) {
-        // either a concurrent rotation consumed this token, or the grant has been expired in the meantime
-        const now = await tx.userApiToken.findUnique({
-          where: { id: refresh.id },
-          select: { hash: true, expiresAt: true },
-        });
-        if (now?.hash === refresh.hash && now.expiresAt && now.expiresAt.getTime() < Date.now()) {
-          return { expired: true as const };
-        }
-        return null;
-      }
+      if (rotated.count === 0) return null;
       if (trackReplays) {
         // The update above holds the row lock, so no other rotation of this token can write the list until this commits.
         const before = await this.readReplaced(tx, refresh.id);
