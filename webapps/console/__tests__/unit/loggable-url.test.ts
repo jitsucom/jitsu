@@ -56,7 +56,29 @@ describe("request URLs in logs and errors", () => {
   };
 
   type Use = { line: number; allowedAs?: "echo" | "scheme-check"; text: string };
-  const isRequestName = (n: ts.Node) => ts.isIdentifier(n) && (n.text === "req" || n.text === "request");
+  // What a property key is called, however it is written: `url`, `"url"`, `'url'`, `["url"]` and `[`url`]` are all `url`. A key that is
+  // computed from something else has no name here.
+  const keyName = (name: ts.Node): string | undefined => {
+    if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name)) return name.text;
+    if (ts.isComputedPropertyName(name) && ts.isStringLiteralLike(name.expression)) return name.expression.text;
+    return undefined;
+  };
+  // the request itself, or the request in parentheses, a cast (`req as any`, `<any>req`) or a non-null assertion (`req!`)
+  const unwrap = (n: ts.Node): ts.Node => {
+    while (
+      ts.isParenthesizedExpression(n) ||
+      ts.isAsExpression(n) ||
+      ts.isNonNullExpression(n) ||
+      ts.isTypeAssertionExpression(n)
+    ) {
+      n = n.expression;
+    }
+    return n;
+  };
+  const isRequestName = (n: ts.Node) => {
+    const u = unwrap(n);
+    return ts.isIdentifier(u) && (u.text === "req" || u.text === "request");
+  };
   // every place a file reads the url of a request, with whether it is inside loggableUrl() or one of the two known non-logging shapes
   function urlUses(file: string): Use[] {
     const source = readFileSync(file, "utf8");
@@ -81,7 +103,7 @@ describe("request URLs in logs and errors", () => {
         !!n.initializer &&
         isRequestName(n.initializer) &&
         ts.isObjectBindingPattern(n.name) &&
-        n.name.elements.some(e => (e.propertyName ?? e.name).getText(sf) === "url");
+        n.name.elements.some(e => keyName(e.propertyName ?? e.name) === "url");
       if (viaProperty || viaBracket || viaDestructuring) {
         const p = n.parent;
         const inHelper =
@@ -153,6 +175,22 @@ describe("request URLs in logs and errors", () => {
       expect(sample("const u = req.url;\nlog(u);")).toEqual([1]);
       expect(sample("const { url } = req;\nlog(url);")).toEqual([1]);
       expect(sample('log(req["url"]);')).toEqual([1]);
+      // the request wrapped in a cast, a non-null assertion or parentheses is still the request
+      expect(sample("log((req as any).url);")).toEqual([1]);
+      expect(sample("log(req!.url);")).toEqual([1]);
+      expect(sample("log((<any>req).url);")).toEqual([1]);
+      expect(sample("log(((req)).url);")).toEqual([1]);
+      expect(sample('log((req as any)["url"]);')).toEqual([1]);
+      expect(sample("const { url } = req as any;\nlog(url);")).toEqual([1]);
+      expect(sample("log((other as any).url);")).toEqual([]);
+      // destructuring with the key written as a string, a computed string or a template: the key is what it means, not how it is spelled
+      expect(sample('const { "url": path } = req;\nlog(path);')).toEqual([1]);
+      expect(sample("const { 'url': path, method } = req;\nlog(path);")).toEqual([1]);
+      expect(sample('const { ["url"]: path } = req;\nlog(path);')).toEqual([1]);
+      expect(sample("const { [`url`]: path } = req;\nlog(path);")).toEqual([1]);
+      expect(sample("const { method, url: path } = request;\nlog(path);")).toEqual([1]);
+      expect(sample('const { "method": m, "urls": u } = req;\nlog(m, u);')).toEqual([]);
+      expect(sample('const { ["method"]: m } = req;\nlog(m);')).toEqual([]);
       expect(sample("log(request.url);")).toEqual([1]);
       expect(sample("log(loggableUrl(req.url));")).toEqual([]);
       expect(sample("log(req.method);\nconst q = req.query;")).toEqual([]);
