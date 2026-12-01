@@ -79,18 +79,45 @@ const ANSWERS_A_BOOLEAN = new Set<ts.SyntaxKind>([
   ts.SyntaxKind.InKeyword,
 ]);
 
-// an expression with the wrappers that do not change its value taken off: `x!`, `(x)`, `x as T`, `<T>x`, `x satisfies T`
+// functions that return only a boolean, a count or a list of names: logging `Object.hasOwn(req.cookies, "a")` says nothing
+// about the value of the cookie
+const ANSWERS_A_BOOLEAN_CALLEES = new Set([
+  "Boolean",
+  "Object.keys",
+  "Object.hasOwn",
+  "Object.prototype.hasOwnProperty.call",
+  "hasOwnProperty.call",
+  "Reflect.has",
+  "Array.isArray",
+  "Number.isNaN",
+  "Number.isFinite",
+  "Number.isInteger",
+]);
+
+// an expression with the wrappers that do not change its value taken off: `x!`, `(x)`, `x as T`, `<T>x`, `x satisfies T`,
+// and the comma form `(0, x)`
 function unwrap(e: ts.Expression): ts.Expression {
   while (
     ts.isNonNullExpression(e) ||
     ts.isParenthesizedExpression(e) ||
     ts.isAsExpression(e) ||
     ts.isTypeAssertionExpression(e) ||
-    ts.isSatisfiesExpression(e)
+    ts.isSatisfiesExpression(e) ||
+    (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.CommaToken)
   ) {
-    e = e.expression;
+    e = ts.isBinaryExpression(e) ? e.right : e.expression;
   }
   return e;
+}
+
+// the name after the dot or in a literal bracket, and what it is read from: `console.error` and `console["error"]`
+function member(e: ts.Expression): { name: string; object: ts.Expression } | undefined {
+  const x = unwrap(e);
+  if (ts.isPropertyAccessExpression(x)) return { name: x.name.text, object: x.expression };
+  if (ts.isElementAccessExpression(x) && ts.isStringLiteralLike(x.argumentExpression)) {
+    return { name: x.argumentExpression.text, object: x.expression };
+  }
+  return undefined;
 }
 
 // the last name of a chain, however it is written: `req.cookies`, `req["cookies"]`, `cookies`, `req.cookies!`,
@@ -114,22 +141,47 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
   );
   const findings: Finding[] = [];
 
-  const levelCallInChain = (e: ts.Expression): boolean => {
-    if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
-      const n = e.expression.name.text;
-      if (/^at(Debug|Info|Warn|Error)$/.test(n)) return true;
-      if (n === "withCause") return levelCallInChain(e.expression.expression);
-    }
-    return false;
+  // the methods of `console` that print their arguments
+  const CONSOLE_METHODS = new Set([
+    "log",
+    "info",
+    "warn",
+    "error",
+    "debug",
+    "trace",
+    "table",
+    "dir",
+    "dirxml",
+    "assert",
+    "group",
+    "groupCollapsed",
+    "count",
+    "countReset",
+    "time",
+    "timeEnd",
+    "timeLog",
+  ]);
+  // `log.atError()`, `log.atInfo().withCause(e)`, also written with brackets or `?.`
+  const levelCallInChain = (raw: ts.Expression): boolean => {
+    const e = unwrap(raw);
+    const m = ts.isCallExpression(e) ? member(e.expression) : undefined;
+    if (!m) return false;
+    if (/^at(Trace|Debug|Info|Warn|Error)$/.test(m.name)) return true;
+    return m.name === "withCause" && levelCallInChain(m.object);
   };
-  const isLogCall = (node: ts.CallExpression): boolean => {
-    const callee = node.expression;
-    if (!ts.isPropertyAccessExpression(callee)) return false;
-    const name = callee.name.text;
-    if (ts.isIdentifier(callee.expression) && callee.expression.text === "console") {
-      return ["log", "info", "warn", "error", "debug"].includes(name);
-    }
-    return name === "log" && levelCallInChain(callee.expression);
+  // a function that prints: `console.error`, `console["error"]`, `globalThis.console.warn`, `log.atError().log`
+  const isLogFunction = (raw: ts.Expression): boolean => {
+    const m = member(raw);
+    if (!m) return false;
+    if (CONSOLE_METHODS.has(m.name) && lastName(m.object) === "console") return true;
+    return m.name === "log" && levelCallInChain(m.object);
+  };
+  // the function a call prints with, looking through `.call(...)` and `.apply(...)`; undefined when it is not a log call
+  const logFunctionOf = (node: ts.CallExpression): ts.Expression | undefined => {
+    if (isLogFunction(node.expression)) return unwrap(node.expression);
+    const m = member(node.expression);
+    if (m && (m.name === "call" || m.name === "apply") && isLogFunction(m.object)) return unwrap(m.object);
+    return undefined;
   };
 
   // a value that is only used to say whether or how much of something exists cannot leak it
@@ -140,8 +192,7 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
     if (ts.isBinaryExpression(n) && ANSWERS_A_BOOLEAN.has(n.operatorToken.kind)) return true;
     if (ts.isPropertyAccessExpression(n) && ["length", "size"].includes(n.name.text)) return true;
     if (ts.isCallExpression(n)) {
-      const callee = n.expression.getText(sf);
-      return callee === "Boolean" || callee === "Object.keys";
+      return ANSWERS_A_BOOLEAN_CALLEES.has(n.expression.getText(sf).replace(/\s+/g, ""));
     }
     return false;
   };
@@ -218,23 +269,25 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
 
   // the arguments of every withCause(...) in the chain before the final .log(...): the logger prints the cause with its stack,
   // so `log.atError().withCause(new Error(token)).log("x")` logs the token
-  const causeArguments = (e: ts.Expression): ts.Expression[] => {
+  const causeArguments = (raw: ts.Expression): ts.Expression[] => {
     const out: ts.Expression[] = [];
-    let current: ts.Expression = e;
-    while (ts.isCallExpression(current) && ts.isPropertyAccessExpression(current.expression)) {
-      if (current.expression.name.text === "withCause") out.push(...current.arguments);
-      current = current.expression.expression;
+    let current = unwrap(raw);
+    while (ts.isCallExpression(current)) {
+      const m = member(current.expression);
+      if (!m) break;
+      if (m.name === "withCause") out.push(...current.arguments);
+      current = unwrap(m.object);
     }
     return out;
   };
 
   const visit = (node: ts.Node) => {
-    if (ts.isCallExpression(node) && isLogCall(node)) {
+    const logFunction = ts.isCallExpression(node) ? logFunctionOf(node) : undefined;
+    if (ts.isCallExpression(node) && logFunction) {
       const names: string[] = [];
       node.arguments.forEach(a => inspect(a, names));
-      if (ts.isPropertyAccessExpression(node.expression)) {
-        causeArguments(node.expression.expression).forEach(a => inspect(a, names));
-      }
+      const m = member(logFunction);
+      if (m) causeArguments(m.object).forEach(a => inspect(a, names));
       for (const name of names) {
         if (denied.has(norm(name))) {
           findings.push({
