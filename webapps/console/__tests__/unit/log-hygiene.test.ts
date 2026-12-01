@@ -72,6 +72,24 @@ describe("the checker finds a credential in the arguments of a log call", () => 
     ["(0, console.error)(token)", "token"],
     ["globalThis.console.error(token)", "token"],
     ["log.atError().withCause(e).log.call(null, token)", "token"],
+    // a method reference in parentheses, behind a type assertion or in a comma form: the receiver is still what is read
+    ["console.error((req.headers.authorization.substring)(7))", "authorization"],
+    ["console.error((token.slice)(0, 4))", "token"],
+    ["console.error((token.slice as any)(0, 4))", "token"],
+    ["console.error((0, token.slice)(0, 4))", "token"],
+    ["console.error((token?.slice)(0, 4))", "token"],
+    ["console.error(token.slice.bind(token)(0, 4))", "token"],
+    // the keys of an object are the value when the key is computed from it
+    ["console.error(Object.keys({ [token]: true }))", "token"],
+    ["console.error(Object.keys({ [`k_${token}`]: 1 }))", "token"],
+    ["console.error(Object.keys({ [token]: 1, ...x }))", "token"],
+    ["console.error(Object.keys(({ [token]: 1 } as any)))", "token"],
+    ["console.error(Object.keys(Object.assign({}, { [token]: 1 })))", "token"],
+    ["console.error(Object.keys({ ...{ [token]: 1 } }))", "token"],
+    ["console.error((Object.keys)({ [token]: 1 }))", "token"],
+    ["console.error(Object.keys(x).map(k => token))", "token"],
+    ['console.error((getHeader)(req, "authorization"))', "authorization"],
+    ['console.error((getHeader as any)(req, "authorization"))', "authorization"],
     // the other methods of console and the trace level print their arguments too
     ['log.atError().withCause(new Error(token)).withCause(e).log("x")', "token"],
     ['log.atError().withCause(e).withCause(new Error(token)).log("x")', "token"],
@@ -202,6 +220,18 @@ describe("the checker leaves alone what cannot carry a secret", () => {
     'log.atInfo().log("x", Object.prototype.hasOwnProperty.call(req.headers, "authorization"))',
     'log.atInfo().log("x", hasOwnProperty.call(cookies, "a"))',
     'log.atInfo().log("x", { a: Reflect.has(tokens, "a"), b: Array.isArray(tokens), c: Number.isInteger(token) })',
+    // the keys of an object say which names it has, not what they hold (unless a key is computed from a credential)
+    'log.atInfo().log("x", Object.keys(userInfo))',
+    'log.atInfo().log("x", Object.keys({ a: token }))',
+    'log.atInfo().log("x", Object.keys({ ...tokens }))',
+    'log.atInfo().log("x", Object.keys({ a: { [token]: 1 } }))',
+    'log.atInfo().log("x", Object.keys({ [name]: 1 }))',
+    'log.atInfo().log("x", Object.keys({ [token]: 1 }).length)',
+    // a method reference that is not a credential, written in parentheses, and a fact method in parentheses
+    'log.atInfo().log("x", (names.join)(","))',
+    'log.atInfo().log("x", (cookies.has)("a"))',
+    'log.atInfo().log("x", (Object.keys)(userInfo))',
+    'log.atInfo().log("x", (Object.hasOwn)(req.cookies, "oidc-session"))',
     // not a log call, however it is written
     'notALogger["push"](token)',
     'something["log"](token)',

@@ -79,11 +79,10 @@ const ANSWERS_A_BOOLEAN = new Set<ts.SyntaxKind>([
   ts.SyntaxKind.InKeyword,
 ]);
 
-// functions that return only a boolean, a count or a list of names: logging `Object.hasOwn(req.cookies, "a")` says nothing
+// functions that return only a boolean or a count: logging `Object.hasOwn(req.cookies, "a")` says nothing
 // about the value of the cookie
 const ANSWERS_A_BOOLEAN_CALLEES = new Set([
   "Boolean",
-  "Object.keys",
   "Object.hasOwn",
   "Object.prototype.hasOwnProperty.call",
   "hasOwnProperty.call",
@@ -184,6 +183,23 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
     return undefined;
   };
 
+  // `Object.keys`, `(Object.keys)`, `Object . keys`
+  const calleeText = (call: ts.CallExpression) => unwrap(call.expression).getText(sf).replace(/\s+/g, "");
+
+  // what the keys of an object are made from: only an object literal with a computed key can hand a value to the list of keys
+  // (`Object.keys({ [token]: 1 })` is `[token]`; `Object.keys(userInfo)` and `Object.keys({ a: token })` are names)
+  const keyLeaks = (raw: ts.Expression, out: string[]) => {
+    const e = unwrap(raw);
+    if (ts.isObjectLiteralExpression(e)) {
+      for (const p of e.properties) {
+        if (ts.isSpreadAssignment(p)) keyLeaks(p.expression, out);
+        else if (p.name && ts.isComputedPropertyName(p.name)) inspect(p.name.expression, out);
+      }
+    } else if (ts.isCallExpression(e) && calleeText(e) === "Object.assign") {
+      e.arguments.forEach(a => keyLeaks(a, out));
+    }
+  };
+
   // a value that is only used to say whether or how much of something exists cannot leak it
   const isSafeWrapper = (n: ts.Node): boolean => {
     if (ts.isPrefixUnaryExpression(n) && n.operator === ts.SyntaxKind.ExclamationToken) return true;
@@ -192,13 +208,17 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
     if (ts.isBinaryExpression(n) && ANSWERS_A_BOOLEAN.has(n.operatorToken.kind)) return true;
     if (ts.isPropertyAccessExpression(n) && ["length", "size"].includes(n.name.text)) return true;
     if (ts.isCallExpression(n)) {
-      return ANSWERS_A_BOOLEAN_CALLEES.has(n.expression.getText(sf).replace(/\s+/g, ""));
+      return ANSWERS_A_BOOLEAN_CALLEES.has(calleeText(n));
     }
     return false;
   };
 
   const inspect = (n: ts.Node, out: string[]) => {
     if (ts.isStringLiteralLike(n) || ts.isNumericLiteral(n) || isSafeWrapper(n)) return;
+    if (ts.isCallExpression(n) && calleeText(n) === "Object.keys") {
+      n.arguments.forEach(a => keyLeaks(a, out));
+      return;
+    }
     if (ts.isIdentifier(n)) {
       out.push(n.text);
       return;
@@ -243,18 +263,13 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
       return;
     }
     if (ts.isCallExpression(n)) {
-      // `x.join(",")` and `x["join"](",")`: the name of the method is looked at like any other name, the arguments as before,
-      // and so is the receiver, because the value of the call is made from it
-      const callee = n.expression;
-      const method = ts.isPropertyAccessExpression(callee)
-        ? callee.name.text
-        : ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression)
-        ? callee.argumentExpression.text
-        : undefined;
-      if (method !== undefined && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))) {
-        out.push(method);
-        if (!ANSWERS_A_FACT.has(method)) {
-          inspect(callee.expression, out);
+      // `x.join(",")`, `x["join"](",")` and `(x.join)(",")`: the name of the method is looked at like any other name, the
+      // arguments as before, and so is the receiver, because the value of the call is made from it
+      const m = member(n.expression);
+      if (m) {
+        out.push(m.name);
+        if (!ANSWERS_A_FACT.has(m.name)) {
+          inspect(m.object, out);
           // a name given as a string is a lookup: `req.headers.get("authorization")` reads the header
           n.arguments.forEach(a => ts.isStringLiteralLike(a) && out.push(a.text));
         }
@@ -262,7 +277,8 @@ export function findSecretsInLogCalls(source: string, fileName = "file.ts", extr
         return;
       }
       // `getHeader(req, "authorization")`
-      if (ts.isIdentifier(callee)) n.arguments.forEach(a => ts.isStringLiteralLike(a) && out.push(a.text));
+      if (ts.isIdentifier(unwrap(n.expression)))
+        n.arguments.forEach(a => ts.isStringLiteralLike(a) && out.push(a.text));
     }
     ts.forEachChild(n, c => inspect(c, out));
   };
