@@ -11,6 +11,14 @@
 // www.googletagmanager.com, connect.facebook.net, static.ads-twitter.com, cdn.lr-ingest.io (LogRocket) and
 // www.datadoghq-browser-agent.com. strictPolicy blocks all of them, so it cannot be enforced as it is: that is why only
 // the directives that do not touch them (see enforcedPolicy) are enforced.
+//
+// `script-src-attr 'none'` is enforced and has no kill switch: it is a constant read when next.config.js is loaded, so taking it
+// back means reverting, rebuilding and releasing. Tags that are edited outside this repo (a Google Tag Manager custom-HTML tag,
+// or a Jitsu `tag` destination, which libs/jitsu-js writes with innerHTML) must not carry inline event-handler attributes
+// (onload=, onclick=): the browser refuses them without any visible error. Attach the listener from a script instead.
+// Neither policy has report-uri or report-to, so a violation shows up in the user's devtools and, where the console's RUM runs,
+// as an error of source "report". The report-only policy also reports 'eval' being blocked on live pages (the source was not
+// traced): that has to be settled before script-src can be enforced.
 
 /**
  * @monaco-editor/react loads the editor from this path at runtime. It is pinned in CodeEditor so the policy and the

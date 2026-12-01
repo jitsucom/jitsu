@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createRequire } from "node:module";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
 import { enforcedPolicy, MONACO_VS_URL, strictPolicy } from "../../lib/shared/content-security-policy";
 
 // JITSU-268: script-src without 'unsafe-inline', so injected markup cannot run script
@@ -79,5 +81,74 @@ describe("the headers the console sends", () => {
     expect(value("Content-Security-Policy")).toBe(enforcedPolicy);
     expect(value("Content-Security-Policy")).toContain("script-src-attr 'none'");
     expect(value("Content-Security-Policy-Report-Only")).toBe(strictPolicy);
+  });
+});
+
+// An inline event-handler attribute in markup the console builds as a string (`<img onerror="...">`), or set through
+// setAttribute, is blocked by script-src-attr 'none' without any visible error. React's own `onClick={...}` props are not
+// attributes and do not match: the pattern needs a quote right after the `=`, no word character or `-` before `on`
+// (`data-onload="..."` is a data attribute), and a real HTML event name (a variable called `onboarding` is not one).
+const EVENTS =
+  "error|load|click|dblclick|auxclick|mouse\\w+|key\\w+|focus\\w*|blur|change|input|beforeinput|submit|reset|select|invalid|" +
+  "scroll|wheel|touch\\w+|pointer\\w+|drag\\w*|drop|toggle|animation\\w+|transition\\w+|copy|cut|paste|contextmenu|resize|" +
+  "unload|beforeunload|hashchange|popstate|message|storage|abort|play|pause|ended|canplay|volumechange";
+const INLINE_HANDLER = new RegExp(
+  `(?<![\\w-])on(?:${EVENTS})\\s*=\\s*\\\\?["'\`]|setAttribute\\(\\s*["'\`]on[a-z]+`,
+  "i"
+);
+
+describe("the inline event-handler pattern", () => {
+  it.each([
+    '<img src=x onerror="alert(1)">',
+    "<a onclick='go()'>x</a>",
+    '`<button onclick="run()">`',
+    'el.setAttribute("onclick", "run()")',
+    "html += ' onmouseover=\"x\"'",
+  ])("matches %s", sample => {
+    expect(INLINE_HANDLER.test(sample)).toBe(true);
+  });
+
+  it.each([
+    '<script async src="/p.js" data-onload="Loaded"></script>',
+    "<Button onClick={() => run()}>x</Button>",
+    "<Input onChange={e => set(e.target.value)} />",
+    "xhr.onload = handler",
+    'const onboarding = "yes"',
+    'const online = "yes"',
+    'const once = "x"',
+    'el.setAttribute("data-onload", "x")',
+  ])("does not match %s", sample => {
+    expect(INLINE_HANDLER.test(sample)).toBe(false);
+  });
+});
+
+describe("the console source", () => {
+  const root = path.resolve(__dirname, "../..");
+  const files = (dir: string): string[] =>
+    readdirSync(dir).flatMap(entry => {
+      const full = path.join(dir, entry);
+      if (entry === "node_modules" || entry === ".next" || entry === "__tests__") return [];
+      if (statSync(full).isDirectory()) return files(full);
+      return /\.(ts|tsx|js|jsx)$/.test(entry) && !/\.d\.ts$/.test(entry) ? [full] : [];
+    });
+  const all = ["pages", "components", "lib"].flatMap(d => files(path.join(root, d)));
+
+  it("scans the code it is meant to scan", () => {
+    expect(all.length).toBeGreaterThan(200);
+    expect(all.some(f => f.endsWith("components/TrackingIntegrationDocumentation/Html.tsx"))).toBe(true);
+  });
+
+  // The guard behind the claim in the policy file, "the console renders no inline event-handler attribute". It reads the
+  // console's own source: markup that comes from data (a tag a customer pastes in) or from third-party scripts is out of
+  // its reach, which is why the policy is also seen in RUM.
+  it("renders no inline event-handler attribute in its own markup strings", () => {
+    const hits = all.flatMap(file =>
+      readFileSync(file, "utf8")
+        .split("\n")
+        .flatMap((line, i) =>
+          INLINE_HANDLER.test(line) ? [`${path.relative(root, file)}:${i + 1}: ${line.trim().slice(0, 100)}`] : []
+        )
+    );
+    expect(hits).toEqual([]);
   });
 });
