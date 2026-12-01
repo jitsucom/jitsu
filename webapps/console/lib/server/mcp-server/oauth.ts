@@ -432,8 +432,15 @@ export class OAuthHandlers {
         // young tokens and answer 429, where it must answer 400 "already rotated" (the MCP SDK recovers from invalid_grant, not
         // from a 429). With the lock, the loser waits for the winner's commit and then sees both of them.
         if (!(await this.lockRefreshRows(tx, [refresh.id])).length) return null;
-        const current = await tx.userApiToken.findUnique({ where: { id: refresh.id }, select: { hash: true } });
+        const current = await tx.userApiToken.findUnique({
+          where: { id: refresh.id },
+          select: { hash: true, expiresAt: true },
+        });
         if (current?.hash !== refresh.hash) return null; // a concurrent rotation already consumed this token
+        // The owner may have expired the grant after the check above and before this lock; the hash does not show that. It is
+        // answered here, before the quota: a 429 is not an error the MCP SDK recovers from, "expired" (invalid_grant) is. The
+        // conditional update below checks it again for the path without a limit.
+        if (current.expiresAt && current.expiresAt.getTime() < Date.now()) return { expired: true as const };
         const known = await this.readReplaced(tx, refresh.id);
         const oldest = known.length >= REPLACED_REFRESH_KEEP ? known[known.length - 1] : undefined; // the list is newest first
         if (oldest && Date.now() - oldest.at < keepWindowMs) {

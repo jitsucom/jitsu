@@ -1444,6 +1444,30 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
     expect((await tokenRow(current))!.expiresAt!.getTime()).toBe(yesterday.getTime()); // and nothing renewed it
   });
 
+  it("a refresh held before its transaction, with the grant at its rotation limit, is told the grant expired when the owner expires it, not 429", async () => {
+    const { handlers, reg, user, original, current: first } = await rotatedGrant(); // 1 replaced token
+    let current = first;
+    for (let i = 0; i < 4; i++) current = (await refresh(handlers, reg, current)).body.refresh_token; // 5 replaced tokens
+    const id = original.split(":")[0];
+    const { held, release, atGate } = heldBeforeTransaction();
+    const racing = new OAuthHandlers({
+      prisma: held,
+      kv: memoryKv(),
+      accessTokenTtlSec: 3600,
+      refreshTokenTtlDays: 30,
+      refreshLimitWindowMs: () => 3_600_000,
+    });
+    const refreshing = refresh(racing, reg, current); // it passes the expiry check, then waits before its transaction
+    await atGate;
+    const yesterday = new Date(realNow() - day);
+    expect((await patch(user, id, { expiresAt: yesterday.toISOString() })).res.statusCode).toBe(200);
+    release();
+    const result = await refreshing;
+    expect(result.statusCode).toBe(400); // not 429: the SDK recovers from invalid_grant, not from a 429
+    expect(result.body.error_description).toMatch(/expired/);
+    expect((await tokenRow(current))!.expiresAt!.getTime()).toBe(yesterday.getTime());
+  });
+
   it("a stale refresh that lost to a rotation is told it was already rotated, even if the owner then expired the grant", async () => {
     const { reg, user, original, current } = await rotatedGrant();
     const id = original.split(":")[0];
