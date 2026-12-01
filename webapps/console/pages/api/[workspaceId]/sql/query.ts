@@ -22,7 +22,7 @@ export const getClickhouseClient = (workspaceId: string, cred: ClickhouseCredent
     default:
       port = "8443";
   }
-  const url = `https://${host}:${port}/`;
+  const url = `${cred.protocol === "http" ? "http" : "https"}://${host}:${port}/`;
   log.atDebug().log(`Connecting to ${url} with ${cred.username}`);
   return createClient({
     url: url,
