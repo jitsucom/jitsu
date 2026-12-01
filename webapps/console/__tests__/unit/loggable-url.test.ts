@@ -39,6 +39,22 @@ describe("request URLs in logs and errors", () => {
     });
   const files = [...sourceFiles(join(root, "lib")), ...sourceFiles(join(root, "pages", "api"))];
 
+  const isSentError = (p: ts.Node): boolean => {
+    if (!ts.isBinaryExpression(p) || p.operatorToken.kind !== ts.SyntaxKind.PlusToken) return false;
+    let top: ts.Node = p;
+    while (ts.isBinaryExpression(top.parent) && top.parent.operatorToken.kind === ts.SyntaxKind.PlusToken)
+      top = top.parent;
+    const prop = top.parent;
+    if (!ts.isPropertyAssignment(prop) || prop.name.getText() !== "error" || !ts.isObjectLiteralExpression(prop.parent))
+      return false;
+    const call = prop.parent.parent;
+    return (
+      ts.isCallExpression(call) &&
+      ts.isPropertyAccessExpression(call.expression) &&
+      call.expression.name.text === "send"
+    );
+  };
+
   type Use = { line: number; allowedAs?: "echo" | "scheme-check"; text: string };
   const isRequestName = (n: ts.Node) => ts.isIdentifier(n) && (n.text === "req" || n.text === "request");
   // every place a file reads the url of a request, with whether it is inside loggableUrl() or one of the two known non-logging shapes
@@ -74,7 +90,9 @@ describe("request URLs in logs and errors", () => {
           p.expression.text === "loggableUrl" &&
           p.arguments[0] === n;
         if (!inHelper) {
-          const echo = ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.PlusToken;
+          // the one echo that is allowed is the answer of the 404 route: `….send({ error: "…" + req.url })`, a concatenation that is the
+          // `error` property of the object given to `send`. A concatenation anywhere else in that file is checked like any other.
+          const echo = isSentError(p);
           const check = ts.isPropertyAccessExpression(p) && p.expression === n && p.name.text === "startsWith";
           uses.push({
             line: lineOf(n),
@@ -138,6 +156,19 @@ describe("request URLs in logs and errors", () => {
       expect(sample("log(request.url);")).toEqual([1]);
       expect(sample("log(loggableUrl(req.url));")).toEqual([]);
       expect(sample("log(req.method);\nconst q = req.query;")).toEqual([]);
+      // which uses are the allowed echo: only the `error` of the object given to send()
+      const kinds = (code: string) => {
+        const f = join(dir, "sample.ts");
+        writeFileSync(f, code);
+        return urlUses(f).map(u => u.allowedAs);
+      };
+      expect(kinds('res.status(404).send({ error: "API route not found: " + req.url });')).toEqual(["echo"]);
+      expect(kinds('res.send({ error: "a " + "b " + req.url });')).toEqual(["echo"]);
+      expect(kinds('log.atInfo().log("not found: " + req.url);')).toEqual([undefined]);
+      expect(kinds('res.send({ message: "x " + req.url });')).toEqual([undefined]);
+      expect(kinds('logger.info({ error: "x " + req.url });')).toEqual([undefined]);
+      expect(kinds('const m = { error: "x " + req.url };')).toEqual([undefined]);
+      expect(kinds('res.send({ error: "x" });\nlog("y " + req.url);')).toEqual([undefined]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

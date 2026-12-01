@@ -41,6 +41,8 @@ function response() {
 // can hold a credential (`__unsafe_token=keyId:secret`), so only the path may reach the log, the error and the answer. Each case
 // below reaches a different place that writes the url, through the real handler; the sites that need a rate limiter are covered by
 // the source guard in loggable-url.test.ts.
+// The POST routes below are synthetic: they opt out of the maintenance and read-only gate (allowDuringMaintenance), so that the tests reach
+// the parsing of the request whatever the environment of the run (JITSU_CONSOLE_READ_ONLY, an active maintenance window).
 const SECRET = "secretvalue456";
 const url = `/api/probe?__unsafe_token=keyid123:${SECRET}`;
 
@@ -68,12 +70,15 @@ const cases: [string, (route: ReturnType<typeof createRoute>) => any, any][] = [
   ],
   [
     "a body that does not match its schema",
-    r => r.POST({ auth: false, body: z.object({ a: z.string() }) }).handler(async () => ({ ok: true })),
+    r =>
+      r
+        .POST({ auth: false, allowDuringMaintenance: true, body: z.object({ a: z.string() }) })
+        .handler(async () => ({ ok: true })),
     { method: "POST", query: {}, body: { a: 1 } },
   ],
   [
     "a body that is not JSON",
-    r => r.POST({ auth: false }).handler(async () => ({ ok: true })),
+    r => r.POST({ auth: false, allowDuringMaintenance: true }).handler(async () => ({ ok: true })),
     { method: "POST", query: {}, body: "this is { not json" },
   ],
   [
@@ -106,30 +111,52 @@ const BODY_SECRET = "bodysecret789";
 const bodyCases: [string, (route: ReturnType<typeof createRoute>) => any, any][] = [
   [
     "a typed body that does not match its schema",
-    r => r.POST({ auth: false, body: z.object({ a: z.string() }) }).handler(async () => ({ ok: true })),
+    r =>
+      r
+        .POST({ auth: false, allowDuringMaintenance: true, body: z.object({ a: z.string() }) })
+        .handler(async () => ({ ok: true })),
     { method: "POST", query: {}, body: { a: 1, password: BODY_SECRET } },
   ],
   [
     "a typed body that is a string and not JSON",
-    r => r.POST({ auth: false, body: z.object({ a: z.string() }) }).handler(async () => ({ ok: true })),
+    r =>
+      r
+        .POST({ auth: false, allowDuringMaintenance: true, body: z.object({ a: z.string() }) })
+        .handler(async () => ({ ok: true })),
     { method: "POST", query: {}, body: `${BODY_SECRET} is { not json` },
   ],
   [
     "an untyped body that is not JSON",
-    r => r.POST({ auth: false }).handler(async () => ({ ok: true })),
+    r => r.POST({ auth: false, allowDuringMaintenance: true }).handler(async () => ({ ok: true })),
     { method: "POST", query: {}, body: `${BODY_SECRET} is { not json` },
   ],
   [
     "an error with a status of its own that carries the body",
     r =>
-      r.POST({ auth: false }).handler(async ({ body }) => {
+      r.POST({ auth: false, allowDuringMaintenance: true }).handler(async ({ body }) => {
         throw new ApiError("refused", { status: 422, responseObject: { body } });
       }),
     { method: "POST", query: {}, body: { password: BODY_SECRET } },
   ],
   [
+    "an error that carries the object it validated, and a zod error that repeats a refused value",
+    r =>
+      r.POST({ auth: false, allowDuringMaintenance: true }).handler(async () => {
+        throw new ApiError("Failed to validate schema of destination", {
+          responseObject: {
+            object: { credentials: { password: BODY_SECRET } },
+            error: z.enum(["a", "b"]).safeParse(BODY_SECRET).error,
+          },
+        });
+      }),
+    { method: "POST", query: {}, body: { x: 1 } },
+  ],
+  [
     "a typed body whose value is refused by an enum",
-    r => r.POST({ auth: false, body: z.object({ kind: z.enum(["a", "b"]) }) }).handler(async () => ({ ok: true })),
+    r =>
+      r
+        .POST({ auth: false, allowDuringMaintenance: true, body: z.object({ kind: z.enum(["a", "b"]) }) })
+        .handler(async () => ({ ok: true })),
     { method: "POST", query: {}, body: { kind: BODY_SECRET } },
   ],
 ];
@@ -149,7 +176,7 @@ it.each(bodyCases)("does not write the body of a failed request to the log: %s",
 // repeat the body (the log and an intermediary that records the answer are both places the body should not go).
 it("answers a typed body that is not JSON with the same envelope as before, without the body in it", async () => {
   const handler = createRoute()
-    .POST({ auth: false, body: z.object({ a: z.string() }) })
+    .POST({ auth: false, allowDuringMaintenance: true, body: z.object({ a: z.string() }) })
     .handler(async () => ({ ok: true }))
     .toNextApiHandler();
   const res = response();
