@@ -105,7 +105,8 @@ export function parseObject(type: string, obj: any): any {
   const parseResult = safeParseWithDate(configType.schema, obj);
   if (!parseResult.success) {
     throw new ApiError(`Failed to validate schema of ${type}`, {
-      responseObject: { object: obj, error: parseResult.error },
+      // not the object: on an update it is the stored config merged with the submitted fields, credentials included
+      responseObject: { error: parseResult.error },
     });
   }
   const topLevelObject = parseResult.data;
@@ -113,7 +114,7 @@ export function parseObject(type: string, obj: any): any {
   const narrowParseResult = configType.narrowSchema(topLevelObject, configType.schema).safeParse(obj);
   if (!narrowParseResult.success) {
     throw new ApiError(`Failed to validate schema of ${type}`, {
-      responseObject: { object: obj, error: narrowParseResult.error },
+      responseObject: { error: narrowParseResult.error },
     });
   }
   return narrowParseResult.data;
