@@ -282,6 +282,20 @@ function advanceClock(ms: number) {
   vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffsetMs);
 }
 
+// A clock that stands still: Date.now() returns the same value until the test moves it with advance(). advanceClock adds an offset
+// to the LIVE clock, so a test with a tight margin (a duplicate 9.7 s after, against a leeway of 10 s) also counts the real time
+// the database takes, and fails on a slow runner although the code is right. Freeze it before anything is issued, so that every
+// time in the test is the one the test chose.
+function freezeClock() {
+  let now = realNow() + clockOffsetMs;
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  return {
+    advance(ms: number) {
+      now += ms;
+    },
+  };
+}
+
 async function connect(handlers: OAuthHandlers, extra: Record<string, unknown>) {
   const reg = (await register(handlers, extra)).body;
   const { code, verifier, user } = await approveCode(handlers, reg.client_id);
@@ -921,10 +935,11 @@ describe("the bounds of the replay detection are pinned", () => {
   // and waits 0.5 s for an ordinary read would be 10.2 s old, a replay, and the grant would be revoked, with the token that the
   // request that won was just given.
   it("measures the leeway from the arrival of the request, not after the read of the history", async () => {
+    const clock = freezeClock();
     const handlers = newHandlers();
     const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
     const t1 = await refresh(handlers, reg, tokens.refresh_token);
-    advanceClock(9_700);
+    clock.advance(9_700);
     const real = deps().prisma as any;
     // the history read of this request takes 0.5 s: the clock moves that far while it runs
     const slowHistory = new Proxy(real, {
@@ -934,7 +949,7 @@ describe("the bounds of the replay detection are pinned", () => {
           get(d, m, dr) {
             if (m !== "findUnique") return Reflect.get(d, m, dr);
             return (...a: any[]) => {
-              advanceClock(500);
+              clock.advance(500);
               return d.findUnique(...a);
             };
           },
@@ -959,6 +974,7 @@ describe("the bounds of the replay detection are pinned", () => {
   // duplicate that arrives 9.7 s after the rotation finished is 10.2 s after the recorded time, so it is taken for a replay and
   // the grant is revoked, with the token the winning request was given, although the client is inside the leeway.
   it("measures the leeway from when the replacement finished, not from when the rotation began", async () => {
+    const clock = freezeClock();
     const handlers = newHandlers();
     const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
     const real = deps().prisma as any;
@@ -977,7 +993,7 @@ describe("the bounds of the replay detection are pinned", () => {
                       get(d, m, dr) {
                         if (m !== "updateMany") return Reflect.get(d, m, dr);
                         return (...a: any[]) => {
-                          advanceClock(500);
+                          clock.advance(500);
                           return d.updateMany(...a);
                         };
                       },
@@ -999,7 +1015,7 @@ describe("the bounds of the replay detection are pinned", () => {
     const t1 = await refresh(slow, reg, tokens.refresh_token);
     expect(t1.statusCode).toBe(200);
     // the duplicate arrives 9.7 s after the rotation finished
-    advanceClock(9_700);
+    clock.advance(9_700);
     const duplicate = await refresh(handlers, reg, tokens.refresh_token);
     expect(duplicate.statusCode).toBe(400);
     expect(duplicate.body.error_description).toMatch(/mismatch/);
