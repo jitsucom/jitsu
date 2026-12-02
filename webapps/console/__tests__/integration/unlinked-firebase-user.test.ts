@@ -3,6 +3,8 @@ import { randomId } from "juava";
 import { seedWorkspace } from "./support/harness";
 import workspaceRoute from "../../pages/api/workspace/index";
 import meRoute from "../../pages/api/me";
+import { db } from "../../lib/server/db";
+import { getUserPreferenceService } from "../../lib/server/user-preferences";
 
 // A Firebase account that has signed in but not yet been linked by /api/fb-auth/create-user has a verified token and no
 // `internalId` custom claim: getFirebaseUser returns `internalId: decodedIdToken.internalId`, which is undefined, and
@@ -80,6 +82,37 @@ describe("a verified Firebase account that is not linked yet (no internalId)", (
       expect(me.threw).toBeDefined();
       expect(String(me.threw?.message)).toContain("internalId is not defined");
       for (const id of foreign) expect(me.text).not.toContain(id);
+    } finally {
+      firebase.user = undefined;
+    }
+  });
+
+  // The last-used workspace is read from the preferences of the account. With no internalId the lookup used to lose its filter and
+  // read the preferences of whichever account came first, so an unlinked user was handed another account's workspace id and slug; then
+  // the access check added to it threw for the missing id, and the page-load call answered 500. The answer is now the identity of the
+  // caller without the hint.
+  it("/api/me?lastWorkspace=true answers an unlinked account without another account's last-used workspace", async () => {
+    const other = await seedWorkspace();
+    await getUserPreferenceService(db.prisma()).savePreference(
+      { userId: other.user.internalId },
+      { lastUsedWorkspaceId: other.workspace.id }
+    );
+    firebase.user = {
+      name: "New Person",
+      email: `new-${randomId(6)}@example.com`,
+      loginProvider: "firebase/password",
+      externalId: `fb-${randomId(8)}`,
+      internalId: undefined,
+      authType: "firebase",
+    };
+    try {
+      const me = await call(meRoute, "GET", { lastWorkspace: "true" });
+      expect(me.threw, String(me.threw?.message)).toBeUndefined();
+      expect(me.res.statusCode).toBe(200);
+      expect(me.res.body).toMatchObject({ auth: true });
+      expect(me.res.body.lastUsedWorkspace).toBeUndefined();
+      expect(me.text).not.toContain(other.workspace.id);
+      expect(me.text).not.toContain(other.workspace.slug!);
     } finally {
       firebase.user = undefined;
     }

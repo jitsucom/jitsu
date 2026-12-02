@@ -71,6 +71,8 @@ async function getWorkspaces(user: SessionUser) {
 }
 
 async function getLastWorkspace(user: SessionUser) {
+  // An account that is not linked yet has no internalId, and so no preferences: the caller still gets its identity, without the hint.
+  if (!user.internalId) return undefined;
   const pref = await getUserPreferenceService(db.prisma()).getPreferences({ userId: user.internalId });
   if (pref?.lastUsedWorkspaceId) {
     // The preference belongs to the account, not to the credential: a limited key of an admin who last visited a workspace they are
