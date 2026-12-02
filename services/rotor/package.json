@@ -68,7 +68,7 @@
     "express": "^4.21.2",
     "eslint": "^9.18.0",
     "lodash": "catalog:",
-    "node-forge": "^1.4.1",
+    "node-forge": "^1.4.3",
     "nodemon": "^3.1.4",
     "testcontainers": "^11.14.0",
     "tsx": "catalog:",
