@@ -1313,6 +1313,9 @@ describe("a public grant cannot be rotated faster than 5 times in a window", () 
     };
 
     it("applies 5 an hour by default", async () => {
+      // The default is "on" only when the master switch is not set: `pnpm test` loads .env.local, where a developer may have
+      // set MINUTE_RATE_LIMIT_ENABLED=false, and the integration setup leaves the variable as it finds it
+      vi.stubEnv("MINUTE_RATE_LIMIT_ENABLED", undefined);
       expect(await sixRotations(mcp())).toEqual([200, 200, 200, 200, 200, 429]);
     });
 
