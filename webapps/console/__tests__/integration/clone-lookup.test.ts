@@ -333,6 +333,18 @@ describe("checking a service source with an id or a cloneId", () => {
     expect(posted).toHaveLength(0);
   });
 
+  it("does not mistake the marker in a field outside the credentials for a masked secret", async () => {
+    const { user, workspace } = await seedWorkspace({ role: "editor" });
+    const posted = captureCheck();
+    const res = await sync().triggerSourceCheck(user, workspace.id, {
+      config: { name: MASKED_SECRET, ...PKG, credentials: { token: "typed-by-the-user" } },
+      storageKey: `${workspace.id}_x_hash_q1`,
+    });
+    expect(res).toMatchObject({ pending: true });
+    expect(posted).toHaveLength(1);
+    expect(posted[0].source.credentials.token).toBe("typed-by-the-user");
+  });
+
   it("still sends a typed secret under an id with no stored service: an unsaved service has none", async () => {
     const { user, workspace } = await seedWorkspace({ role: "editor" });
     const posted = captureCheck();

@@ -424,7 +424,9 @@ export class SyncService {
       const existing = named && named.type === "service" && named.deleted === false ? named : null;
       // A masked value can only have come from a stored object, named by `cloneId` or by `id`: with no live service
       // behind it there is nothing to restore it from, and the mask literal must not go on to syncctl as the credential.
-      if (!existing && containsMaskedSecrets(source)) {
+      // Only `credentials` is looked at: that is where a service's stored secrets are masked, and a name or any other
+      // field that happens to equal the marker is not a masked secret.
+      if (!existing && containsMaskedSecrets(source.credentials)) {
         return { ok: false, error: "invalid service id" };
       }
       if (existing && containsMaskedSecrets(source)) {
