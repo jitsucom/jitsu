@@ -300,6 +300,51 @@ describe("checking a service source with an id or a cloneId", () => {
     expect(JSON.stringify(posted)).not.toContain(SECRET);
   });
 
+  // Priyank's finding on JITSU-281: the refusal used to fire only when `cloneId` was set, so with an `id` alone the mask
+  // literal itself went to syncctl as the credential and the user got an authentication failure from the third party.
+  it.each([
+    ["an id that matches nothing", async () => "no-such-service-id"],
+    [
+      "a deleted service",
+      async (workspaceId: string) =>
+        (await seedObject(workspaceId, "service", { name: "gone", ...PKG, credentials: { token: SECRET } }, true)).id,
+    ],
+    [
+      "a service whose deleted flag is null",
+      async (workspaceId: string) =>
+        (await seedObject(workspaceId, "service", { name: "null-flag", ...PKG, credentials: { token: SECRET } }, null))
+          .id,
+    ],
+    [
+      "an object of another type",
+      async (workspaceId: string) =>
+        (await seedObject(workspaceId, "misc", { name: "x", credentials: { token: SECRET } })).id,
+    ],
+  ])("refuses a masked value named by `id` alone when it names %s", async (_label, makeId) => {
+    const { user, workspace } = await seedWorkspace({ role: "editor" });
+    const id = await makeId(workspace.id);
+    const posted = captureCheck();
+    const res = await sync().triggerSourceCheck(user, workspace.id, {
+      config: { id, ...PKG, credentials: { token: MASKED_SECRET } },
+      storageKey: `${workspace.id}_x_hash_q1`,
+    });
+    expect(res).toMatchObject({ ok: false, error: expect.stringMatching(/invalid service id/) });
+    // nothing reached syncctl: not the stored secret, and not the mask literal as if it were the credential
+    expect(posted).toHaveLength(0);
+  });
+
+  it("still sends a typed secret under an id with no stored service: an unsaved service has none", async () => {
+    const { user, workspace } = await seedWorkspace({ role: "editor" });
+    const posted = captureCheck();
+    const res = await sync().triggerSourceCheck(user, workspace.id, {
+      config: { id: "not-saved-yet", ...PKG, credentials: { token: "typed-by-the-user" } },
+      storageKey: `${workspace.id}_x_hash_q1`,
+    });
+    expect(res).toMatchObject({ pending: true });
+    expect(posted).toHaveLength(1);
+    expect(posted[0].source.credentials.token).toBe("typed-by-the-user");
+  });
+
   it("still restores the secrets of a live service", async () => {
     const { user, workspace } = await seedWorkspace({ role: "editor" });
     const live = await seedObject(workspace.id, "service", { name: "live", ...PKG, credentials: { token: SECRET } });

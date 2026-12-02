@@ -422,7 +422,9 @@ export class SyncService {
       const named = found.find(o => o.id === existingId);
       // JITSU-281: only a live service (`deleted` is nullable: a null is not live) can give its secrets back
       const existing = named && named.type === "service" && named.deleted === false ? named : null;
-      if (!existing && source.cloneId && containsMaskedSecrets(source)) {
+      // A masked value can only have come from a stored object, named by `cloneId` or by `id`: with no live service
+      // behind it there is nothing to restore it from, and the mask literal must not go on to syncctl as the credential.
+      if (!existing && containsMaskedSecrets(source)) {
         return { ok: false, error: "invalid service id" };
       }
       if (existing && containsMaskedSecrets(source)) {
