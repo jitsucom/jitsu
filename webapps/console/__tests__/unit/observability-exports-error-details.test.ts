@@ -46,9 +46,13 @@ describe("the error shown after a failed save", () => {
     expect(e.response).toHaveProperty("body");
   });
 
-  it("does not fail on an error without a response", () => {
+  // `rpc` leaves the response undefined for a plain-text error (a gateway 502): the error panel then shows no Response section,
+  // and an empty object here would make it show one that holds only `{}`
+  it("keeps an undefined response undefined, so the error panel shows no Response section", () => {
     const e = new ApiResponseError("boom", undefined as any, request);
-    expect(withoutRequest(e).response).toEqual({});
+    const shown = withoutRequest(e);
+    expect(shown.response).toBeUndefined();
+    expect(shown.request).toBeUndefined();
   });
 
   it("leaves any other error as it is", () => {

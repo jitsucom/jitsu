@@ -10,6 +10,12 @@ import { ApiResponseError } from "juava";
  */
 export function withoutRequest(e: any): any {
   if (!(e instanceof ApiResponseError)) return e;
-  const { body: _sentBody, ...response } = (e.response ?? {}) as Record<string, unknown>;
-  return Object.assign(new ApiResponseError(e.message, response, {}), { request: undefined });
+  // `rpc` leaves the response undefined for a plain-text error (a gateway 502). It stays undefined: the panel shows a Response
+  // section for any truthy value, and an empty object would show one that holds only `{}`.
+  let response: unknown = e.response;
+  if (e.response && typeof e.response === "object") {
+    const { body: _sentBody, ...rest } = e.response as Record<string, unknown>;
+    response = rest;
+  }
+  return Object.assign(new ApiResponseError(e.message, response as object, {}), { request: undefined });
 }
