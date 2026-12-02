@@ -916,6 +916,62 @@ describe("the bounds of the replay detection are pinned", () => {
     expect(await tokenRow(t1.body.refresh_token)).toBeNull();
   });
 
+  // PR 1678 review: the leeway is measured from the arrival of the request. The history is read from the database first, and a clock
+  // read after that read counts the time the read took against the client: a duplicate that arrives 9.7 s after the replacement
+  // and waits 0.5 s for an ordinary read would be 10.2 s old, a replay, and the grant would be revoked, with the token that the
+  // request that won was just given.
+  it("measures the leeway from the arrival of the request, not after the read of the history", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const t1 = await refresh(handlers, reg, tokens.refresh_token);
+    advanceClock(9_700);
+    const real = deps().prisma as any;
+    // the history read of this request takes 0.5 s: the clock moves that far while it runs
+    const slowHistory = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop !== "kvStoreEntry") return Reflect.get(target, prop, receiver);
+        return new Proxy(target.kvStoreEntry, {
+          get(d, m, dr) {
+            if (m !== "findUnique") return Reflect.get(d, m, dr);
+            return (...a: any[]) => {
+              advanceClock(500);
+              return d.findUnique(...a);
+            };
+          },
+        });
+      },
+    });
+    const slow = new OAuthHandlers({
+      prisma: slowHistory,
+      kv: memoryKv(),
+      accessTokenTtlSec: 3600,
+      refreshTokenTtlDays: 30,
+      publicClientsEnabled: () => true,
+    });
+    const duplicate = await refresh(slow, reg, tokens.refresh_token);
+    expect(duplicate.statusCode).toBe(400);
+    expect(duplicate.body.error_description).toMatch(/mismatch/);
+    expect(await tokenRow(t1.body.refresh_token)).not.toBeNull();
+  });
+
+  // PR 1678 review: a grant is expired at the instant of its expiry, as its history is (`<=` in readReplaced). With a strict
+  // comparison a rotation at that very instant went through and renewed the grant, with a history that held only the token it had
+  // just retired, so the tokens replaced earlier were no longer recognised as replays.
+  it("refuses a rotation at the exact instant the grant expires, and renews nothing", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const before = await tokenRow(tokens.refresh_token);
+    const expiresAt = before!.expiresAt!.getTime();
+    vi.spyOn(Date, "now").mockReturnValue(expiresAt);
+    const res = await refresh(handlers, reg, tokens.refresh_token);
+    expect(res.statusCode).toBe(400);
+    expect(res.body.error_description).toMatch(/expired/);
+    const after = await tokenRow(tokens.refresh_token);
+    expect(after!.hash).toBe(before!.hash);
+    expect(after!.expiresAt!.getTime()).toBe(expiresAt);
+    expect(await historyRow(tokens.refresh_token)).toBeNull();
+  });
+
   it("the history expires with the refresh token, and an expired history is not used", async () => {
     const handlers = newHandlers();
     const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });

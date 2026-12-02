@@ -388,6 +388,10 @@ export class OAuthHandlers {
   }
 
   private async tokenFromRefresh(body: z.infer<typeof TokenBodyRefresh>, res: NextApiResponse): Promise<void> {
+    // When the request arrived, read before any database work: the replay check below compares it with the time a token was
+    // replaced, and a clock read after the reads of this request would count the time they took against the client (a duplicate
+    // that arrives inside the leeway and waits for an ordinary read would be revoked as a replay).
+    const arrivedAt = Date.now();
     const client = await this.clients.verifyCredentials(body.client_id, body.client_secret);
     if (!client) return jsonError(res, 401, "invalid_client");
 
@@ -399,13 +403,14 @@ export class OAuthHandlers {
     if (!refresh || refresh.oauthClientId !== client.id) {
       return jsonError(res, 400, "invalid_grant", "refresh token unknown for this client");
     }
-    if (refresh.expiresAt && refresh.expiresAt.getTime() < Date.now()) {
+    // A grant is expired at the instant of its expiry, like its history (readReplaced): `<=`, not `<`
+    if (refresh.expiresAt && refresh.expiresAt.getTime() <= Date.now()) {
       return jsonError(res, 400, "invalid_grant", "refresh token expired");
     }
     if (!checkHash(refresh.hash, refreshSecret)) {
       // A secret that was never issued is just a mismatch. One that WAS issued and has been rotated away is a replay: only a
       // public client is checked, because a confidential client's token is useless without its client secret too.
-      if (isPublicClient(client) && (await this.isReplacedRefreshSecret(refresh.id, refreshSecret))) {
+      if (isPublicClient(client) && (await this.isReplacedRefreshSecret(refresh.id, refreshSecret, arrivedAt))) {
         await this.revokeGrant(refresh.id);
         log
           .atWarn()
@@ -452,7 +457,7 @@ export class OAuthHandlers {
       const newExpiresAt = new Date(now + this.deps.refreshTokenTtlDays * 86400 * 1000);
       // The owner may have expired the grant after the check above and before this lock; the hash does not show that. It is
       // answered before the quota: a 429 is not an error the MCP SDK recovers from, "expired" (invalid_grant) is.
-      if (current.expiresAt && current.expiresAt.getTime() < now) return { expired: true as const };
+      if (current.expiresAt && current.expiresAt.getTime() <= now) return { expired: true as const };
       if (keepWindowMs) {
         const known = await this.readReplaced(tx, refresh.id, now);
         const oldest = known.length >= REPLACED_REFRESH_KEEP ? known[known.length - 1] : undefined; // the list is newest first
@@ -514,9 +519,12 @@ export class OAuthHandlers {
   }
 
   // True when the secret is one that was issued, has been rotated away, and is shown again after the leeway.
-  private async isReplacedRefreshSecret(refreshId: string, secret: string): Promise<boolean> {
-    const match = (await this.readReplaced(this.deps.prisma, refreshId)).find(r => checkHash(r.hash, secret));
-    return !!match && Date.now() - match.at > REPLACED_REFRESH_LEEWAY_MS;
+  // `arrivedAt` is when the request arrived: the leeway is measured from there, not from after the read of the history.
+  private async isReplacedRefreshSecret(refreshId: string, secret: string, arrivedAt: number): Promise<boolean> {
+    const match = (await this.readReplaced(this.deps.prisma, refreshId, arrivedAt)).find(r =>
+      checkHash(r.hash, secret)
+    );
+    return !!match && arrivedAt - match.at > REPLACED_REFRESH_LEEWAY_MS;
   }
 
   // Locks refresh rows (in id order, so two transactions that lock several of them cannot wait on each other) and returns
