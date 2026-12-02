@@ -68,7 +68,8 @@ function newHandlers(
     kv,
     accessTokenTtlSec: 3600,
     refreshTokenTtlDays: 30,
-    ...(publicClientsEnabled ? { publicClientsEnabled } : {}),
+    // public clients are on in these tests unless one says otherwise: a bare handler is off (see the switch tests)
+    publicClientsEnabled: publicClientsEnabled ?? (() => true),
     ...(refreshLimitWindowMs ? { refreshLimitWindowMs } : {}),
   });
 }
@@ -556,6 +557,7 @@ describe("replay history and revocation under concurrency", () => {
       },
     });
     const failingHandlers = new OAuthHandlers({
+      publicClientsEnabled: () => true,
       prisma: failing,
       kv: memoryKv(),
       accessTokenTtlSec: 3600,
@@ -693,6 +695,7 @@ describe("a grant is locked refresh row first on every path", () => {
     const { tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
     const id = rowId(tokens.refresh_token);
     const oauth = new OAuthHandlers({
+      publicClientsEnabled: () => true,
       prisma: deps().prisma,
       kv: memoryKv(),
       accessTokenTtlSec: 3600,
@@ -762,6 +765,24 @@ describe("the public-clients switch", () => {
     const { code, verifier } = await approveCode(handlers, reg.client_id);
     const without = await exchange(handlers, { code, code_verifier: verifier, client_id: reg.client_id });
     expect(without.statusCode).toBe(401);
+  });
+
+  // A handler built without the setting must not default to the open state: the switch is what keeps public clients off until the release
+  // has settled, so a construction that forgets it (a new caller, a test, a build phase where the environment reads as empty) fails closed.
+  it("a handler built without the setting is off: no public client is issued and none is advertised", async () => {
+    const bare = new OAuthHandlers({
+      prisma: deps().prisma,
+      kv: memoryKv(),
+      accessTokenTtlSec: 3600,
+      refreshTokenTtlDays: 30,
+    });
+    const res = await register(bare, asksForNone);
+    expect(res.statusCode).toBe(201);
+    expect(res.body.token_endpoint_auth_method).toBe("client_secret_post");
+    expect(res.body.client_secret).toEqual(expect.any(String));
+    const meta = makeRes();
+    await bare.authServerMetadata({} as any, meta);
+    expect(meta.body.token_endpoint_auth_methods_supported).toEqual(["client_secret_post"]);
   });
 
   it("on: public registration and discovery, as before", async () => {
@@ -1047,6 +1068,7 @@ describe("a public grant cannot be rotated faster than 5 times in a window", () 
     });
     const duplicate = refresh(
       new OAuthHandlers({
+        publicClientsEnabled: () => true,
         prisma: held,
         kv: memoryKv(),
         accessTokenTtlSec: 3600,
@@ -1107,6 +1129,7 @@ describe("a public grant cannot be rotated faster than 5 times in a window", () 
     });
     const first = refresh(
       new OAuthHandlers({
+        publicClientsEnabled: () => true,
         prisma: held,
         kv: memoryKv(),
         accessTokenTtlSec: 3600,
@@ -1427,6 +1450,7 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
     const id = original.split(":")[0];
     const { held, release, atGate } = heldBeforeTransaction();
     const racing = new OAuthHandlers({
+      publicClientsEnabled: () => true,
       prisma: held,
       kv: memoryKv(),
       accessTokenTtlSec: 3600,
@@ -1451,6 +1475,7 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
     const id = original.split(":")[0];
     const { held, release, atGate } = heldBeforeTransaction();
     const racing = new OAuthHandlers({
+      publicClientsEnabled: () => true,
       prisma: held,
       kv: memoryKv(),
       accessTokenTtlSec: 3600,
@@ -1468,15 +1493,25 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
     expect((await tokenRow(current))!.expiresAt!.getTime()).toBe(yesterday.getTime());
   });
 
+  // The row lock and the expiry check under it are for every client, not only the public ones: a client with a secret is the only kind
+  // that exists while the switch is off, so it is the case that matters first.
   it.each([
-    ["with the rotation limit", () => 3_600_000],
-    ["without the rotation limit", undefined],
+    ["a public client, with the rotation limit", () => 3_600_000, true],
+    ["a public client, without the rotation limit", undefined, true],
+    ["a client that has a secret", undefined, false],
   ])(
     "a refresh that waits for the row while an edit that sets a near expiry holds it past that date does not renew the grant (%s)",
-    async (_label, window) => {
-      const { reg, original, current } = await rotatedGrant();
-      const id = original.split(":")[0];
+    async (_label, window, isPublic) => {
+      const { reg, current } = isPublic
+        ? await rotatedGrant()
+        : await (async () => {
+            const c = await connect(newHandlers(), {});
+            expect(c.reg.client_secret).toEqual(expect.any(String));
+            return { reg: c.reg, current: c.tokens.refresh_token };
+          })();
+      const id = current.split(":")[0];
       const handlers = new OAuthHandlers({
+        publicClientsEnabled: () => true,
         prisma: deps().prisma,
         kv: memoryKv(),
         accessTokenTtlSec: 3600,
@@ -1528,6 +1563,7 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
     const handlers = newHandlers();
     const { reg, tokens } = await connect(handlers, regExtra);
     const pooled = new OAuthHandlers({
+      publicClientsEnabled: () => true,
       prisma: withDefaultSearchPath(),
       kv: memoryKv(),
       accessTokenTtlSec: 3600,
@@ -1542,6 +1578,7 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
     const handlers = newHandlers();
     const { reg, user, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
     const pooled = new OAuthHandlers({
+      publicClientsEnabled: () => true,
       prisma: withDefaultSearchPath(),
       kv: memoryKv(),
       accessTokenTtlSec: 3600,
@@ -1571,7 +1608,13 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
     const { reg, user, original, current } = await rotatedGrant();
     const id = original.split(":")[0];
     const { held, release, atGate } = heldBeforeTransaction();
-    const slow = new OAuthHandlers({ prisma: held, kv: memoryKv(), accessTokenTtlSec: 3600, refreshTokenTtlDays: 30 });
+    const slow = new OAuthHandlers({
+      publicClientsEnabled: () => true,
+      prisma: held,
+      kv: memoryKv(),
+      accessTokenTtlSec: 3600,
+      refreshTokenTtlDays: 30,
+    });
     const stale = refresh(slow, reg, current); // passes the checks, then waits before its transaction
     await atGate;
     const winner = await refresh(newHandlers(), reg, current); // meanwhile the same token is rotated
@@ -1583,11 +1626,12 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
     expect(result.body.error_description).toMatch(/already rotated/);
   });
 
-  it("a KV cleanup that deletes the history between its read and its write does not fail the edit", async () => {
+  it("a KV cleanup that deletes the history just before the edit writes to it does not fail the edit", async () => {
     const { original } = await rotatedGrant();
     const id = original.split(":")[0];
     const real = deps().prisma as any;
-    // right after the history is read inside the edit's transaction, the cleanup deletes it from another connection
+    let swept = 0;
+    // the edit's one write to the history is an updateMany; right before it runs, the cleanup deletes the row from another connection
     const sweeping = new Proxy(real, {
       get(target, prop, receiver) {
         if (prop !== "$transaction") return Reflect.get(target, prop, receiver);
@@ -1600,11 +1644,10 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
                     if (p !== "kvStoreEntry") return Reflect.get(t, p, r);
                     return new Proxy(t.kvStoreEntry, {
                       get(d, m, dr) {
-                        if (m !== "findUnique") return Reflect.get(d, m, dr);
+                        if (m !== "updateMany") return Reflect.get(d, m, dr);
                         return async (...a: any[]) => {
-                          const row = await d.findUnique(...a);
-                          await real.kvStoreEntry.deleteMany({ where: { key: historyKey(original) } });
-                          return row;
+                          swept += (await real.kvStoreEntry.deleteMany({ where: { key: historyKey(original) } })).count;
+                          return d.updateMany(...a);
                         };
                       },
                     });
@@ -1616,6 +1659,7 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
       },
     });
     const handlers = new OAuthHandlers({
+      publicClientsEnabled: () => true,
       prisma: sweeping,
       kv: memoryKv(),
       accessTokenTtlSec: 3600,
@@ -1623,6 +1667,9 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
     });
     const later = new Date(realNow() + 365 * day);
     const updated = await handlers.updateUserApiTokenWithMcpHistory(id, { expiresAt: later });
+    // the property is only shown if the hook ran and there was a row to delete: both are asserted
+    expect(swept).toBe(1);
+    expect(await historyRow(original)).toBeNull();
     expect(updated.expiresAt!.getTime()).toBe(later.getTime());
     expect((await deps().prisma.userApiToken.findUnique({ where: { id } }))!.expiresAt!.getTime()).toBe(
       later.getTime()
@@ -1828,6 +1875,7 @@ describe("editing a grant in the key editor (PATCH /api/user/keys)", () => {
       data: { expiresAt: soon },
     });
     const crossing = new OAuthHandlers({
+      publicClientsEnabled: () => true,
       prisma: clockJumpsAtRotationWrite(10_000),
       kv: memoryKv(),
       accessTokenTtlSec: 3600,

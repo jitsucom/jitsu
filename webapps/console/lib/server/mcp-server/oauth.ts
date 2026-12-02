@@ -54,7 +54,7 @@ export interface OAuthHandlersDeps {
    * Off, a client that asks for "none" gets a secret and `client_secret_post`, exactly as before public clients existed, so
    * a release can go out with public clients dark and be rolled back without stranding any (an old build cannot serve a
    * public client). The token endpoint accepts public clients either way, so clients created while it was on keep working.
-   * Read on every call. Defaults to true here; the console wires it to MCP_PUBLIC_CLIENTS_ENABLED, which defaults to false.
+   * Read on every call. Defaults to false here as well, so a construction that forgets it does not issue or advertise public clients; the console wires it to MCP_PUBLIC_CLIENTS_ENABLED, which defaults to false.
    */
   publicClientsEnabled?: () => boolean;
   /**
@@ -148,7 +148,8 @@ export class OAuthHandlers {
   }
 
   private publicClientsEnabled(): boolean {
-    return this.deps.publicClientsEnabled?.() ?? true;
+    // fails closed: a construction without the setting does not issue or advertise public clients
+    return this.deps.publicClientsEnabled?.() ?? false;
   }
 
   // ─── Discovery: RFC 8414 ────────────────────────────────────────────────
