@@ -82,7 +82,9 @@ export const route = createRoute()
       ? await db.prisma().$queryRaw`
           SELECT w.*, wup."lastUsed",
             (SELECT count(*) FROM newjitsu."ConfigurationObject" co
-               WHERE co."workspaceId" = w.id AND co.deleted = false) AS entities
+               WHERE co."workspaceId" = w.id AND co.deleted = false) AS entities,
+            EXISTS (SELECT 1 FROM newjitsu."WorkspaceAccess" wa
+               WHERE wa."workspaceId" = w.id AND wa."userId" = ${user.internalId}) AS member
           FROM newjitsu."Workspace" w
           LEFT JOIN newjitsu."WorkspaceUserProperties" wup
             ON wup."workspaceId" = w.id AND wup."userId" = ${user.internalId}
@@ -107,6 +109,8 @@ export const route = createRoute()
         // Postgres `count(*)` comes back as BigInt via $queryRaw, which fails `z.number()` and
         // JSON serialization — coerce to a plain number.
         entities: isAdmin && row.entities != null ? Number(row.entities) : undefined,
+        // an admin lists every workspace, so it says which ones the admin belongs to; the others are all the user's own
+        member: isAdmin ? row.member === true : true,
       })
     );
 

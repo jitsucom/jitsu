@@ -38,9 +38,20 @@ export type UserPreferencesService = {
   savePreference: (opts: PreferenceOpts, obj: Partial<PreferencesObj>) => Promise<PreferencesObj>;
 };
 
+// Prisma drops a filter whose value is undefined, so a lookup or an update without a user id would not be "no account" but "every
+// account": a read would merge the preferences of all of them, and a save would write the first account's values over every row.
+// A missing id (an account that is not linked yet has none) is an error, before any query.
+function requireUserId(userId: string | undefined | null): string {
+  if (!userId) {
+    throw new Error("userId is required to read or save user preferences");
+  }
+  return userId;
+}
+
 export function getUserPreferenceService(prisma: PrismaClient): UserPreferencesService {
   return {
-    getPreferences: async ({ userId, workspaceId }) => {
+    getPreferences: async ({ userId: id, workspaceId }) => {
+      const userId = requireUserId(id);
       const allPreferences = await prisma.userPreferences.findMany({
         where: {
           userId,
@@ -49,7 +60,8 @@ export function getUserPreferenceService(prisma: PrismaClient): UserPreferencesS
       });
       return merge({}, ...allPreferences.map(p => p.preferences));
     },
-    savePreference: async ({ userId, workspaceId }, obj) => {
+    savePreference: async ({ userId: id, workspaceId }, obj) => {
+      const userId = requireUserId(id);
       const currentPreferences = await prisma.userPreferences.findMany({
         where: {
           userId,

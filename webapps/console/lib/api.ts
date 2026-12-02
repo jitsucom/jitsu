@@ -702,7 +702,8 @@ export async function verifyAccess(user: SessionUser, workspaceId: string) {
   assertTokenWorkspaceScope(user, workspaceId);
   const userId = requireDefined(user.internalId, `internalId is not defined`);
   if ((await db.prisma().workspaceAccess.count({ where: { userId, workspaceId } })) === 0) {
-    if ((await db.prisma().userProfile.findFirst({ where: { id: user.internalId } }))?.admin) {
+    // isPlatformAdmin, not the flag: a limited key of an admin does not carry the admin's reach
+    if (await isPlatformAdmin(user)) {
       return;
     }
     throw new ApiError(`User ${userId} doesn't have access to workspace ${workspaceId}`, {
@@ -739,8 +740,8 @@ export async function verifyAccessWithRole(
   });
 
   if (!access) {
-    // Check if user is admin
-    if ((await db.prisma().userProfile.findFirst({ where: { id: user.internalId } }))?.admin) {
+    // Check if user is admin (isPlatformAdmin, not the flag: a limited key of an admin does not carry the admin's reach)
+    if (await isPlatformAdmin(user)) {
       return limitToTokenRole(user, {
         role: "owner",
         ...WorkspaceRolePermissions["owner"],
@@ -776,7 +777,8 @@ export async function verifyAccessWithRole(
       // Jitsu admins bypass readonly even when they hold an explicit
       // workspaceAccess row (the earlier short-circuit only covers admins
       // without one).
-      const isAdmin = (await db.prisma().userProfile.findFirst({ where: { id: user.internalId } }))?.admin;
+      // A limited key of an admin is not exempt: its role alone decides (isPlatformAdmin).
+      const isAdmin = await isPlatformAdmin(user);
       if (!isAdmin) {
         throw new ApiError(
           `Workspace is in read-only mode due to billing issues. Please resolve them on the billing page to restore access.`,
