@@ -59,6 +59,34 @@ async function seedDestination(user: any, workspaceId: string, storedChanges: Re
   return { id, stored };
 }
 
+/**
+ * A provisioned destination as the provisioning endpoint (pages/api/[workspaceId]/ee/provision-db) stores it: a ClickHouse
+ * config built from the credentials the EE server returns, with the `type` on the row and NOT inside the JSON. An update merges
+ * that JSON with the id and the workspace id, so it fails the base validation (`type` is required) before any destination
+ * schema runs: that is the error path an editor reaches on every update of such a row.
+ */
+async function seedProvisioned(workspaceId: string) {
+  const row = await deps().prisma.configurationObject.create({
+    data: {
+      workspaceId,
+      type: "destination",
+      config: {
+        name: "Provisioned Clickhouse",
+        destinationType: "clickhouse",
+        provisioned: true,
+        protocol: "https",
+        hosts: [HOST],
+        username: "provisioned-user",
+        password: SECRET,
+        database: "workspace_db",
+      },
+    },
+  });
+  const stored = async () =>
+    (await deps().prisma.configurationObject.findUniqueOrThrow({ where: { id: row.id } })).config as any;
+  return { id: row.id, stored };
+}
+
 async function put(bearer: string, workspaceId: string, id: string, body: unknown) {
   const res: any = {
     statusCode: 200,
@@ -135,16 +163,20 @@ describe("PUT /api/<workspace>/config/destination/<id> with a value that fails v
   });
 
   // A provisioned destination is created by the platform: the API shows only its id, name and type, never its credentials, so an
-  // editor must not meet them in an error either.
-  it("holds for a provisioned destination, whose credentials an editor is never shown", async () => {
-    const { user, workspace, bearer } = await editor();
-    const { id, stored } = await seedDestination(user, workspace.id, { provisioned: true });
+  // editor must not meet them in an error either. The row is seeded as the provisioning endpoint stores it (see seedProvisioned),
+  // which is the error path every update of such a row takes.
+  it("holds for a provisioned destination stored as the provisioning endpoint stores it, and names only the issue", async () => {
+    const { workspace, bearer } = await editor();
+    const { id, stored } = await seedProvisioned(workspace.id);
     const before = await stored();
-    const res = await put(bearer, workspace.id, id, { port: "x" });
-    for (const value of [SECRET, HOST]) expect(JSON.stringify(res.body)).not.toContain(value);
-    // the status is the same 400 as for any other destination; whatever refuses it, no stored value may be in the answer
-    expect(res.statusCode).toBe(400);
-    expect(JSON.stringify(res.body)).toContain("port");
+    for (const patch of [{ name: "renamed" }, { port: "x" }]) {
+      const res = await put(bearer, workspace.id, id, patch);
+      expect(res.statusCode).toBe(400);
+      const sent = JSON.stringify(res.body);
+      for (const value of [SECRET, HOST, "provisioned-user", "workspace_db"]) expect(sent).not.toContain(value);
+      // what is wrong is named: the issue is the missing `type`, as the row has it outside its JSON
+      expect(res.body?.error?.issues?.map((i: any) => i.path?.join("."))).toContain("type");
+    }
     expect(await stored()).toEqual(before);
   });
 });
