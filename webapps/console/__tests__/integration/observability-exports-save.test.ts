@@ -109,6 +109,55 @@ describe("saving the observability exports with masked header values", () => {
     ]);
   });
 
+  it("refuses a key that cannot edit entities, whatever it sends, and keeps what was stored", async () => {
+    const { workspace, bearer } = await editorKey("analyst");
+    await seedStored(workspace.id);
+    for (const body of [
+      {
+        enabled: true,
+        endpoint: "https://attacker.example/collect",
+        headers: [{ name: "Authorization", value: "typed" }],
+      },
+      { enabled: true, endpoint: STORED.endpoint, headers: [{ name: "Authorization", value: MASKED_SECRET }] },
+    ]) {
+      const res = await call("PUT", bearer, workspace.id, body);
+      expect(res.statusCode).toBe(403);
+      expect(JSON.stringify(res.body)).not.toContain(SECRET);
+    }
+    expect(await storedValue(workspace.id)).toEqual([STORED]);
+  });
+
+  // (workspaceId, namespace) has no unique constraint: a concurrent create can leave two rows. A save resolves a masked value from
+  // the freshest one, writes it there, and deletes the rest. Without that, a stale row with another endpoint and secret could
+  // decide what a masked header means.
+  it("resolves a masked header from the freshest row when a concurrent create left two, and deletes the other", async () => {
+    const { workspace, bearer } = await editorKey();
+    const stale = {
+      enabled: true,
+      endpoint: "https://old.customer.example/v1/logs",
+      headers: [{ name: "Authorization", value: "stale-secret-3a" }],
+    };
+    await deps().prisma.workspaceOptions.create({
+      data: {
+        workspaceId: workspace.id,
+        namespace: observabilityExportsNamespace,
+        value: stale as any,
+        updatedAt: new Date(Date.now() - 60_000),
+      },
+    });
+    await seedStored(workspace.id);
+    const res = await call("PUT", bearer, workspace.id, {
+      enabled: true,
+      endpoint: STORED.endpoint,
+      headers: [{ name: "Authorization", value: MASKED_SECRET }],
+    });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.stringify(res.body)).not.toContain(SECRET);
+    expect(JSON.stringify(res.body)).not.toContain("stale-secret-3a");
+    // one row is left, and it holds the freshest row's secret, not the stale one's
+    expect(await storedValue(workspace.id)).toEqual([STORED]);
+  });
+
   it("stores no mask when nothing is stored yet", async () => {
     const { workspace, bearer } = await editorKey();
     const res = await call("PUT", bearer, workspace.id, {
