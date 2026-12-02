@@ -475,7 +475,11 @@ export class OAuthHandlers {
       if (trackReplays) {
         // The update above holds the row lock, so no other rotation of this token can write the list until this commits.
         const before = await this.readReplaced(tx, refresh.id, now);
-        const replaced = [{ hash: refresh.hash, at: now }, ...before.filter(r => r.hash !== refresh.hash)].slice(
+        // The time the token was replaced is read here, after the quota lookup and the hash update, and not taken from `now`
+        // (read when the rotation began, and kept for the expiry checks, which must use one reading). The leeway of a duplicate is
+        // measured from this time, and a rotation that took half a second would otherwise start it half a second too early.
+        const retiredAt = Date.now();
+        const replaced = [{ hash: refresh.hash, at: retiredAt }, ...before.filter(r => r.hash !== refresh.hash)].slice(
           0,
           REPLACED_REFRESH_KEEP
         );

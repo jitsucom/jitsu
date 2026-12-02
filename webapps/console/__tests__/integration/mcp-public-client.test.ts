@@ -954,6 +954,58 @@ describe("the bounds of the replay detection are pinned", () => {
     expect(await tokenRow(t1.body.refresh_token)).not.toBeNull();
   });
 
+  // PR 1678 review (second round): the other end of the same measurement. The history records when a token was replaced, and that
+  // time is sampled at the start of the rotation. If the rotation itself takes 0.5 s (the quota lookup, the hash update), a
+  // duplicate that arrives 9.7 s after the rotation finished is 10.2 s after the recorded time, so it is taken for a replay and
+  // the grant is revoked, with the token the winning request was given, although the client is inside the leeway.
+  it("measures the leeway from when the replacement finished, not from when the rotation began", async () => {
+    const handlers = newHandlers();
+    const { reg, tokens } = await connect(handlers, { token_endpoint_auth_method: "none" });
+    const real = deps().prisma as any;
+    // the hash update of the rotation takes 0.5 s: the clock moves that far while the rotation runs
+    const slowRotation = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop !== "$transaction") return Reflect.get(target, prop, receiver);
+        return (fn: any, ...rest: any[]) =>
+          target.$transaction(
+            (tx: any) =>
+              fn(
+                new Proxy(tx, {
+                  get(t, p, r) {
+                    if (p !== "userApiToken") return Reflect.get(t, p, r);
+                    return new Proxy(t.userApiToken, {
+                      get(d, m, dr) {
+                        if (m !== "updateMany") return Reflect.get(d, m, dr);
+                        return (...a: any[]) => {
+                          advanceClock(500);
+                          return d.updateMany(...a);
+                        };
+                      },
+                    });
+                  },
+                })
+              ),
+            ...rest
+          );
+      },
+    });
+    const slow = new OAuthHandlers({
+      prisma: slowRotation,
+      kv: memoryKv(),
+      accessTokenTtlSec: 3600,
+      refreshTokenTtlDays: 30,
+      publicClientsEnabled: () => true,
+    });
+    const t1 = await refresh(slow, reg, tokens.refresh_token);
+    expect(t1.statusCode).toBe(200);
+    // the duplicate arrives 9.7 s after the rotation finished
+    advanceClock(9_700);
+    const duplicate = await refresh(handlers, reg, tokens.refresh_token);
+    expect(duplicate.statusCode).toBe(400);
+    expect(duplicate.body.error_description).toMatch(/mismatch/);
+    expect(await tokenRow(t1.body.refresh_token)).not.toBeNull();
+  });
+
   // PR 1678 review: a grant is expired at the instant of its expiry, as its history is (`<=` in readReplaced). With a strict
   // comparison a rotation at that very instant went through and renewed the grant, with a history that held only the token it had
   // just retired, so the tokens replaced earlier were no longer recognised as replays.
