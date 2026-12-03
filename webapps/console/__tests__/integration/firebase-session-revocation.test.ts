@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { seedWorkspace } from "./support/harness";
+import { db } from "../../lib/server/db";
 
 // JITSU-297: a Firebase session that was revoked at logout, or whose account is disabled, is refused by the real route
 // wrapper on a route that never passed the old revocation flag. Only the Firebase Admin SDK boundary is faked; the route,
@@ -23,7 +24,7 @@ import revokeSessionRoute from "../../pages/api/fb-auth/revoke-session";
 const NOW_S = Math.floor(Date.now() / 1000);
 const iso = (seconds: number) => new Date(seconds * 1000).toUTCString();
 
-async function call(handler: any, cookie: string | undefined) {
+async function call(handler: any, cookie: string | undefined, headers: Record<string, string> = {}) {
   const res: any = {
     statusCode: 200,
     body: undefined as any,
@@ -51,7 +52,7 @@ async function call(handler: any, cookie: string | undefined) {
   const req: any = {
     method: "GET",
     url: "/api/workspace",
-    headers: { host: "localhost" },
+    headers: { host: "localhost", ...headers },
     query: {},
     cookies: cookie ? { "jitsu-auth": cookie } : {},
   };
@@ -118,6 +119,21 @@ describe("a Firebase session on an ordinary authenticated route", () => {
     const res = await call(meRoute, "cookie");
     expect(res.statusCode).toBe(200);
     expect(res.body).toEqual({ auth: false });
+  });
+
+  // The fallback above is for the Firebase lookup only: an API key is resolved through the database, and an outage there must
+  // stay an error, so that a caller can tell it from a signed-out user.
+  it("does not turn a database failure while resolving an API key into 'not signed in' on /api/me", async () => {
+    const findUnique = vi
+      .spyOn(db.prisma().userApiToken, "findUnique")
+      .mockRejectedValue(Object.assign(new Error("Can't reach database server"), { code: "P1001" }));
+    try {
+      await expect(call(meRoute, undefined, { authorization: "Bearer some-key:some-secret" })).rejects.toThrow(
+        "Can't reach database server"
+      );
+    } finally {
+      findUnique.mockRestore();
+    }
   });
 
   it("is refused with 401 once the account is disabled", async () => {

@@ -86,8 +86,12 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   const [hostname] = getRequestHost(req).split(":");
   handleCors(hostname, req.headers.origin, res);
   // Callers are other apps that only read "signed in or not". A failed Firebase lookup is answered the way it was before the
-  // revocation check moved out of the SDK: not signed in, instead of an unhandled 500. The failure is logged.
+  // revocation check moved out of the SDK: not signed in, instead of an unhandled 500. The failure is logged. Only Firebase
+  // errors (code "auth/...") get this: an API key is resolved through the database, and an outage there stays an error.
   const user = await getUser(res, req).catch(err => {
+    if (typeof err?.code !== "string" || !err.code.startsWith("auth/")) {
+      throw err;
+    }
     log.atWarn().withCause(err).log("Could not resolve the session user, answering not signed in");
     return undefined;
   });
