@@ -211,6 +211,28 @@ describe.each(analyst)("$name", actor => {
     expect(await stateRows(link.id)).toEqual([{ state: { cursor: "1" } }]);
   });
 
+  // `ignoreRunning` marks the running task CANCELLED before a new run starts: a cancel, which needs `editEntities`
+  it("is refused a run that ignores the running task, which cancels it, and the task keeps running", async () => {
+    const a = await actor.make();
+    const { link } = await seedSync(a.workspaceId);
+    const taskId = `t-${randomId(10)}`;
+    await deps().prisma.source_task.create({
+      data: { sync_id: link.id, task_id: taskId, ...PKG, status: "RUNNING", started_at: new Date() },
+    });
+    const hits = fakeSyncctl();
+    expect(await failure(sync().runSync(a.user, a.workspaceId, { syncId: link.id, ignoreRunning: true }, REQ))).toBe(
+      403
+    );
+    expect(hits).not.toContain("read");
+    const task = await deps().prisma.source_task.findUniqueOrThrow({ where: { task_id: taskId } });
+    expect(task.status).toBe("RUNNING");
+    // control: a run that does not ignore it is still allowed for the role, and is answered "already running"
+    expect(await sync().runSync(a.user, a.workspaceId, { syncId: link.id }, REQ)).toMatchObject({
+      ok: false,
+      error: "Sync is already running",
+    });
+  });
+
   it("can read a cached catalog, but not start a discover job", async () => {
     const a = await actor.make();
     const { service } = await seedSync(a.workspaceId);

@@ -107,8 +107,9 @@ export class SyncService {
     opts: { syncId: string; fullSync?: boolean; ignoreRunning?: boolean; taskId?: string },
     req: NextApiRequest
   ): Promise<ScheduleSyncResult> {
-    // running a sync is allowed for analysts by design, but a full sync drops every saved cursor first
-    if (opts.fullSync) {
+    // running a sync is allowed for analysts by design, but a full sync drops every saved cursor first, and a run that ignores
+    // the running task marks it CANCELLED first (a cancel, which also leaves its pod running)
+    if (opts.fullSync || opts.ignoreRunning) {
       await verifyAccessWithRole(user, workspaceId, "editEntities");
     } else {
       await verifyAccess(user, workspaceId);
