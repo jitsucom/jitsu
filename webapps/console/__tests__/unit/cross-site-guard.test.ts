@@ -1,8 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ getServerSession: vi.fn(), signOut: vi.fn(), checkOrAddToIngress: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  getServerSession: vi.fn(),
+  signOut: vi.fn(),
+  checkOrAddToIngress: vi.fn(),
+  createApiToken: vi.fn(),
+}));
 
-vi.mock("../../lib/server/db", () => ({ db: { prisma: () => ({}) } }));
+vi.mock("../../lib/server/db", () => ({ db: { prisma: () => ({ userApiToken: { create: mocks.createApiToken } }) } }));
 // The limiter keeps its counters in the database; here every request is allowed
 vi.mock("../../lib/server/rate-limit", async importOriginal => ({
   ...(await importOriginal<typeof import("../../lib/server/rate-limit")>()),
@@ -32,6 +37,7 @@ import { createRoute } from "../../lib/api";
 import { hasBearerAuthorizationHeader, isCrossSiteRequest, shouldRefuseCrossSite } from "../../lib/server/cross-site";
 import revokeSession from "../../pages/api/fb-auth/revoke-session";
 import domainCheck from "../../pages/api/[workspaceId]/domain-check";
+import cliKey from "../../pages/api/user/cli-key";
 
 function response() {
   const res: any = { statusCode: 200, body: undefined as any, sent: false };
@@ -72,6 +78,7 @@ beforeEach(() => {
   mocks.getServerSession.mockReset().mockResolvedValue(null);
   mocks.signOut.mockReset();
   mocks.checkOrAddToIngress.mockReset();
+  mocks.createApiToken.mockReset();
 });
 
 describe("shouldRefuseCrossSite", () => {
@@ -233,5 +240,33 @@ describe("the routes that act on a GET", () => {
       (await call(domainCheck, { site: "same-origin", query: { workspaceId: "w1", domain: "example.com" } })).statusCode
     ).toBe(401);
     expect(mocks.getServerSession).toHaveBeenCalledTimes(2);
+  });
+});
+
+// A GET that creates a record is a state change too: every call of this route stores a 90-day CLI key. The only caller is the
+// console page's "Authorize" button, a same-origin request.
+describe("cli-key", () => {
+  const signedIn = {
+    user: { email: "u@example.com", name: "U" },
+    internalId: "u1",
+    externalId: "ext1",
+    externalUsername: "u@example.com",
+    loginProvider: "firebase",
+  };
+
+  it("a cross-site GET creates no key and does not even look at the session", async () => {
+    mocks.getServerSession.mockResolvedValue(signedIn);
+    const res = await call(cliKey, { site: "cross-site", headers: { host: "console.example.com" } });
+    expect(res.statusCode).toBe(403);
+    expect(mocks.createApiToken).not.toHaveBeenCalled();
+    expect(mocks.getServerSession).not.toHaveBeenCalled();
+  });
+
+  it("a same-origin GET of a signed-in user still creates the key", async () => {
+    mocks.getServerSession.mockResolvedValue(signedIn);
+    const res = await call(cliKey, { site: "same-origin", headers: { host: "console.example.com" } });
+    expect(res.statusCode).toBe(200);
+    expect(mocks.createApiToken).toHaveBeenCalledTimes(1);
+    expect(res.body.id).toMatch(/^jitsu-cli-/);
   });
 });
