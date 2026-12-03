@@ -158,11 +158,46 @@ describe("logging out through /api/fb-auth/revoke-session", () => {
 
   it("does not revoke the customer's sessions when an admin logs out of a 'become' session, and still clears this browser's cookie", async () => {
     const seeded = await seedWorkspace();
-    await sessionOf(seeded, { tokensValidAfterTime: iso(NOW_S - 7200) }, { impersonatedBy: "admin-internal-id" });
+    await sessionOf(
+      seeded,
+      { tokensValidAfterTime: iso(NOW_S - 7200) },
+      { impersonatedBy: "admin-internal-id", auth_time: NOW_S - 600 }
+    );
     const res = await call(revokeSessionRoute, "cookie");
     expect(res.statusCode).toBe(200);
     expect(fb.revokeRefreshTokens).not.toHaveBeenCalled();
     const cookies = ([] as string[]).concat(res.headers["Set-Cookie"] ?? []);
     expect(cookies.some(c => c.startsWith("jitsu-auth=;") && /Max-Age=0/i.test(c))).toBe(true);
+  });
+});
+
+// A "become" session lasts one hour from its sign-in. create-session caps the cookie it mints, but a cookie or ID token that
+// outlives that (a refresh token mints new ID tokens, and an ID token is accepted as a bearer token) must not keep working,
+// now that logging out of the session no longer revokes the account's tokens.
+describe("an admin 'become' session on an ordinary authenticated route", () => {
+  it("is served within its first hour", async () => {
+    const seeded = await seedWorkspace();
+    await sessionOf(seeded, {}, { impersonatedBy: "admin-internal-id", auth_time: NOW_S - 1800 });
+    expect((await call(workspaceRoute, "cookie")).statusCode).toBe(200);
+  });
+
+  it("is refused with 401 once its hour is over, whatever the token's own expiry", async () => {
+    const seeded = await seedWorkspace();
+    await sessionOf(seeded, {}, { impersonatedBy: "admin-internal-id", auth_time: NOW_S - 3700 });
+    const res = await call(workspaceRoute, "cookie");
+    expect(res.statusCode).toBe(401);
+    expect(JSON.stringify(res.body ?? "")).not.toContain(seeded.workspace.id);
+  });
+
+  it("is refused when auth_time is missing, as create-session does", async () => {
+    const seeded = await seedWorkspace();
+    await sessionOf(seeded, {}, { impersonatedBy: "admin-internal-id", auth_time: undefined });
+    expect((await call(workspaceRoute, "cookie")).statusCode).toBe(401);
+  });
+
+  it("does not limit an ordinary session of the same account", async () => {
+    const seeded = await seedWorkspace();
+    await sessionOf(seeded, {}, { auth_time: NOW_S - 86400 });
+    expect((await call(workspaceRoute, "cookie")).statusCode).toBe(200);
   });
 });

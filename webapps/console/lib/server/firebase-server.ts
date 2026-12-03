@@ -8,6 +8,7 @@ import { getServerLog } from "./log";
 import { getServerEnv } from "./serverEnv";
 import { getRequestHost } from "./origin";
 import { serialize } from "cookie";
+import { impersonationState } from "../shared/impersonation";
 
 const log = getServerLog("firebase-server");
 
@@ -294,6 +295,15 @@ export async function getFirebaseUser(req: NextApiRequest): Promise<SessionUser 
   const rejection = sessionRejection(decodedIdToken, user);
   if (rejection) {
     log.atWarn().log(`Rejecting ${rejection} Firebase session of ${decodedIdToken.uid} (${authLogContext(req)})`);
+    return undefined;
+  }
+
+  // An admin "become" session lasts one hour from its sign-in. create-session caps the cookie it mints, but a cookie or an
+  // ID token that outlives that hour (a refresh token keeps minting ID tokens) is refused here on every request. Logging out
+  // of such a session does not revoke the account's tokens, because that would sign the customer out everywhere.
+  const imp = impersonationState(decodedIdToken);
+  if (imp.impersonated && imp.expired) {
+    log.atWarn().log(`Rejecting expired impersonation session of ${decodedIdToken.uid} (${authLogContext(req)})`);
     return undefined;
   }
 
