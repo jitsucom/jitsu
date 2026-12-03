@@ -3,6 +3,7 @@ import { createHash, randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
 import { getUser, verifyAccessWithRole } from "../../lib/api";
 import { getUserPreferenceService } from "../../lib/server/user-preferences";
+import { adminServiceAccountEmail } from "../../lib/shared/admin-service-account";
 import notificationsRoute from "../../pages/api/user/notifications-settings";
 import keysRoute from "../../pages/api/user/keys";
 import propertiesRoute from "../../pages/api/user/properties";
@@ -169,6 +170,35 @@ describe("a limited key of a platform admin does not bypass the billing read-onl
     }
     const unrestricted = await bearerUser(await keyString(id));
     await expect(verifyAccessWithRole(unrestricted, admin.workspace.id, "editEntities")).resolves.toBeDefined();
+  });
+});
+
+describe("the billing read-only lock, for the principals that are not a limited key of an admin", () => {
+  // This is the reason the lock exists, and the member path is what the refactor into assertNotBillingLocked touched: an
+  // ordinary member who could edit is refused while the workspace is read-only, with the same answer for a key without limits.
+  it.each(["owner", "editor"] as const)(
+    "refuses an edit and a delete to a %s who is a member, and reads stay open",
+    async role => {
+      const { user, workspace } = await seedWorkspace({ role });
+      await deps().prisma.workspace.update({ where: { id: workspace.id }, data: { featuresEnabled: ["readonly"] } });
+      const unrestrictedKey = await bearerUser(await keyString(user.internalId));
+      for (const principal of [user, unrestrictedKey]) {
+        for (const permission of ["editEntities", "deleteEntities"] as const) {
+          await expect(verifyAccessWithRole(principal, workspace.id, permission)).rejects.toMatchObject({
+            status: 403,
+            responseObject: expect.objectContaining({ readonly: true, requiredPermission: permission }),
+          });
+        }
+        await expect(verifyAccessWithRole(principal, workspace.id, "readEntities")).resolves.toBeDefined();
+      }
+    }
+  );
+
+  it("lets the admin service account edit in a read-only workspace", async () => {
+    const { user, workspace } = await seedWorkspace({ member: false });
+    await deps().prisma.workspace.update({ where: { id: workspace.id }, data: { featuresEnabled: ["readonly"] } });
+    const svc = { ...user, internalId: adminServiceAccountEmail, loginProvider: "admin/token" };
+    await expect(verifyAccessWithRole(svc, workspace.id, "editEntities")).resolves.toBeDefined();
   });
 });
 
