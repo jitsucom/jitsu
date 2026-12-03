@@ -77,7 +77,7 @@ Override these variables via environment variables or by creating a `.env.local`
 | `BULKER_TOKEN` | `dev-auth-key` | Bulker service authentication token |
 | `CONSOLE_TOKEN` | `dev-auth-key` | Console service authentication token |
 | `SYNCCTL_TOKEN` | `dev-auth-key` | Syncctl service authentication token |
-| `AUTH_TRUST_X_REAL_IP` | `false` | Which address the anonymous login and MCP rate limits charge. `false` uses the address of the connection (the console port is published on every interface here). Set `true` only when every request reaches the console through a proxy that sets `X-Real-IP`; see `webapps/console/docs/auth-rate-limits.md` |
+| `AUTH_TRUST_X_REAL_IP` | `false` | Which address the anonymous login and MCP rate limits charge. `false` uses the address of the connection (the console port is published on every interface here). Set `true` only when every request reaches the console through a proxy that sets `X-Real-IP`, in the shell or in the `.env` file next to `docker-compose.yml`: `.env.local` does not work for this one, because the value is interpolated into `environment:`, which wins over `env_file`; see `webapps/console/docs/auth-rate-limits.md` |
 
 ### Optional Features
 
