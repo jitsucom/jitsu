@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 // The opt-in is easy to forget, and nothing noticed when it was: `user/cli-key` stored a CLI key on every GET with no flag.
 //
 // This reads the source of every route under pages/api and fails for a GET spec whose handler writes to the database (a Prisma
-// create, update, upsert or delete, or a raw execute) without either flag. It cannot see a write hidden inside a helper function,
+// create, update, upsert or delete, a raw execute, or a raw query whose SQL writes) without either flag. It cannot see a write hidden inside a helper function,
 // and it does not see the raw `export default handler` files that never run the API wrapper. It is a net for the common case,
 // not a proof.
 //
@@ -15,7 +15,10 @@ import { describe, expect, it } from "vitest";
 // listed in INCIDENTAL_WRITES below, with the reason. An entry that stops being needed fails the test too, so the list cannot rot.
 
 const WRITE_CALL = /\.(create|createMany|update|updateMany|upsert|delete|deleteMany)$/;
-const RAW_CALL = /\.\$(executeRaw|executeRawUnsafe|queryRaw|queryRawUnsafe)$/;
+// `$executeRaw` runs a statement for its effect. `$queryRaw` returns rows, which is a read unless the SQL itself writes.
+const EXECUTE_RAW = /\.\$executeRaw(Unsafe)?$/;
+const QUERY_RAW = /\.\$queryRaw(Unsafe)?$/;
+const WRITING_SQL = /\b(insert|update|delete|merge|truncate|alter|create|drop)\b/i;
 
 export type GetSpec = { style: "Api" | "createRoute"; flagged: boolean; writes: string[] };
 
@@ -32,9 +35,19 @@ function flaggedBy(spec: ts.ObjectLiteralExpression): boolean {
 function writesIn(node: ts.Node, sf: ts.SourceFile): string[] {
   const found: string[] = [];
   const visit = (n: ts.Node) => {
-    if (ts.isCallExpression(n)) {
-      const callee = n.expression.getText(sf).replace(/\s+/g, "");
-      if (WRITE_CALL.test(callee) || RAW_CALL.test(callee)) {
+    // Prisma's raw SQL is written both as a call, `$executeRawUnsafe("...")`, and as a tagged template, $executeRaw`...`
+    const sql = ts.isTaggedTemplateExpression(n) ? n.template : ts.isCallExpression(n) ? n.arguments[0] : undefined;
+    const callee = ts.isTaggedTemplateExpression(n)
+      ? n.tag.getText(sf).replace(/\s+/g, "")
+      : ts.isCallExpression(n)
+      ? n.expression.getText(sf).replace(/\s+/g, "")
+      : undefined;
+    if (callee !== undefined) {
+      if (
+        (ts.isCallExpression(n) && WRITE_CALL.test(callee)) ||
+        EXECUTE_RAW.test(callee) ||
+        (QUERY_RAW.test(callee) && sql !== undefined && WRITING_SQL.test(sql.getText(sf)))
+      ) {
         found.push(callee.slice(-60));
       }
     }
@@ -114,6 +127,20 @@ describe("the analysis of a route file", () => {
   it("reports a raw write too", () => {
     const src = `export default createRoute().GET({ auth: true }).handler(async () => { await db.prisma().$executeRawUnsafe("delete from t"); }).toNextApiHandler();`;
     expect(violationsOf(getSpecsOf(src, "c.ts"))).toHaveLength(1);
+  });
+
+  // Prisma's tagged-template form (`$executeRaw`...``) is a tagged template expression, not a call; the console uses it
+  it("reports a raw write written as a tagged template, and tells a read from a write for $queryRaw", () => {
+    const builder = (body: string) =>
+      `export default createRoute().GET({ auth: true }).handler(async () => { ${body} }).toNextApiHandler();`;
+    const executeTagged = builder("await db.prisma().$executeRaw`update t set a = 1 where id = ${id}`;");
+    const queryWrite = builder("return db.prisma().$queryRaw`insert into t (a) values (${a}) returning id`;");
+    const queryRead = builder('return db.prisma().$queryRaw`select max("updatedAt") from t where id = ${id}`;');
+    const queryReadCall = builder('return db.prisma().$queryRawUnsafe("select 1");');
+    expect(violationsOf(getSpecsOf(executeTagged, "i.ts"))).toHaveLength(1);
+    expect(violationsOf(getSpecsOf(queryWrite, "j.ts"))).toHaveLength(1);
+    expect(violationsOf(getSpecsOf(queryRead, "k.ts"))).toHaveLength(0);
+    expect(violationsOf(getSpecsOf(queryReadCall, "l.ts"))).toHaveLength(0);
   });
 
   it("accepts a GET that carries either flag, and one that only reads", () => {
