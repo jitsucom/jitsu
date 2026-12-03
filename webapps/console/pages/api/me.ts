@@ -85,7 +85,12 @@ async function getLastWorkspace(user: SessionUser) {
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   const [hostname] = getRequestHost(req).split(":");
   handleCors(hostname, req.headers.origin, res);
-  const user = await getUser(res, req);
+  // Callers are other apps that only read "signed in or not". A failed Firebase lookup is answered the way it was before the
+  // revocation check moved out of the SDK: not signed in, instead of an unhandled 500. The failure is logged.
+  const user = await getUser(res, req).catch(err => {
+    log.atWarn().withCause(err).log("Could not resolve the session user, answering not signed in");
+    return undefined;
+  });
   if (!user) {
     res.send({ auth: false });
   } else {

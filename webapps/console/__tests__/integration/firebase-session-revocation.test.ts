@@ -109,6 +109,17 @@ describe("a Firebase session on an ordinary authenticated route", () => {
     expect(res.body).toEqual({ auth: false });
   });
 
+  // At the merge base /api/me passed the revocation flag to the SDK, which swallowed a failed lookup and answered "not signed in".
+  // Callers of this endpoint are other apps, so it keeps answering that way instead of throwing an unhandled 500.
+  it("answers /api/me with 'not signed in' when the Firebase lookup fails for another reason", async () => {
+    const seeded = await seedWorkspace();
+    await sessionOf(seeded, {});
+    fb.getUser.mockRejectedValue(Object.assign(new Error("backend unavailable"), { code: "auth/internal-error" }));
+    const res = await call(meRoute, "cookie");
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ auth: false });
+  });
+
   it("is refused with 401 once the account is disabled", async () => {
     const seeded = await seedWorkspace();
     await sessionOf(seeded, { disabled: true });
