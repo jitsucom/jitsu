@@ -27,6 +27,13 @@ every attempt in its own `token` bucket, and `/api/mcp/[transport]` counts only 
 authentications (`auth-failed-mcp`), so valid tool calls are never counted. A deployment
 pinned read-only (`JITSU_CONSOLE_READ_ONLY=true`, or an active maintenance window) skips
 both: a canary that shares the production database neither limits nor writes counters.
+This also holds for the production console during any maintenance window, not only on a
+canary: both MCP limits are off until it ends.
+
+A request holds a place in the failed-authentication budget while its credentials are being
+checked, so requests in flight at the same moment count against the limit. An address
+that is near its limit can have a valid call refused by its own concurrent requests; it
+recovers as they finish. The count of requests in flight is kept per console process.
 
 Configure `AUTH_ATTEMPT_RATE_LIMIT` (lookup/login) and `AUTH_SESSION_RATE_LIMIT`
 as positive integers. The existing `MINUTE_RATE_LIMIT_ENABLED=false` switch also

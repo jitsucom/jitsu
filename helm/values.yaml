@@ -60,6 +60,9 @@ env:
     ENABLE_CREDENTIALS_LOGIN: true
     SEED_USER_EMAIL: admin@example.com
     SEED_USER_PASSWORD: changeme
+    # Which address the anonymous login and MCP rate limits charge: the console trusts X-Real-IP by default. Set "false" when
+    # the console is reached without an ingress that overwrites X-Real-IP; see webapps/console/docs/auth-rate-limits.md
+    # AUTH_TRUST_X_REAL_IP: "false"
     JITSU_PUBLIC_URL: "http://localhost:3000"
     JWT_SECRET: "dev-jwt-secret-change-in-production"
     SYNCS_ENABLED: true
