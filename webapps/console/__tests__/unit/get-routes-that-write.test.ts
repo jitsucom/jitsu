@@ -11,8 +11,9 @@ import { describe, expect, it } from "vitest";
 // and it does not see the raw `export default handler` files that never run the API wrapper. It is a net for the common case,
 // not a proof.
 //
-// SQL is read as text: only the literal parts of a template count (a `${...}` is a bound value), and a raw query whose SQL is not
-// a readable literal is flagged, because it cannot be told from a write. That is where the scanner stops: it does not follow
+// SQL is read as text. In a tagged template (`$queryRaw`, `$executeRaw`, `Prisma.sql`) only the literal parts count, because a `${...}`
+// is a bound value. A raw query given as a call argument is read when it is a string, a template without a `${...}` (Prisma inserts
+// that as text) or a `Prisma.sql` fragment; anything else cannot be told from a write, so it is flagged. That is where the scanner stops: it does not follow
 // variables or helpers, and it is not meant to grow into a SQL parser.
 //
 // A GET that writes only incidentally to its own read (a row created on a user's first visit) is
@@ -24,6 +25,7 @@ const EXECUTE_RAW = /\.\$executeRaw(Unsafe)?$/;
 const QUERY_RAW = /\.\$queryRaw(Unsafe)?$/;
 // `Prisma.sql`...`` builds a fragment that is passed to a raw query
 const SQL_FRAGMENT = /(^|\.)sql$/;
+const PRISMA_RAW = /(^|\.)Prisma\.raw$/;
 const WRITING_SQL = /\b(insert|update|delete|merge|truncate|alter|create|drop)\b/i;
 
 export type GetSpec = { style: "Api" | "createRoute"; flagged: boolean; writes: string[] };
@@ -38,19 +40,28 @@ function flaggedBy(spec: ts.ObjectLiteralExpression): boolean {
   );
 }
 
+/** The literal text of a template, without its `${...}` parts. */
+function literalTextOf(template: ts.TemplateLiteral): string {
+  return ts.isNoSubstitutionTemplateLiteral(template)
+    ? template.text
+    : template.head.text + template.templateSpans.map(span => ` ${span.literal.text}`).join("");
+}
+
 /**
- * The SQL text of a raw query, without its `${...}` parts (those are bound values, not SQL). undefined when the SQL is not a
- * literal the scanner can read: a variable, a concatenation, a call.
+ * The SQL of a raw query given as a call argument, or undefined when the scanner cannot read it: a variable, a concatenation, a
+ * call, or a plain template with a `${...}` in it (which Prisma inserts as text, so it can be any statement). A string, a template
+ * without a substitution and a `Prisma.sql` fragment are read.
  */
-function sqlTextOf(node: ts.Node | undefined): string | undefined {
+function sqlTextOf(node: ts.Node | undefined, sf: ts.SourceFile): string | undefined {
   if (node === undefined) {
     return undefined;
   }
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
     return node.text;
   }
-  if (ts.isTemplateExpression(node)) {
-    return node.head.text + node.templateSpans.map(span => ` ${span.literal.text}`).join("");
+  if (ts.isTaggedTemplateExpression(node) && SQL_FRAGMENT.test(node.tag.getText(sf))) {
+    // a fragment binds its `${...}` as values
+    return literalTextOf(node.template);
   }
   return undefined;
 }
@@ -58,20 +69,23 @@ function sqlTextOf(node: ts.Node | undefined): string | undefined {
 function writesIn(node: ts.Node, sf: ts.SourceFile): string[] {
   const found: string[] = [];
   const visit = (n: ts.Node) => {
-    // Prisma's raw SQL is written both as a call, `$executeRawUnsafe("...")`, and as a tagged template, $executeRaw`...`
+    // Prisma's raw SQL is written both as a call, `$executeRawUnsafe("...")`, and as a tagged template, $executeRaw`...`.
+    // In a tagged template the `${...}` parts are bound values, not SQL.
     const tagged = ts.isTaggedTemplateExpression(n);
     const call = ts.isCallExpression(n);
     if (tagged || call) {
       const callee = (tagged ? n.tag : n.expression).getText(sf).replace(/\s+/g, "");
-      const sqlNode = tagged ? n.template : call ? n.arguments[0] : undefined;
-      const sql = sqlTextOf(sqlNode);
+      const sql = tagged ? literalTextOf(n.template) : sqlTextOf(n.arguments[0], sf);
       const writes =
         (call && WRITE_CALL.test(callee)) ||
         EXECUTE_RAW.test(callee) ||
         // a raw query is a read unless its SQL writes; SQL that cannot be read cannot be told from a write
         (QUERY_RAW.test(callee) && (sql === undefined || WRITING_SQL.test(sql))) ||
         // a composed fragment, passed to a raw query: judged on its own text
-        (tagged && SQL_FRAGMENT.test(callee) && WRITING_SQL.test(sql ?? ""));
+        (tagged && SQL_FRAGMENT.test(callee) && WRITING_SQL.test(sql ?? "")) ||
+        // Prisma.raw(...) inserts its argument as SQL; judged only when the argument is a literal, since it is a piece of a query
+        // whose own text is read (an ORDER BY direction passed as a variable is common and harmless)
+        (call && PRISMA_RAW.test(callee) && WRITING_SQL.test(sqlTextOf(n.arguments[0], sf) ?? ""));
       if (writes) {
         found.push(callee.slice(-60));
       }
@@ -194,6 +208,33 @@ describe("the analysis of a route file", () => {
     expect(violationsOf(getSpecsOf(boundVar, "q.ts"))).toHaveLength(0);
     expect(violationsOf(getSpecsOf(writeFragment, "r.ts"))).toHaveLength(1);
     expect(violationsOf(getSpecsOf(readFragment, "s.ts"))).toHaveLength(0);
+  });
+
+  // `${...}` is a bound value in a tagged `$queryRaw`/`$executeRaw`, but text inserted into the SQL in a plain template passed to
+  // `$queryRawUnsafe` and in `Prisma.raw(...)`
+  it("reads interpolation as SQL where Prisma inserts it as text, and as a value where it binds it", () => {
+    const builder = (body: string) =>
+      `export default createRoute().GET({ auth: true }).handler(async () => { ${body} }).toNextApiHandler();`;
+    const plainTemplate = builder("return db.prisma().$queryRawUnsafe(`${statement} where id = 1`);");
+    const rawFragment = builder('return db.prisma().$queryRaw`${Prisma.raw("delete from t")}`;');
+    const rawDirection = builder(
+      "return db.prisma().$queryRaw`select id from t order by id ${Prisma.raw(direction)}`;"
+    );
+    const literalTemplate = builder("return db.prisma().$queryRawUnsafe(`select 1`);");
+    expect(violationsOf(getSpecsOf(plainTemplate, "t.ts"))).toHaveLength(1);
+    expect(violationsOf(getSpecsOf(rawFragment, "u.ts"))).toHaveLength(1);
+    // a raw fragment that is not a literal is not judged: it is a piece of a query whose own text is read
+    expect(violationsOf(getSpecsOf(rawDirection, "v.ts"))).toHaveLength(0);
+    expect(violationsOf(getSpecsOf(literalTemplate, "w.ts"))).toHaveLength(0);
+  });
+
+  it("reads a Prisma.sql fragment passed straight to a raw query", () => {
+    const builder = (body: string) =>
+      `export default createRoute().GET({ auth: true }).handler(async () => { ${body} }).toNextApiHandler();`;
+    const readFragment = builder("return db.prisma().$queryRaw(Prisma.sql`select 1 where id = ${id}`);");
+    const writeFragment = builder("return db.prisma().$queryRaw(Prisma.sql`update t set a = ${a} returning id`);");
+    expect(violationsOf(getSpecsOf(readFragment, "x.ts"))).toHaveLength(0);
+    expect(violationsOf(getSpecsOf(writeFragment, "y.ts"))).toHaveLength(1);
   });
 
   it("accepts a GET that carries either flag, and one that only reads", () => {
