@@ -45,11 +45,16 @@ export const api: Api = {
       // account, even if the client-side gate was bypassed.
       // JITSU-297: a token that was revoked at sign-out, or of a disabled account, must not mint a new 5-day session. The
       // browser gets a 401 with a code it recognizes, so that it signs out and shows the sign-in page, not an error screen.
+      // A deleted account is the same case: the revocation check looks the account up, and getFirebaseUser treats it as signed out.
       const decodedIdToken = await firebase()
         .auth()
         .verifyIdToken(idToken, true)
         .catch((e: any) => {
-          if (e?.code === "auth/id-token-revoked" || e?.code === "auth/user-disabled") {
+          if (
+            e?.code === "auth/id-token-revoked" ||
+            e?.code === "auth/user-disabled" ||
+            e?.code === "auth/user-not-found"
+          ) {
             throw new ApiError("The Firebase session was revoked, sign in again", {
               status: 401,
               responseObject: { code: SESSION_REVOKED },

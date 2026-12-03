@@ -64,6 +64,21 @@ describe("create-session", () => {
     expect(createSessionCookie).not.toHaveBeenCalled();
   });
 
+  // The revocation check looks the account up. For an account that was deleted, the browser must end up on the sign-in page,
+  // as it does for a disabled one, and not on an error screen: getFirebaseUser treats the same case as signed out.
+  it("answers 401 with the same code for an account that was deleted", async () => {
+    verifyIdToken.mockRejectedValue(
+      Object.assign(new Error("There is no user record corresponding to the provided identifier."), {
+        code: "auth/user-not-found",
+      })
+    );
+    const r = await createSession();
+    expect(r.error?.status).toBe(401);
+    expect(r.error?.responseObject).toEqual({ code: "session_revoked" });
+    expect(createSessionCookie).not.toHaveBeenCalled();
+    expect(r.setCookie).toBeUndefined();
+  });
+
   it("lets any other verification failure through unchanged", async () => {
     verifyIdToken.mockRejectedValue(
       Object.assign(new Error("Firebase ID token has expired."), { code: "auth/id-token-expired" })
