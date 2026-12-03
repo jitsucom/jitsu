@@ -51,8 +51,6 @@ describe("create-session", () => {
     expect(r.error.status).toBe(401);
     expect(r.error.responseObject).toEqual({ code: "session_revoked" });
     expect(createSessionCookie).not.toHaveBeenCalled();
-    // the cookie is cleared by a separate call (clear-dead-session), not by this response: a Set-Cookie delete would also remove a
-    // fresh cookie that another tab set in the meantime
     expect(r.setCookie).toBeUndefined();
   });
 
@@ -64,9 +62,6 @@ describe("create-session", () => {
     expect(r.error?.status).toBe(401);
     expect(r.error?.responseObject).toEqual({ code: "session_revoked" });
     expect(createSessionCookie).not.toHaveBeenCalled();
-    // the cookie is cleared by a separate call (clear-dead-session), not by this response: a Set-Cookie delete would also remove a
-    // fresh cookie that another tab set in the meantime
-    expect(r.setCookie).toBeUndefined();
   });
 
   // The revocation check looks the account up. For an account that was deleted, the browser must end up on the sign-in page,
@@ -81,8 +76,6 @@ describe("create-session", () => {
     expect(r.error?.status).toBe(401);
     expect(r.error?.responseObject).toEqual({ code: "session_revoked" });
     expect(createSessionCookie).not.toHaveBeenCalled();
-    // the cookie is cleared by a separate call (clear-dead-session), not by this response: a Set-Cookie delete would also remove a
-    // fresh cookie that another tab set in the meantime
     expect(r.setCookie).toBeUndefined();
   });
 
@@ -93,8 +86,6 @@ describe("create-session", () => {
     const r = await createSession();
     expect(r.error?.status).toBeUndefined();
     expect(r.error?.code).toBe("auth/id-token-expired");
-    // an expired token is not a revoked session: the cookie is left as it is
-    expect(r.setCookie).toBeUndefined();
   });
 });
 

@@ -148,29 +148,6 @@ export function clearLegacyHostAuthCookie(req: NextApiRequest, opts: { secure: b
   });
 }
 
-/**
- * Set-Cookie values that remove this browser's auth cookie. Name, path and domain must all match create-session, or the real
- * cookie won't be cleared. When AUTH_COOKIE_DOMAIN is set it also removes a legacy host-scoped copy (see
- * clearLegacyHostAuthCookie), which the parent-domain clear misses.
- */
-export function clearAuthCookieHeaders(req: NextApiRequest, opts: { secure: boolean }): string[] {
-  const domain = getAuthCookieDomain(req);
-  const headers = [
-    serialize(firebaseAuthCookieName, "", {
-      maxAge: 0,
-      httpOnly: true,
-      secure: opts.secure,
-      path: "/",
-      ...(domain ? { domain } : {}),
-    }),
-  ];
-  const legacyClear = clearLegacyHostAuthCookie(req, opts);
-  if (legacyClear) {
-    headers.push(legacyClear);
-  }
-  return headers;
-}
-
 export type FirebaseToken = { idToken: string; cookieToken?: never } | { idToken?: never; cookieToken: string };
 
 export function getFirebaseToken(req: NextApiRequest): FirebaseToken | undefined {

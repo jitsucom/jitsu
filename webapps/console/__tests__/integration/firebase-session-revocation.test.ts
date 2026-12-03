@@ -20,7 +20,6 @@ vi.mock("firebase-admin", () => ({
 import workspaceRoute from "../../pages/api/workspace/index";
 import meRoute from "../../pages/api/me";
 import revokeSessionRoute from "../../pages/api/fb-auth/revoke-session";
-import { api as clearDeadSessionApi } from "../../pages/api/fb-auth/clear-dead-session";
 
 const NOW_S = Math.floor(Date.now() / 1000);
 const iso = (seconds: number) => new Date(seconds * 1000).toUTCString();
@@ -214,63 +213,5 @@ describe("an admin 'become' session on an ordinary authenticated route", () => {
     const seeded = await seedWorkspace();
     await sessionOf(seeded, {}, { auth_time: NOW_S - 86400 });
     expect((await call(workspaceRoute, "cookie")).statusCode).toBe(200);
-  });
-});
-
-// After a session was rejected as revoked, the browser signs out locally and asks this route to clear its auth cookie, which
-// script cannot reach (httpOnly). A Set-Cookie delete cannot be made conditional, so the decision is made here, on the cookie
-// this very request carries: a cookie that is still good (another tab has just signed in and set a fresh one) is left alone.
-async function clearDeadSession(cookie: string | undefined) {
-  const headers: Record<string, any> = {};
-  const res: any = { setHeader: (k: string, v: any) => (headers[k] = v) };
-  const req: any = {
-    method: "POST",
-    headers: { host: "console.example.com" },
-    query: {},
-    cookies: cookie ? { "jitsu-auth": cookie } : {},
-    socket: {},
-  };
-  const out = await (clearDeadSessionApi.POST as any).handle({ req, res, body: undefined });
-  return { out, setCookie: headers["Set-Cookie"] as string | string[] | undefined };
-}
-
-describe("clearing the auth cookie of a session that was rejected", () => {
-  it("clears a cookie whose session was revoked", async () => {
-    const seeded = await seedWorkspace();
-    await sessionOf(seeded, { tokensValidAfterTime: iso(NOW_S - 600) });
-    const r = await clearDeadSession("cookie");
-    expect(r.out).toEqual({ cleared: true });
-    const cookies = ([] as string[]).concat(r.setCookie ?? []);
-    expect(cookies.some(c => c.startsWith("jitsu-auth=;") && /Max-Age=0/i.test(c))).toBe(true);
-  });
-
-  it("clears a cookie of a deleted account", async () => {
-    const seeded = await seedWorkspace();
-    await sessionOf(seeded, {});
-    fb.getUser.mockRejectedValue(Object.assign(new Error("There is no user record"), { code: "auth/user-not-found" }));
-    expect((await clearDeadSession("cookie")).out).toEqual({ cleared: true });
-  });
-
-  it("leaves a cookie that is still good alone, as when another tab signed in meanwhile", async () => {
-    const seeded = await seedWorkspace();
-    await sessionOf(seeded, { tokensValidAfterTime: iso(NOW_S - 7200) });
-    const r = await clearDeadSession("cookie");
-    expect(r.out).toEqual({ cleared: false });
-    expect(r.setCookie).toBeUndefined();
-  });
-
-  it("leaves the cookie alone when it cannot tell, as with a failed Firebase lookup", async () => {
-    const seeded = await seedWorkspace();
-    await sessionOf(seeded, {});
-    fb.getUser.mockRejectedValue(Object.assign(new Error("timeout"), { code: "app/network-timeout" }));
-    const r = await clearDeadSession("cookie");
-    expect(r.out).toEqual({ cleared: false });
-    expect(r.setCookie).toBeUndefined();
-  });
-
-  it("does nothing when the request carries no cookie", async () => {
-    const r = await clearDeadSession(undefined);
-    expect(r.out).toEqual({ cleared: false });
-    expect(r.setCookie).toBeUndefined();
   });
 });
