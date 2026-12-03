@@ -6,6 +6,12 @@ import tokenRoute from "../../pages/api/mcp/oauth/token";
 import mcpRoute from "../../pages/api/mcp/[transport]";
 import { getRateLimiter } from "../../lib/server/rate-limit";
 import { beginAuthAttempt, withAuthRateLimit } from "../../lib/server/rate-limit/auth";
+import { parseErrorResponse } from "@modelcontextprotocol/sdk/client/auth.js";
+import {
+  ServerError,
+  TemporarilyUnavailableError,
+  TooManyRequestsError,
+} from "@modelcontextprotocol/sdk/server/auth/errors.js";
 
 // Failed attempts at the OAuth token endpoint and at the MCP endpoint were not counted anywhere: the limiter ran only after
 // authentication, or not at all. These tests call the real route handlers over a real database.
@@ -117,9 +123,42 @@ describe("POST /api/mcp/oauth/token", () => {
     }
     expect(statuses).toEqual([401, 401, 401, 429, 429, 429]);
     expect(Number(blocked.headers["Retry-After"])).toBeGreaterThan(0);
-    expect(blocked.body.error).toBe("rate_limit_exceeded");
+    // an OAuth error code, not the console's sign-in code: see the test below
+    expect(blocked.body.error).toBe("too_many_requests");
+    expect(blocked.body.error_description).toEqual(expect.any(String));
     // another address has its own budget
     expect((await call(tokenRoute, badToken("198.51.100.11"))).statusCode).toBe(401);
+  });
+
+  // An OAuth client parses the body of a failed token request into an error class. An unknown code becomes a ServerError, which
+  // the MCP SDK swallows during a refresh and then starts a new browser authorization: a throttled client would be pushed into
+  // a new login instead of backing off. A known code is re-thrown, so the client can wait.
+  it("answers the 429 with an OAuth error code the MCP SDK acts on, so a throttled refresh backs off", async () => {
+    vi.stubEnv("MINUTE_RATE_LIMIT_ENABLED", "true");
+    vi.stubEnv("AUTH_ATTEMPT_RATE_LIMIT", "2");
+    let blocked: any;
+    for (let i = 0; i < 3; i++) blocked = await call(tokenRoute, badToken("198.51.100.50"));
+    expect(blocked.statusCode).toBe(429);
+    const parsed = await parseErrorResponse(JSON.stringify(blocked.body));
+    expect(parsed).toBeInstanceOf(TooManyRequestsError);
+    // control: what the SDK makes of the code this endpoint used to send, which is the case it swallows
+    const before = await parseErrorResponse(JSON.stringify({ error: "rate_limit_exceeded", message: "x" }));
+    expect(before).toBeInstanceOf(ServerError);
+    expect(before).not.toBeInstanceOf(TooManyRequestsError);
+  });
+
+  it("answers 503 with an OAuth error code when the counters cannot be read, so a client waits instead of signing in again", async () => {
+    vi.stubEnv("MINUTE_RATE_LIMIT_ENABLED", "true");
+    await deps().prisma.$executeRawUnsafe('ALTER TABLE newjitsu."RateLimitCounter" RENAME TO "RateLimitCounterHidden"');
+    try {
+      const res = await call(tokenRoute, badToken("198.51.100.54"));
+      expect(res.statusCode).toBe(503);
+      expect(await parseErrorResponse(JSON.stringify(res.body))).toBeInstanceOf(TemporarilyUnavailableError);
+    } finally {
+      await deps().prisma.$executeRawUnsafe(
+        'ALTER TABLE newjitsu."RateLimitCounterHidden" RENAME TO "RateLimitCounter"'
+      );
+    }
   });
 
   it("charges the address the request comes from when X-Real-IP is not trusted", async () => {
@@ -194,16 +233,68 @@ describe("the MCP endpoint", () => {
     expect((await call(tokenRoute, badToken("fe80::1%eth0"))).statusCode).toBe(401);
   });
 
-  it("counts a request without a token, and a malformed one, as failed attempts too", async () => {
+  // A request without a token in the `tokenId:secret` shape looks nothing up and guesses nothing. It is the first step of MCP
+  // OAuth discovery: the 401 with the pointer to the OAuth metadata is what tells a client where to authenticate, so an address
+  // must get it however much it has used up, and it must not use up the budget of the requests that follow.
+  it("answers a request without a usable token with 401 and neither counts nor refuses it", async () => {
     vi.stubEnv("MINUTE_RATE_LIMIT_ENABLED", "true");
     vi.stubEnv("AUTH_ATTEMPT_RATE_LIMIT", "2");
     const ip = "198.51.100.22";
-    const statuses: number[] = [];
-    for (const authorization of [undefined, "Bearer malformed", undefined, undefined]) {
+    const unusable = [undefined, "Bearer", "Bearer malformed", "Bearer :secret", "Bearer id:", "Basic dXNlcjpwYXNz"];
+    for (const authorization of [...unusable, ...unusable]) {
       const req = request(ip, { headers: { "x-real-ip": ip, ...(authorization ? { authorization } : {}) } });
-      statuses.push((await call(mcpRoute, req)).statusCode);
+      const res = await call(mcpRoute, req);
+      expect(res.statusCode, String(authorization)).toBe(401);
+      expect(res.headers["WWW-Authenticate"], String(authorization)).toContain("resource_metadata");
     }
-    expect(statuses).toEqual([401, 401, 429, 429]);
+    // none of them was counted: the budget of 2 is whole, and a token-shaped failure is still the first
+    expect((await call(mcpRoute, badBearer(ip))).statusCode).toBe(401);
+    expect((await call(mcpRoute, badBearer(ip))).statusCode).toBe(401);
+    expect((await call(mcpRoute, badBearer(ip))).statusCode).toBe(429);
+    // the address is spent, and the discovery request is still answered with the pointer, not refused
+    const spent = await call(mcpRoute, request(ip, { headers: { "x-real-ip": ip } }));
+    expect(spent.statusCode).toBe(401);
+    expect(spent.headers["WWW-Authenticate"]).toContain("resource_metadata");
+  });
+
+  // What the budget still does to a valid token from an address that has used it up with token-shaped failures. Pinned as it is,
+  // not as it should be: whether such a request should be admitted is an open decision.
+  it("refuses even a valid token from an address that used its budget up on token-shaped failures", async () => {
+    vi.stubEnv("MINUTE_RATE_LIMIT_ENABLED", "true");
+    vi.stubEnv("AUTH_ATTEMPT_RATE_LIMIT", "2");
+    const ip = "198.51.100.51";
+    const bearer = await seedApiKey("validsecret-295-spent");
+    expect((await call(mcpRoute, badBearer(ip))).statusCode).toBe(401);
+    expect((await call(mcpRoute, badBearer(ip))).statusCode).toBe(401);
+    expect((await call(mcpRoute, badBearer(ip, `Bearer ${bearer}`))).statusCode).toBe(429);
+    // control: the same token from an address that has not used anything up authenticates
+    const fresh = await call(mcpRoute, badBearer("198.51.100.52", `Bearer ${bearer}`));
+    expect(fresh.statusCode).not.toBe(429);
+    expect(fresh.statusCode).not.toBe(401);
+  });
+
+  it("counts an expired access token as a failed attempt: a client gets the 401 that tells it to refresh", async () => {
+    vi.stubEnv("MINUTE_RATE_LIMIT_ENABLED", "true");
+    vi.stubEnv("AUTH_ATTEMPT_RATE_LIMIT", "2");
+    const ip = "198.51.100.53";
+    const { user } = await seedWorkspace();
+    const refresh = await deps().prisma.userApiToken.create({
+      data: { hint: "r***", hash: createHash("refresh-secret-295"), userId: user.internalId },
+    });
+    const access = await deps().prisma.oAuthAccessToken.create({
+      data: {
+        hash: createHash("access-secret-295"),
+        expiresAt: new Date(Date.now() - 60_000),
+        refreshTokenId: refresh.id,
+      },
+    });
+    const expired = badBearer(ip, `Bearer ${access.id}:access-secret-295`);
+    const first = await call(mcpRoute, expired);
+    expect(first.statusCode).toBe(401);
+    expect(first.body.error).toBe("expired_token");
+    expect((await call(mcpRoute, badBearer(ip, `Bearer ${access.id}:access-secret-295`))).statusCode).toBe(401);
+    // two expired tokens used the budget of 2 up: the next request is refused
+    expect((await call(mcpRoute, badBearer(ip, `Bearer ${access.id}:access-secret-295`))).statusCode).toBe(429);
   });
 
   it("does not count requests that authenticate, however many there are", async () => {

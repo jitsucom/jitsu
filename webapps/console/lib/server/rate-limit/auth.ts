@@ -58,6 +58,10 @@ type AuthLimit = {
   // A deployment pinned read-only can share its database with production, so it must not count anything in it: no limit and
   // no counter row, which would otherwise spend the budget of the same address in production.
   skipInReadOnly?: boolean;
+  // Answer in the vocabulary of OAuth (RFC 6749 and the MCP SDK's error classes) instead of the console's sign-in codes: an OAuth
+  // client acts on `error`, and an unknown code is read as a server error, which the MCP SDK swallows during a refresh before it
+  // starts a new browser authorization. A throttled client has to back off instead.
+  oauth?: boolean;
 };
 
 function rejectAuthRequest(
@@ -67,6 +71,12 @@ function rejectAuthRequest(
   status: 429 | 503,
   error: AuthRateLimitError
 ) {
+  if (spec.oauth) {
+    return res.status(status).json({
+      error: status === 429 ? "too_many_requests" : "temporarily_unavailable",
+      error_description: authRateLimitMessage(error),
+    });
+  }
   const body = { error, message: authRateLimitMessage(error) };
   if (!spec.nextAuth) return res.status(status).json(body);
 
@@ -129,6 +139,9 @@ function failedAttemptOpts(req: NextApiRequest): RateLimitOpts | undefined {
 // for. The map is per process: with several replicas each admits up to the budget on its own, which is still bounded.
 const checksInFlight = new Map<string, number>();
 
+/** An authentication check that is not limited and counts nothing: for a request that cannot be a guess. */
+export const noAuthAttempt: AuthAttempt = { recordFailure: async () => {}, release: () => {} };
+
 export type AuthAttempt = {
   /** The credentials were wrong: counts one failure for this address. A store error is logged, the 401 is sent already. */
   recordFailure(): Promise<void>;
@@ -142,7 +155,7 @@ export type AuthAttempt = {
  */
 export async function beginAuthAttempt(req: NextApiRequest, res: NextApiResponse): Promise<AuthAttempt | undefined> {
   const opts = failedAttemptOpts(req);
-  if (!opts) return { recordFailure: async () => {}, release: () => {} };
+  if (!opts) return noAuthAttempt;
   const pending = checksInFlight.get(opts.principal) ?? 0;
   res.setHeader("Cache-Control", "no-store");
   if (pending >= opts.limit) {

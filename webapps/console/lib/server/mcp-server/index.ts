@@ -8,7 +8,7 @@ import { db } from "../db";
 import { consoleKv, type FireAndForget, type KvStore } from "../kv";
 import { clickhouse } from "../clickhouse";
 import { getServerLog } from "../log";
-import { AuthChecker } from "./auth";
+import { AuthChecker, carriesTokenShape } from "./auth";
 import { OAuthHandlers } from "./oauth";
 import { registerTools } from "./tools";
 import { ConfigObjectsService } from "../config-objects-service";
@@ -17,7 +17,7 @@ import { SyncService } from "../sync-service";
 import { DebugService } from "../debug-service";
 import { ReportsService } from "../reports-service";
 import { AuditLogService } from "../audit-log-service";
-import { beginAuthAttempt } from "../rate-limit/auth";
+import { beginAuthAttempt, noAuthAttempt } from "../rate-limit/auth";
 
 const log = getServerLog("mcp-server");
 
@@ -91,8 +91,9 @@ export class McpServer {
   handleMcpRequest = async (req: NextApiRequest, res: NextApiResponse) => {
     // an address that keeps failing to authenticate is refused before its token is looked up, and every failure counts. The
     // place in the budget is held while the token is checked, so parallel requests cannot all get through before the first
-    // failure is counted
-    const attempt = await beginAuthAttempt(req, res);
+    // failure is counted. A request with no token in the `tokenId:secret` shape looks nothing up and guesses nothing: it is
+    // answered 401 (with the pointer to the OAuth metadata that discovery needs) and neither counts nor is refused
+    const attempt = carriesTokenShape(req) ? await beginAuthAttempt(req, res) : noAuthAttempt;
     if (!attempt) return;
     let authInfo;
     try {

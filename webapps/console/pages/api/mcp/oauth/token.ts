@@ -7,4 +7,5 @@ import { withAuthRateLimit } from "../../../../lib/server/rate-limit/auth";
 export default withAuthRateLimit((req: NextApiRequest, res: NextApiResponse) => mcpServer.handleToken(req, res), {
   bucket: "token",
   skipInReadOnly: true,
+  oauth: true,
 });
