@@ -6,6 +6,7 @@ import { deps, seedWorkspace } from "./support/harness";
 import { getUser } from "../../lib/api";
 import { SyncService } from "../../lib/server/sync-service";
 import notificationTest from "../../pages/api/[workspaceId]/notification-test";
+import discoverRoute from "../../pages/api/[workspaceId]/sources/discover";
 
 // JITSU-287 and JITSU-282: these paths called `verifyAccess`, which checks workspace membership (and the key's workspace)
 // but never the role. An analyst member, or a key limited to the analyst role, could reset or overwrite sync state,
@@ -257,6 +258,37 @@ describe.each(analyst)("$name", actor => {
     expect(hits).toContain("discover");
   });
 
+  // Before this change a cache miss started a discover job for anyone in the workspace, and the Saved State page of an analyst
+  // showed its state. Starting a job is not a read, so the miss now answers "no catalog" and the page shows the state without it.
+  it("is told there is no cached catalog, not refused, and no discover job starts", async () => {
+    const a = await actor.make();
+    const { service } = await seedSync(a.workspaceId);
+    const hits = fakeSyncctl();
+    expect(await sync().discoverStreams(a.user, a.workspaceId, { serviceId: service.id })).toMatchObject({
+      ok: false,
+      noCatalog: true,
+      error: expect.stringContaining("has not been loaded"),
+    });
+    // the same through the route, which answers 200 and must not drop the field
+    const key = a.bearer ?? (await keyForMember(a.user.internalId));
+    const res = await callRoute(
+      discoverRoute,
+      key,
+      undefined,
+      { workspaceId: a.workspaceId, serviceId: service.id },
+      "GET"
+    );
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ ok: false, noCatalog: true });
+    // asking for a fresh discover is still refused
+    for (const opts of [{ refresh: true }, { force: true }]) {
+      expect(await failure(sync().discoverStreams(a.user, a.workspaceId, { serviceId: service.id, ...opts }))).toBe(
+        403
+      );
+    }
+    expect(hits).not.toContain("discover");
+  });
+
   it("is refused by the Slack notification test, and no request leaves for the URL", async () => {
     const a = await actor.make();
     await seedSync(a.workspaceId);
@@ -296,6 +328,21 @@ describe("an editor", () => {
     expect(res.ok).toBe(true);
     expect(hits).toContain("read");
     expect(await stateRows(link.id)).toEqual([]);
+  });
+
+  it("is told there is no cached catalog in a workspace locked for billing, and no discover job starts", async () => {
+    const a = await editor.make();
+    const { service } = await seedSync(a.workspaceId);
+    await deps().prisma.workspace.update({ where: { id: a.workspaceId }, data: { featuresEnabled: ["readonly"] } });
+    const hits = fakeSyncctl();
+    expect(await sync().discoverStreams(a.user, a.workspaceId, { serviceId: service.id })).toMatchObject({
+      ok: false,
+      noCatalog: true,
+    });
+    expect(await failure(sync().discoverStreams(a.user, a.workspaceId, { serviceId: service.id, refresh: true }))).toBe(
+      403
+    );
+    expect(hits).not.toContain("discover");
   });
 
   it("can still cancel a running sync in a workspace locked for billing, but not change anything else", async () => {
@@ -338,7 +385,7 @@ async function keyForMember(userId: string) {
   return (await keyUser(userId, "editor")).bearer;
 }
 
-async function callRoute(handler: any, key: string, body: any, query: any) {
+async function callRoute(handler: any, key: string, body: any, query: any, method = "POST") {
   const res: any = {
     statusCode: 200,
     body: undefined as any,
@@ -363,9 +410,6 @@ async function callRoute(handler: any, key: string, body: any, query: any) {
     },
     end() {},
   };
-  await handler(
-    { method: "POST", headers: { authorization: `Bearer ${key}` }, query, body, cookies: {}, url: "/" },
-    res
-  );
+  await handler({ method, headers: { authorization: `Bearer ${key}` }, query, body, cookies: {}, url: "/" }, res);
   return res;
 }

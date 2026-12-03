@@ -532,7 +532,8 @@ export function registerTools(sdkServer: SdkMcpServer, deps: ToolDeps) {
         "Ask the connector of an existing service to list its available streams (the catalog used to configure " +
         "a sync). ASYNC: returns `{ ok: false, pending: true }` while running — call again (every few seconds) " +
         "until `ok: true` and `catalog` is set. refresh=true re-fetches an already-cached catalog; force=true " +
-        "ignores the cache entirely.",
+        "ignores the cache entirely. A caller who cannot start the job (analyst role, or a workspace locked for billing) gets " +
+        "`noCatalog: true` for a catalog that is not cached, and is refused refresh and force.",
       inputSchema: {
         workspaceId: z.string(),
         serviceId: z.string().describe("Service (source) id"),

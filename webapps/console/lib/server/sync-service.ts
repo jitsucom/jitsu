@@ -32,6 +32,10 @@ const LOGS_MAX_LIMIT = 5000;
 
 export type SyncOpResult = { ok: boolean; error?: string; pending?: boolean; [key: string]: any };
 
+/** The answer to a read of a catalog that is not cached, for a caller who cannot start the discover job. */
+export const NO_CATALOG_MESSAGE =
+  "The connector catalog has not been loaded yet. Loading it needs the editor role in a workspace that is not read-only.";
+
 // Shape of the per-sync "latest task" returned by latestSyncTasks and exposed by
 // POST /sources/tasks. Derived from the canonical task model and used to shape the
 // query result here AND as the route's response schema, so the two can't drift.
@@ -346,7 +350,18 @@ export class SyncService {
           return cached;
         }
       }
-      await verifyAccessWithRole(user, workspaceId, "editEntities");
+      try {
+        await verifyAccessWithRole(user, workspaceId, "editEntities");
+      } catch (e: any) {
+        // A plain read of a catalog that is not cached, by someone who cannot start the job (the analyst role, a key limited to
+        // it, or a workspace locked for billing): not an error. Before, a miss started the job for anyone in the workspace, and
+        // the Saved State page of an analyst showed its state; it now shows the state without the catalog. Asking for a fresh
+        // discover (refresh, force) stays refused.
+        if (e instanceof ApiError && e.status === 403 && !opts.refresh && !opts.force) {
+          return { ok: false, noCatalog: true, error: NO_CATALOG_MESSAGE };
+        }
+        throw e;
+      }
       const discoverQueryRes = await rpc(url + "/discover", {
         method: "POST",
         // Pass the source-config wrapper through unchanged. syncctl's

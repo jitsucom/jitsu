@@ -12,6 +12,7 @@ import { ConnectionTitle } from "../connections";
 import { feedbackError } from "../../../lib/ui";
 import { BackButton } from "../../../components/BackButton/BackButton";
 import { JitsuButton } from "../../../components/JitsuButton/JitsuButton";
+import { streamsFromSavedState } from "../../../lib/shared/saved-state-streams";
 
 function StateEditor() {
   const router = useRouter();
@@ -41,6 +42,8 @@ function StateEditor() {
   const [stateShown, setStateShown] = useState<Record<string, boolean>>({});
   const [stateSaving, setStateSaving] = useState<Record<string, boolean>>({});
   const [catalogError, setCatalogError] = useState<any>(undefined);
+  // set when the catalog is not cached and this user cannot start the job that loads it: the page shows the state without it
+  const [catalogMissing, setCatalogMissing] = useState<string | undefined>(undefined);
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [loadingState, setLoadingState] = useState(true);
 
@@ -109,7 +112,9 @@ function StateEditor() {
         if (cancelled) {
           return;
         }
-        if (typeof firstRes.error !== "undefined") {
+        if (firstRes.noCatalog) {
+          setCatalogMissing(firstRes.error || "The connector catalog has not been loaded yet.");
+        } else if (typeof firstRes.error !== "undefined") {
           setCatalogError(firstRes.error);
         } else if (firstRes.ok) {
           setCatalog(firstRes.catalog);
@@ -145,6 +150,9 @@ function StateEditor() {
     };
   }, [workspace.id, existingLink.fromId, refreshCatalog, catalog]);
 
+  // the catalog's streams, or (when this user cannot load it) the streams that have a saved state
+  const streams: any[] = catalog ? catalog.streams ?? [] : streamsFromSavedState(state);
+
   return (
     <div className="max-w-5xl grow">
       <div className="flex justify-between pb-0 mb-0 items-start">
@@ -163,125 +171,133 @@ function StateEditor() {
               longLoadingThresholdSeconds={4}
               longLoadingTitle={"It may take a little longer if it happens for the first time or catalog is too big."}
             />
-          ) : catalog ? (
-            (catalog.streams ?? []).map(stream => {
-              const name = stream.namespace ? `${stream.namespace}.${stream.name}` : stream.name;
-              const stateCode = (
-                <div
-                  className={`w-full font-mono whitespace-pre-wrap break-all p-1.5 pt-2 text-xs text-textLight`}
-                  style={{ overflow: "scroll", lineHeight: "1.5", maxHeight: "220px" }}
-                >
-                  {state[name] ?? "{}"}
+          ) : catalog || catalogMissing ? (
+            <>
+              {catalogMissing && (
+                <div className={"p-3 border-b border-textDisabled text-sm text-textLight"}>
+                  {catalogMissing} The saved state is shown without it.
+                  {streams.length === 0 && " No state is saved."}
                 </div>
-              );
-              return (
-                <div key={name} className={"flex flex-row gap-3 border-collapse border-b border-textDisabled p-3"}>
-                  <div className={"w-60 flex-shrink-0 h-full overflow-hidden text-ellipsis text flex flex-col gap-2"}>
-                    <div className={""}>{stream.name}</div>
+              )}
+              {streams.map(stream => {
+                const name = stream.namespace ? `${stream.namespace}.${stream.name}` : stream.name;
+                const stateCode = (
+                  <div
+                    className={`w-full font-mono whitespace-pre-wrap break-all p-1.5 pt-2 text-xs text-textLight`}
+                    style={{ overflow: "scroll", lineHeight: "1.5", maxHeight: "220px" }}
+                  >
+                    {state[name] ?? "{}"}
+                  </div>
+                );
+                return (
+                  <div key={name} className={"flex flex-row gap-3 border-collapse border-b border-textDisabled p-3"}>
+                    <div className={"w-60 flex-shrink-0 h-full overflow-hidden text-ellipsis text flex flex-col gap-2"}>
+                      <div className={""}>{stream.name}</div>
 
-                    <div className={"grid grid-cols-3 auto-cols-auto gap-2 gap-x-3 py-2 text-xs text-textLight"}>
-                      {stream.namespace && (
-                        <>
-                          <div>Namespace:</div>
-                          <div className={"col-span-2"}>{stream.namespace}</div>
-                        </>
-                      )}
-                      <div>Mode:</div>
-                      <div className={"col-span-2"}>{syncOptions?.streams?.[name]?.sync_mode ?? "disabled"}</div>
-
-                      {stream.supported_sync_modes.includes("incremental") &&
-                        syncOptions?.streams?.[name]?.sync_mode === "incremental" &&
-                        !stream.source_defined_cursor && (
+                      <div className={"grid grid-cols-3 auto-cols-auto gap-2 gap-x-3 py-2 text-xs text-textLight"}>
+                        {stream.namespace && (
                           <>
-                            <div>Cursor&nbsp;field:</div>
-                            <div className={"col-span-2"}>
-                              {!stream.source_defined_cursor
-                                ? syncOptions?.streams?.[name]?.cursor_field?.[0]
-                                : undefined}
-                            </div>
+                            <div>Namespace:</div>
+                            <div className={"col-span-2"}>{stream.namespace}</div>
                           </>
                         )}
+                        <div>Mode:</div>
+                        <div className={"col-span-2"}>{syncOptions?.streams?.[name]?.sync_mode ?? "disabled"}</div>
+
+                        {stream.supported_sync_modes.includes("incremental") &&
+                          syncOptions?.streams?.[name]?.sync_mode === "incremental" &&
+                          !stream.source_defined_cursor && (
+                            <>
+                              <div>Cursor&nbsp;field:</div>
+                              <div className={"col-span-2"}>
+                                {!stream.source_defined_cursor
+                                  ? syncOptions?.streams?.[name]?.cursor_field?.[0]
+                                  : undefined}
+                              </div>
+                            </>
+                          )}
+                      </div>
+                    </div>
+                    <div className={"flex flex-auto flex-row w-full"}>
+                      {stateShown[name] ? (
+                        <div
+                          className={"flex-auto max-h-2xs border border-textDisabled w-full rounded"}
+                          style={{ maxHeight: "220px" }}
+                        >
+                          <CodeEditor
+                            value={editedState[name] || state[name] || "{}"}
+                            language={"json"}
+                            onChange={st => {
+                              setEditedState({ ...editedState, [name]: st });
+                            }}
+                            autoFit
+                            loaderNode={stateCode}
+                            monacoOptions={{
+                              automaticLayout: true,
+                              lineNumbers: "off",
+                              glyphMargin: false,
+                              folding: false,
+                              lineDecorationsWidth: 6,
+                              lineNumbersMinChars: 0,
+                              guides: {
+                                indentation: false,
+                              },
+                            }}
+                          />
+                        </div>
+                      ) : (
+                        <div
+                          className={"flex-auto max-h-2xs border overflow-scroll border-textDisabled rounded"}
+                          style={{ maxHeight: "220px" }}
+                          onClick={() => {
+                            if (canEdit) {
+                              setEditedState({ ...editedState, [name]: state[name] });
+                              setStateShown({ [name]: !stateShown[name] });
+                            }
+                          }}
+                        >
+                          {stateCode}
+                        </div>
+                      )}
+                    </div>
+                    <div className={"flex flex-col justify-between gap-2"}>
+                      <JitsuButton
+                        requiredPermission={"editEntities"}
+                        style={{ width: 82 }}
+                        //ghost={!stateShown[name]}
+                        size={"small"}
+                        type={stateShown[name] ? "default" : "default"}
+                        onClick={() => {
+                          setEditedState({ ...editedState, [name]: state[name] });
+                          setStateShown({ [name]: !stateShown[name] });
+                        }}
+                      >
+                        {stateShown[name] ? "Cancel" : "Edit"}
+                      </JitsuButton>
+                      {stateShown[name] && (
+                        <JitsuButton
+                          style={{ width: 82 }}
+                          loading={stateSaving[name]}
+                          type={"primary"}
+                          disabled={editedState[name] === state[name]}
+                          ghost
+                          requiredPermission={"editEntities"}
+                          size={"small"}
+                          onClick={async () => {
+                            const saved = await saveState(name, editedState[name]);
+                            if (saved) {
+                              setStateShown({ [name]: !stateShown[name] });
+                            }
+                          }}
+                        >
+                          Save
+                        </JitsuButton>
+                      )}
                     </div>
                   </div>
-                  <div className={"flex flex-auto flex-row w-full"}>
-                    {stateShown[name] ? (
-                      <div
-                        className={"flex-auto max-h-2xs border border-textDisabled w-full rounded"}
-                        style={{ maxHeight: "220px" }}
-                      >
-                        <CodeEditor
-                          value={editedState[name] || state[name] || "{}"}
-                          language={"json"}
-                          onChange={st => {
-                            setEditedState({ ...editedState, [name]: st });
-                          }}
-                          autoFit
-                          loaderNode={stateCode}
-                          monacoOptions={{
-                            automaticLayout: true,
-                            lineNumbers: "off",
-                            glyphMargin: false,
-                            folding: false,
-                            lineDecorationsWidth: 6,
-                            lineNumbersMinChars: 0,
-                            guides: {
-                              indentation: false,
-                            },
-                          }}
-                        />
-                      </div>
-                    ) : (
-                      <div
-                        className={"flex-auto max-h-2xs border overflow-scroll border-textDisabled rounded"}
-                        style={{ maxHeight: "220px" }}
-                        onClick={() => {
-                          if (canEdit) {
-                            setEditedState({ ...editedState, [name]: state[name] });
-                            setStateShown({ [name]: !stateShown[name] });
-                          }
-                        }}
-                      >
-                        {stateCode}
-                      </div>
-                    )}
-                  </div>
-                  <div className={"flex flex-col justify-between gap-2"}>
-                    <JitsuButton
-                      requiredPermission={"editEntities"}
-                      style={{ width: 82 }}
-                      //ghost={!stateShown[name]}
-                      size={"small"}
-                      type={stateShown[name] ? "default" : "default"}
-                      onClick={() => {
-                        setEditedState({ ...editedState, [name]: state[name] });
-                        setStateShown({ [name]: !stateShown[name] });
-                      }}
-                    >
-                      {stateShown[name] ? "Cancel" : "Edit"}
-                    </JitsuButton>
-                    {stateShown[name] && (
-                      <JitsuButton
-                        style={{ width: 82 }}
-                        loading={stateSaving[name]}
-                        type={"primary"}
-                        disabled={editedState[name] === state[name]}
-                        ghost
-                        requiredPermission={"editEntities"}
-                        size={"small"}
-                        onClick={async () => {
-                          const saved = await saveState(name, editedState[name]);
-                          if (saved) {
-                            setStateShown({ [name]: !stateShown[name] });
-                          }
-                        }}
-                      >
-                        Save
-                      </JitsuButton>
-                    )}
-                  </div>
-                </div>
-              );
-            })
+                );
+              })}
+            </>
           ) : (
             <SimpleErrorCard
               title={"Failed to load catalog"}
