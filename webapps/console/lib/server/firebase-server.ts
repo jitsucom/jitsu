@@ -242,6 +242,18 @@ export function isUnverifiedPasswordAccount(decoded: admin.auth.DecodedIdToken):
 }
 
 /**
+ * The account lookup of getFirebaseUser failed for a reason other than a missing account (a timeout, a transport error, an
+ * outage). A distinct type, so that a caller which answers "not signed in" for it (/api/me) does not depend on how the Admin
+ * SDK spells its error codes, and does not catch failures that come from elsewhere, such as the database.
+ */
+export class FirebaseLookupError extends Error {
+  constructor(readonly original: unknown) {
+    super(`Firebase account lookup failed: ${getErrorMessage(original)}`, { cause: original });
+    this.name = "FirebaseLookupError";
+  }
+}
+
+/**
  * JITSU-297: why a verified Firebase session must still be refused, from the user record. Signing out calls
  * revokeRefreshTokens, which sets tokensValidAfterTime; a session cookie or ID token is valid only if its auth_time is not
  * older than that, and only while the account is enabled. The Admin SDK's own `checkRevoked` makes exactly this comparison,
@@ -311,7 +323,7 @@ export async function getFirebaseUser(req: NextApiRequest): Promise<SessionUser 
       log.atWarn().log(`Firebase account ${decodedIdToken.uid} not found, treating the session as signed out`);
       return undefined;
     }
-    throw e;
+    throw new FirebaseLookupError(e);
   }
 
   // JITSU-297: signing out or disabling the account ends the session on every route, not only where the SDK flag was passed

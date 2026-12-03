@@ -121,6 +121,20 @@ describe("a Firebase session on an ordinary authenticated route", () => {
     expect(res.body).toEqual({ auth: false });
   });
 
+  // Firebase Admin reports transport failures of the account lookup with an "app/..." code, not "auth/...": the fallback follows the
+  // lookup that failed, not the spelling of the error code.
+  it.each(["app/network-timeout", "app/network-error"])(
+    "answers /api/me with 'not signed in' when the Firebase lookup fails with %s",
+    async code => {
+      const seeded = await seedWorkspace();
+      await sessionOf(seeded, {});
+      fb.getUser.mockRejectedValue(Object.assign(new Error("lookup failed"), { code }));
+      const res = await call(meRoute, "cookie");
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toEqual({ auth: false });
+    }
+  );
+
   // The fallback above is for the Firebase lookup only: an API key is resolved through the database, and an outage there must
   // stay an error, so that a caller can tell it from a signed-out user.
   it("does not turn a database failure while resolving an API key into 'not signed in' on /api/me", async () => {
