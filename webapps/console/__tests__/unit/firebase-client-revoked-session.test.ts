@@ -82,6 +82,8 @@ describe("resolveUser when create-session says the session was revoked", () => {
     // answered with the code), and /api/fb-auth/revoke-session revokes EVERY session of the account. A request still in
     // flight with an old token can fail after another tab has signed in fresh; calling it then would revoke that new sign-in.
     expect(fb.rpc.mock.calls.map(call => call[0])).not.toContain("/api/fb-auth/revoke-session");
+    // the httpOnly cookie is dropped by the server, which clears it only if it is still dead
+    expect(fb.rpc).toHaveBeenCalledWith("/api/fb-auth/clear-dead-session", { method: "POST" });
   });
 
   it("keeps a different account that signed in meanwhile (another tab) and does not sign it out", async () => {
@@ -98,9 +100,22 @@ describe("resolveUser when create-session says the session was revoked", () => {
     const resolved = await result.current.resolveUser().user;
     expect(resolved).toBeNull();
     expect(fb.signOut).not.toHaveBeenCalled();
+    // nor is the cookie touched: it may already be the new account's
+    expect(fb.rpc.mock.calls.map(call => call[0])).not.toContain("/api/fb-auth/clear-dead-session");
   });
 
-  it("makes no server call but create-session when the session is revoked", async () => {
+  it("still signs out when the clearing call fails", async () => {
+    fb.rpc.mockImplementation(async (url: string) => {
+      if (url === "/api/fb-auth/create-session") throw revoked();
+      if (url === "/api/fb-auth/clear-dead-session") throw new Error("Error 500");
+      return {};
+    });
+    const { result } = mount();
+    expect(await result.current.resolveUser().user).toBeNull();
+    expect(fb.signOut).toHaveBeenCalledTimes(1);
+  });
+
+  it("makes no server call but create-session and the cookie clearing when the session is revoked", async () => {
     // What can be pinned here is that nothing else reaches the server, so no call can revoke the sessions of the account
     fb.rpc.mockImplementation(async (url: string) => {
       if (url === "/api/fb-auth/create-session") throw revoked();
@@ -109,7 +124,7 @@ describe("resolveUser when create-session says the session was revoked", () => {
     const { result } = mount();
     await result.current.resolveUser().user;
     const calls = fb.rpc.mock.calls.map(call => call[0]);
-    expect(calls).toEqual(["/api/fb-auth/create-session"]);
+    expect(calls).toEqual(["/api/fb-auth/create-session", "/api/fb-auth/clear-dead-session"]);
   });
 
   it("still rejects for any other failure, so a real error is not mistaken for a sign-out", async () => {

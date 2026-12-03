@@ -29,17 +29,6 @@ async function createSession() {
   }
 }
 
-// The rejected browser keeps its old jitsu-auth cookie, and every request with it would cost a Firebase lookup and a warning. The
-// 401 clears it, and never sets a live one.
-function expectOnlyClears(setCookie: unknown) {
-  const cookies = ([] as string[]).concat((setCookie as string | string[] | undefined) ?? []);
-  expect(cookies.length).toBeGreaterThan(0);
-  for (const c of cookies) {
-    expect(c.startsWith("jitsu-auth=;")).toBe(true);
-    expect(c).toMatch(/Max-Age=0/i);
-  }
-}
-
 beforeEach(() => {
   verifyIdToken.mockReset();
   createSessionCookie.mockClear();
@@ -62,7 +51,9 @@ describe("create-session", () => {
     expect(r.error.status).toBe(401);
     expect(r.error.responseObject).toEqual({ code: "session_revoked" });
     expect(createSessionCookie).not.toHaveBeenCalled();
-    expectOnlyClears(r.setCookie);
+    // the cookie is cleared by a separate call (clear-dead-session), not by this response: a Set-Cookie delete would also remove a
+    // fresh cookie that another tab set in the meantime
+    expect(r.setCookie).toBeUndefined();
   });
 
   it("answers 401 with the same code for a disabled account", async () => {
@@ -73,7 +64,9 @@ describe("create-session", () => {
     expect(r.error?.status).toBe(401);
     expect(r.error?.responseObject).toEqual({ code: "session_revoked" });
     expect(createSessionCookie).not.toHaveBeenCalled();
-    expectOnlyClears(r.setCookie);
+    // the cookie is cleared by a separate call (clear-dead-session), not by this response: a Set-Cookie delete would also remove a
+    // fresh cookie that another tab set in the meantime
+    expect(r.setCookie).toBeUndefined();
   });
 
   // The revocation check looks the account up. For an account that was deleted, the browser must end up on the sign-in page,
@@ -88,7 +81,9 @@ describe("create-session", () => {
     expect(r.error?.status).toBe(401);
     expect(r.error?.responseObject).toEqual({ code: "session_revoked" });
     expect(createSessionCookie).not.toHaveBeenCalled();
-    expectOnlyClears(r.setCookie);
+    // the cookie is cleared by a separate call (clear-dead-session), not by this response: a Set-Cookie delete would also remove a
+    // fresh cookie that another tab set in the meantime
+    expect(r.setCookie).toBeUndefined();
   });
 
   it("lets any other verification failure through unchanged", async () => {

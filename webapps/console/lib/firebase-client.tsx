@@ -244,6 +244,18 @@ async function recordFirebaseLogin(user: auth.User | null) {
 }
 
 /**
+ * Asks the server to drop this browser's auth cookie (httpOnly, so script cannot) after the session was rejected as revoked. The
+ * server clears it only if it is still dead when the call arrives, so a sign-in another tab has just made is not removed.
+ */
+async function clearDeadSessionCookie() {
+  try {
+    await rpc(`/api/fb-auth/clear-dead-session`, { method: "POST" });
+  } catch (e) {
+    log.atWarn().withCause(e).log(`Can't clear the dead session cookie`);
+  }
+}
+
+/**
  * Ends only this browser's Firebase sign-in. For a session the server has already revoked: /api/fb-auth/revoke-session
  * would revoke every session of the account, including a sign-in another tab has just made.
  */
@@ -433,6 +445,7 @@ export function useFirebaseSession(): FirebaseSession {
                   // request was pending, the rejection belongs to the old account and the new sign-in is left alone.
                   if (!user || auth.getAuth().currentUser?.uid === user.uid) {
                     await firebaseLocalSignOut();
+                    await clearDeadSessionCookie();
                   }
                   resolve(null);
                   return;
