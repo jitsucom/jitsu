@@ -10,6 +10,7 @@ import { getUser } from "../../api";
 import type { KvStore } from "../kv";
 import { getRateLimiter, setRateLimitHeaders } from "../rate-limit";
 import { getServerEnv } from "../serverEnv";
+import { describeRedirect } from "../../shared/oauth-redirect";
 import { isPublicClient, OAuthClientsRepo } from "./clients";
 import { OAuthCodesRepo } from "./codes";
 
@@ -100,6 +101,17 @@ function isSafeRedirectUri(uri: string): boolean {
   try {
     const { protocol } = new URL(uri);
     return protocol === "https:" || protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+// A client without a secret has only PKCE between its authorization code and anyone who can read the callback, so the code must
+// not travel in the clear: https, or http to this machine (localhost, 127.0.0.0/8, ::1), as the MCP authorization specification
+// requires. The same notion of "this machine" as the consent page (describeRedirect), so the two cannot disagree.
+function isHttpsOrLoopbackRedirectUri(uri: string): boolean {
+  try {
+    return new URL(uri).protocol === "https:" || describeRedirect(uri)?.isLocal === true;
   } catch {
     return false;
   }
@@ -208,16 +220,24 @@ export class OAuthHandlers {
     // Reject dangerous schemes at registration time so they never enter the
     // whitelist in the first place. Defense in depth — approve/deny also
     // re-check the scheme.
+    // The client that will be created decides how strict the redirect URIs must be: with public clients off, a request for "none"
+    // gets a client with a secret, and that client keeps the rule it has always had.
+    const authMethod =
+      this.publicClientsEnabled() && parsed.data.token_endpoint_auth_method === "none" ? "none" : "client_secret_post";
     for (const uri of parsed.data.redirect_uris) {
       if (!isSafeRedirectUri(uri)) {
         return jsonError(res, 400, "invalid_redirect_uri", `unsupported scheme: ${uri}`);
       }
+      if (authMethod === "none" && !isHttpsOrLoopbackRedirectUri(uri)) {
+        return jsonError(
+          res,
+          400,
+          "invalid_redirect_uri",
+          `a client without a secret needs an https redirect URI, or http to localhost: ${uri}`
+        );
+      }
     }
     try {
-      const authMethod =
-        this.publicClientsEnabled() && parsed.data.token_endpoint_auth_method === "none"
-          ? "none"
-          : "client_secret_post";
       const c = await this.clients.register(parsed.data.client_name, parsed.data.redirect_uris, authMethod);
       // RFC 7591 response shape.
       res.status(201).json({

@@ -108,6 +108,79 @@ async function exchange(handlers: OAuthHandlers, body: Record<string, unknown>) 
   return res;
 }
 
+// PR 1678 review (third round): a client without a secret has only PKCE between its authorization code and anyone who can read the
+// callback, so the code must not travel in the clear. The MCP authorization specification requires a redirect URI to be a
+// localhost URL or an HTTPS URL. A client that has a secret keeps what it had: the whitelist and the secret are its protection.
+describe("redirect URIs of a client without a secret", () => {
+  const none = { token_endpoint_auth_method: "none" };
+  const registerNamed = async (handlers: OAuthHandlers, name: string, redirectUris: string[], extra = none) => {
+    const res = makeRes();
+    await handlers.register(req({ client_name: name, redirect_uris: redirectUris, ...extra }), res);
+    return res;
+  };
+
+  it.each([
+    "http://client.example/callback",
+    "http://203.0.113.9:8080/callback",
+    "http://localhost.evil.example/callback",
+    "http://127.0.0.1.evil.example/callback",
+    "http://128.0.0.1/callback",
+  ])("refuses %s and registers nothing", async uri => {
+    const name = `plain-http-${randomId({ digits: 8 })}`;
+    const res = await registerNamed(newHandlers(), name, [uri]);
+    expect(res.statusCode).toBe(400);
+    expect(res.body.error).toBe("invalid_redirect_uri");
+    expect(await deps().prisma.oAuthClient.findFirst({ where: { name } })).toBeNull();
+  });
+
+  it.each([
+    "http://localhost:3000/callback",
+    "http://127.0.0.1:8080/callback",
+    "http://127.1.2.3/callback",
+    "http://[::1]:9000/callback",
+    "https://client.example/callback",
+  ])("accepts %s", async uri => {
+    const res = await registerNamed(newHandlers(), `ok-${randomId({ digits: 8 })}`, [uri]);
+    expect(res.statusCode).toBe(201);
+    expect(res.body.token_endpoint_auth_method).toBe("none");
+  });
+
+  it("refuses the whole registration when one of several is a remote http URI", async () => {
+    const name = `mixed-${randomId({ digits: 8 })}`;
+    const res = await registerNamed(newHandlers(), name, [
+      "http://localhost:3000/callback",
+      "http://client.example/callback",
+    ]);
+    expect(res.statusCode).toBe(400);
+    expect(await deps().prisma.oAuthClient.findFirst({ where: { name } })).toBeNull();
+  });
+
+  it("does not change what a client that has a secret may register", async () => {
+    const res = await registerNamed(
+      newHandlers(),
+      `confidential-${randomId({ digits: 8 })}`,
+      ["http://client.example/callback"],
+      {} as any
+    );
+    expect(res.statusCode).toBe(201);
+    expect(res.body.token_endpoint_auth_method).toBe("client_secret_post");
+    expect(res.body.client_secret).toEqual(expect.any(String));
+  });
+
+  // The rule follows the client that is created, not the one that was asked for: with public clients switched off, a request for
+  // "none" is answered with a client that has a secret, and that client is the one it has always been.
+  it("follows the client that is created: with public clients off, a request for none gets a secret and the old rule", async () => {
+    const res = await registerNamed(
+      newHandlers(undefined, () => false),
+      `off-${randomId({ digits: 8 })}`,
+      ["http://client.example/callback"]
+    );
+    expect(res.statusCode).toBe(201);
+    expect(res.body.token_endpoint_auth_method).toBe("client_secret_post");
+    expect(res.body.client_secret).toEqual(expect.any(String));
+  });
+});
+
 describe("registration", () => {
   it("a client that asks for none gets no secret and is answered none", async () => {
     const handlers = newHandlers();
