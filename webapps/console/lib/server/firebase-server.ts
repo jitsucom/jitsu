@@ -310,5 +310,7 @@ export async function getFirebaseUser(req: NextApiRequest): Promise<SessionUser 
     internalId: decodedIdToken.internalId,
     externalUsername: email,
     authType: "firebase",
+    // the claim admin/become puts on the custom token; it is on the ID token and on the session cookie made from it
+    impersonatedBy: typeof decodedIdToken.impersonatedBy === "string" ? decodedIdToken.impersonatedBy : undefined,
   };
 }

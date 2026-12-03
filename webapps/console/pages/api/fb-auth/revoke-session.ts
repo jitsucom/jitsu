@@ -18,7 +18,11 @@ export default createRoute()
   .handler(async ({ req, body, res, user }) => {
     // revokes every session of the account, so a key limited to a workspace or role may not call it
     assertNotLimitedKey(user);
-    await signOut(user.externalId);
+    // An admin who became this user is signed in as the customer. Revoking refresh tokens is per account, so it would sign
+    // the customer out of every tab and device. Only this browser's cookie is cleared, below.
+    if (!user.impersonatedBy) {
+      await signOut(user.externalId);
+    }
     try {
       await authAuditLog(
         { internalId: user.internalId, email: user.email, name: user.name },

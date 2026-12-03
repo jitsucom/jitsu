@@ -7,7 +7,7 @@ import { seedWorkspace } from "./support/harness";
 const fb = vi.hoisted(() => {
   // the Firebase service is created when firebase-server is imported, so the setting has to exist before that
   vi.stubEnv("FIREBASE_AUTH", JSON.stringify({ admin: { project_id: "test" }, client: {} }));
-  return { verifySessionCookie: vi.fn(), verifyIdToken: vi.fn(), getUser: vi.fn() };
+  return { verifySessionCookie: vi.fn(), verifyIdToken: vi.fn(), getUser: vi.fn(), revokeRefreshTokens: vi.fn() };
 });
 vi.mock("firebase-admin", () => ({
   default: {
@@ -18,6 +18,7 @@ vi.mock("firebase-admin", () => ({
 
 import workspaceRoute from "../../pages/api/workspace/index";
 import meRoute from "../../pages/api/me";
+import revokeSessionRoute from "../../pages/api/fb-auth/revoke-session";
 
 const NOW_S = Math.floor(Date.now() / 1000);
 const iso = (seconds: number) => new Date(seconds * 1000).toUTCString();
@@ -58,7 +59,11 @@ async function call(handler: any, cookie: string | undefined) {
   return res;
 }
 
-async function sessionOf(seeded: Awaited<ReturnType<typeof seedWorkspace>>, record: Record<string, unknown>) {
+async function sessionOf(
+  seeded: Awaited<ReturnType<typeof seedWorkspace>>,
+  record: Record<string, unknown>,
+  claims: Record<string, unknown> = {}
+) {
   fb.verifySessionCookie.mockResolvedValue({
     uid: seeded.user.externalId,
     email: seeded.user.email,
@@ -66,6 +71,7 @@ async function sessionOf(seeded: Awaited<ReturnType<typeof seedWorkspace>>, reco
     auth_time: NOW_S - 3600,
     internalId: seeded.user.internalId,
     firebase: { sign_in_provider: "google.com" },
+    ...claims,
   });
   fb.getUser.mockResolvedValue({ uid: seeded.user.externalId, displayName: "User", disabled: false, ...record });
 }
@@ -107,5 +113,29 @@ describe("a Firebase session on an ordinary authenticated route", () => {
     const seeded = await seedWorkspace();
     await sessionOf(seeded, { disabled: true });
     expect((await call(workspaceRoute, "cookie")).statusCode).toBe(401);
+  });
+});
+
+// Logout ends every session of the account: revokeRefreshTokens is per account, not per browser. An admin "become" session is
+// signed in as the customer, with an `impersonatedBy` claim, and the only way out of it is this logout. It must end the
+// admin's browser session and leave the customer's own sessions alone.
+describe("logging out through /api/fb-auth/revoke-session", () => {
+  it("revokes the account's sessions for an ordinary session", async () => {
+    const seeded = await seedWorkspace();
+    await sessionOf(seeded, { tokensValidAfterTime: iso(NOW_S - 7200) });
+    const res = await call(revokeSessionRoute, "cookie");
+    expect(res.statusCode).toBe(200);
+    expect(fb.revokeRefreshTokens).toHaveBeenCalledTimes(1);
+    expect(fb.revokeRefreshTokens).toHaveBeenCalledWith(seeded.user.externalId);
+  });
+
+  it("does not revoke the customer's sessions when an admin logs out of a 'become' session, and still clears this browser's cookie", async () => {
+    const seeded = await seedWorkspace();
+    await sessionOf(seeded, { tokensValidAfterTime: iso(NOW_S - 7200) }, { impersonatedBy: "admin-internal-id" });
+    const res = await call(revokeSessionRoute, "cookie");
+    expect(res.statusCode).toBe(200);
+    expect(fb.revokeRefreshTokens).not.toHaveBeenCalled();
+    const cookies = ([] as string[]).concat(res.headers["Set-Cookie"] ?? []);
+    expect(cookies.some(c => c.startsWith("jitsu-auth=;") && /Max-Age=0/i.test(c))).toBe(true);
   });
 });
