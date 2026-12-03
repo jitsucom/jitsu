@@ -458,6 +458,24 @@ describe("the MCP endpoint", () => {
 
 describe("a read-only deployment", () => {
   // a canary pinned read-only can share the production database: it must neither read nor write the counters of production
+  // A check is admitted while the console is writable and then waits on the database for the credential lookup. If maintenance
+  // starts in that time, its 401 must not write a counter row: the database may be read-only or shared with production.
+  it("writes no counter for a failure that ends after the console went read-only", async () => {
+    vi.stubEnv("MINUTE_RATE_LIMIT_ENABLED", "true");
+    vi.stubEnv("AUTH_ATTEMPT_RATE_LIMIT", "2");
+    const ip = "198.51.100.56";
+    const before = await deps().prisma.rateLimitCounter.count();
+    const attempt = await beginAuthAttempt(badBearer(ip), makeRes());
+    expect(attempt).toBeDefined();
+    vi.stubEnv("JITSU_CONSOLE_READ_ONLY", "true");
+    try {
+      await attempt!.recordFailure();
+    } finally {
+      attempt!.release();
+    }
+    expect(await deps().prisma.rateLimitCounter.count()).toBe(before);
+  });
+
   it("neither limits nor writes counters at the token endpoint and the MCP endpoint", async () => {
     vi.stubEnv("MINUTE_RATE_LIMIT_ENABLED", "true");
     vi.stubEnv("AUTH_ATTEMPT_RATE_LIMIT", "2");

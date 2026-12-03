@@ -191,6 +191,8 @@ export async function beginAuthAttempt(req: NextApiRequest, res: NextApiResponse
     if (result.allowed) {
       return {
         recordFailure: async () => {
+          // Admitted while the console was writable: maintenance may have started during the credential check since.
+          if (isReadOnly()) return;
           try {
             await getRateLimiter().check(opts);
           } catch (error) {
