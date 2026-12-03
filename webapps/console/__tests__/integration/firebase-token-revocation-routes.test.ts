@@ -29,6 +29,17 @@ async function createSession() {
   }
 }
 
+// The rejected browser keeps its old jitsu-auth cookie, and every request with it would cost a Firebase lookup and a warning. The
+// 401 clears it, and never sets a live one.
+function expectOnlyClears(setCookie: unknown) {
+  const cookies = ([] as string[]).concat((setCookie as string | string[] | undefined) ?? []);
+  expect(cookies.length).toBeGreaterThan(0);
+  for (const c of cookies) {
+    expect(c.startsWith("jitsu-auth=;")).toBe(true);
+    expect(c).toMatch(/Max-Age=0/i);
+  }
+}
+
 beforeEach(() => {
   verifyIdToken.mockReset();
   createSessionCookie.mockClear();
@@ -51,7 +62,7 @@ describe("create-session", () => {
     expect(r.error.status).toBe(401);
     expect(r.error.responseObject).toEqual({ code: "session_revoked" });
     expect(createSessionCookie).not.toHaveBeenCalled();
-    expect(r.setCookie).toBeUndefined();
+    expectOnlyClears(r.setCookie);
   });
 
   it("answers 401 with the same code for a disabled account", async () => {
@@ -62,6 +73,7 @@ describe("create-session", () => {
     expect(r.error?.status).toBe(401);
     expect(r.error?.responseObject).toEqual({ code: "session_revoked" });
     expect(createSessionCookie).not.toHaveBeenCalled();
+    expectOnlyClears(r.setCookie);
   });
 
   // The revocation check looks the account up. For an account that was deleted, the browser must end up on the sign-in page,
@@ -76,7 +88,7 @@ describe("create-session", () => {
     expect(r.error?.status).toBe(401);
     expect(r.error?.responseObject).toEqual({ code: "session_revoked" });
     expect(createSessionCookie).not.toHaveBeenCalled();
-    expect(r.setCookie).toBeUndefined();
+    expectOnlyClears(r.setCookie);
   });
 
   it("lets any other verification failure through unchanged", async () => {
@@ -86,6 +98,8 @@ describe("create-session", () => {
     const r = await createSession();
     expect(r.error?.status).toBeUndefined();
     expect(r.error?.code).toBe("auth/id-token-expired");
+    // an expired token is not a revoked session: the cookie is left as it is
+    expect(r.setCookie).toBeUndefined();
   });
 });
 

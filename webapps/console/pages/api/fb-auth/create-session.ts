@@ -2,6 +2,7 @@ import { withAuthRateLimit } from "../../../lib/server/rate-limit/auth";
 import { Api, inferUrl, nextJsApiHandler } from "../../../lib/api";
 import { z } from "zod";
 import {
+  clearAuthCookieHeaders,
   clearLegacyHostAuthCookie,
   createSessionCookie,
   firebase,
@@ -55,6 +56,9 @@ export const api: Api = {
             e?.code === "auth/user-disabled" ||
             e?.code === "auth/user-not-found"
           ) {
+            // The browser signs out locally and cannot clear its httpOnly cookie, which would otherwise stay and cost a
+            // Firebase lookup and a warning on every request until the next sign-in.
+            res.setHeader("Set-Cookie", clearAuthCookieHeaders(req, { secure }));
             throw new ApiError("The Firebase session was revoked, sign in again", {
               status: 401,
               responseObject: { code: SESSION_REVOKED },
