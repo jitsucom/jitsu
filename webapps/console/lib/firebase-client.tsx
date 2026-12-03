@@ -429,7 +429,11 @@ export function useFirebaseSession(): FirebaseSession {
                 // to end. The server has revoked it already, so no revoke-session call: it would end every session of the
                 // account, also one that another tab has just started.
                 if (isSessionRevokedError(e)) {
-                  await firebaseLocalSignOut();
+                  // The SDK shares its sign-in between tabs: if another tab signed in as a different account while this
+                  // request was pending, the rejection belongs to the old account and the new sign-in is left alone.
+                  if (!user || auth.getAuth().currentUser?.uid === user.uid) {
+                    await firebaseLocalSignOut();
+                  }
                   resolve(null);
                   return;
                 }

@@ -84,9 +84,24 @@ describe("resolveUser when create-session says the session was revoked", () => {
     expect(fb.rpc.mock.calls.map(call => call[0])).not.toContain("/api/fb-auth/revoke-session");
   });
 
+  it("keeps a different account that signed in meanwhile (another tab) and does not sign it out", async () => {
+    // The SDK shares its sign-in between tabs, so currentUser can change while the old account's request is pending.
+    // The rejection belongs to the old account only.
+    fb.rpc.mockImplementation(async (url: string) => {
+      if (url === "/api/fb-auth/create-session") {
+        fb.user = { ...firebaseUser(), uid: "uid-2", email: "other@example.com" };
+        throw revoked();
+      }
+      return {};
+    });
+    const { result } = mount();
+    const resolved = await result.current.resolveUser().user;
+    expect(resolved).toBeNull();
+    expect(fb.signOut).not.toHaveBeenCalled();
+  });
+
   it("makes no server call but create-session when the session is revoked", async () => {
-    // The two-tab case (a fresh sign-in elsewhere, then the old token's request fails) cannot be staged with a faked SDK; what
-    // can be pinned is that nothing else reaches the server, so no call can revoke the sessions of the account
+    // What can be pinned here is that nothing else reaches the server, so no call can revoke the sessions of the account
     fb.rpc.mockImplementation(async (url: string) => {
       if (url === "/api/fb-auth/create-session") throw revoked();
       return {};
