@@ -4,7 +4,7 @@ The guard runs before validation and authentication, so failed and malformed
 attempts count. Counters use the existing PostgreSQL rate limiter and are shared
 across console replicas. No migration is required. IP addresses are hashed in
 counter keys. The gateway must overwrite `X-Real-IP`; direct deployments must
-set `AUTH_TRUST_X_REAL_IP=false` (the stock Docker Compose file does), which charges
+set `AUTH_TRUST_X_REAL_IP=false` (the stock Docker Compose file and the in-repo Helm chart do), which charges
 the address of the connection instead. Set it to `true` only when every request reaches the
 console through a proxy that sets `X-Real-IP`, and the console port cannot be reached any
 other way: the Compose file publishes it on every interface, so bind it to `127.0.0.1`
