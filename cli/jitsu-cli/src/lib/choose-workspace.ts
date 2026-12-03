@@ -12,11 +12,12 @@ export type WorkspaceChoice<W extends WorkspaceRef> =
  */
 export function chooseWorkspace<W extends WorkspaceRef>(args: {
   explicit?: string;
-  configured?: string;
+  /** a function, not a value: reading it can fail (a malformed ~/.jitsu/jitsu-cli.json), so it runs only when `explicit` is absent */
+  configured?: () => string | undefined;
   workspaces: W[];
   interactive: boolean;
 }): WorkspaceChoice<W> {
-  const { explicit, configured, workspaces } = args;
+  const { explicit, workspaces } = args;
   const find = (ref?: string) => (ref ? workspaces.find(w => w.id === ref || w.slug === ref) : undefined);
   if (explicit) {
     const workspace = find(explicit);
@@ -24,6 +25,7 @@ export function chooseWorkspace<W extends WorkspaceRef>(args: {
       ? { kind: "found", workspace }
       : { kind: "refuse", message: `Workspace '${explicit}' not found (or you don't have access)` };
   }
+  const configured = args.configured?.();
   const workspace = find(configured);
   if (workspace) return { kind: "found", workspace };
   if (workspaces.length === 0) return { kind: "none" };

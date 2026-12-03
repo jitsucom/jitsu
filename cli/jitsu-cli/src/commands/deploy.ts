@@ -64,7 +64,7 @@ export async function deploy({ dir, workspace, name: names, ...params }: Args) {
   const projectConfig = loadProjectConfig(projectDir, packageJson);
   const choice = chooseWorkspace<Workspace>({
     explicit: workspace,
-    configured: projectConfig.workspace ?? readDefaultWorkspace(),
+    configured: () => projectConfig.workspace ?? readDefaultWorkspace(),
     workspaces,
     interactive: !!process.stdin.isTTY && !!process.stdout.isTTY,
   });
