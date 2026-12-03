@@ -11,6 +11,10 @@ import { describe, expect, it } from "vitest";
 // and it does not see the raw `export default handler` files that never run the API wrapper. It is a net for the common case,
 // not a proof.
 //
+// SQL is read as text: only the literal parts of a template count (a `${...}` is a bound value), and a raw query whose SQL is not
+// a readable literal is flagged, because it cannot be told from a write. That is where the scanner stops: it does not follow
+// variables or helpers, and it is not meant to grow into a SQL parser.
+//
 // A GET that writes only incidentally to its own read (a row created on a user's first visit) is
 // listed in INCIDENTAL_WRITES below, with the reason. An entry that stops being needed fails the test too, so the list cannot rot.
 
@@ -18,6 +22,8 @@ const WRITE_CALL = /\.(create|createMany|update|updateMany|upsert|delete|deleteM
 // `$executeRaw` runs a statement for its effect. `$queryRaw` returns rows, which is a read unless the SQL itself writes.
 const EXECUTE_RAW = /\.\$executeRaw(Unsafe)?$/;
 const QUERY_RAW = /\.\$queryRaw(Unsafe)?$/;
+// `Prisma.sql`...`` builds a fragment that is passed to a raw query
+const SQL_FRAGMENT = /(^|\.)sql$/;
 const WRITING_SQL = /\b(insert|update|delete|merge|truncate|alter|create|drop)\b/i;
 
 export type GetSpec = { style: "Api" | "createRoute"; flagged: boolean; writes: string[] };
@@ -32,22 +38,41 @@ function flaggedBy(spec: ts.ObjectLiteralExpression): boolean {
   );
 }
 
+/**
+ * The SQL text of a raw query, without its `${...}` parts (those are bound values, not SQL). undefined when the SQL is not a
+ * literal the scanner can read: a variable, a concatenation, a call.
+ */
+function sqlTextOf(node: ts.Node | undefined): string | undefined {
+  if (node === undefined) {
+    return undefined;
+  }
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    return node.text;
+  }
+  if (ts.isTemplateExpression(node)) {
+    return node.head.text + node.templateSpans.map(span => ` ${span.literal.text}`).join("");
+  }
+  return undefined;
+}
+
 function writesIn(node: ts.Node, sf: ts.SourceFile): string[] {
   const found: string[] = [];
   const visit = (n: ts.Node) => {
     // Prisma's raw SQL is written both as a call, `$executeRawUnsafe("...")`, and as a tagged template, $executeRaw`...`
-    const sql = ts.isTaggedTemplateExpression(n) ? n.template : ts.isCallExpression(n) ? n.arguments[0] : undefined;
-    const callee = ts.isTaggedTemplateExpression(n)
-      ? n.tag.getText(sf).replace(/\s+/g, "")
-      : ts.isCallExpression(n)
-      ? n.expression.getText(sf).replace(/\s+/g, "")
-      : undefined;
-    if (callee !== undefined) {
-      if (
-        (ts.isCallExpression(n) && WRITE_CALL.test(callee)) ||
+    const tagged = ts.isTaggedTemplateExpression(n);
+    const call = ts.isCallExpression(n);
+    if (tagged || call) {
+      const callee = (tagged ? n.tag : n.expression).getText(sf).replace(/\s+/g, "");
+      const sqlNode = tagged ? n.template : call ? n.arguments[0] : undefined;
+      const sql = sqlTextOf(sqlNode);
+      const writes =
+        (call && WRITE_CALL.test(callee)) ||
         EXECUTE_RAW.test(callee) ||
-        (QUERY_RAW.test(callee) && sql !== undefined && WRITING_SQL.test(sql.getText(sf)))
-      ) {
+        // a raw query is a read unless its SQL writes; SQL that cannot be read cannot be told from a write
+        (QUERY_RAW.test(callee) && (sql === undefined || WRITING_SQL.test(sql))) ||
+        // a composed fragment, passed to a raw query: judged on its own text
+        (tagged && SQL_FRAGMENT.test(callee) && WRITING_SQL.test(sql ?? ""));
+      if (writes) {
         found.push(callee.slice(-60));
       }
     }
@@ -141,6 +166,34 @@ describe("the analysis of a route file", () => {
     expect(violationsOf(getSpecsOf(queryWrite, "j.ts"))).toHaveLength(1);
     expect(violationsOf(getSpecsOf(queryRead, "k.ts"))).toHaveLength(0);
     expect(violationsOf(getSpecsOf(queryReadCall, "l.ts"))).toHaveLength(0);
+  });
+
+  // The scanner reads SQL as text. It reads only the literal text of a template (a `${...}` is a bound value, not SQL), and a raw
+  // query whose SQL it cannot read is flagged, because it cannot be told from a write.
+  it("flags a raw query whose SQL is not a readable literal (a variable, a concatenation)", () => {
+    const builder = (body: string) =>
+      `export default createRoute().GET({ auth: true }).handler(async () => { ${body} }).toNextApiHandler();`;
+    const variable = builder('const sql = "UPDATE t SET a = 1 RETURNING id"; return db.prisma().$queryRawUnsafe(sql);');
+    const concatenated = builder('return db.prisma().$queryRawUnsafe("update t set a = " + a);');
+    const literal = builder('return db.prisma().$queryRawUnsafe("select 1");');
+    expect(violationsOf(getSpecsOf(variable, "m.ts"))).toHaveLength(1);
+    expect(violationsOf(getSpecsOf(concatenated, "n.ts"))).toHaveLength(1);
+    expect(violationsOf(getSpecsOf(literal, "o.ts"))).toHaveLength(0);
+  });
+
+  it("does not read a bound value as SQL, but does read a composed Prisma.sql fragment", () => {
+    const builder = (body: string) =>
+      `export default createRoute().GET({ auth: true }).handler(async () => { ${body} }).toNextApiHandler();`;
+    const bound = builder('return db.prisma().$queryRaw`select id from sample where status = ${"update"}`;');
+    const boundVar = builder(
+      "return db.prisma().$queryRaw`select id from sample where status = ${status} and k = ${delete_}`;"
+    );
+    const writeFragment = builder("return db.prisma().$queryRaw`${Prisma.sql`delete from t where id = ${id}`}`;");
+    const readFragment = builder("return db.prisma().$queryRaw`${Prisma.sql`select id from t where id = ${id}`}`;");
+    expect(violationsOf(getSpecsOf(bound, "p.ts"))).toHaveLength(0);
+    expect(violationsOf(getSpecsOf(boundVar, "q.ts"))).toHaveLength(0);
+    expect(violationsOf(getSpecsOf(writeFragment, "r.ts"))).toHaveLength(1);
+    expect(violationsOf(getSpecsOf(readFragment, "s.ts"))).toHaveLength(0);
   });
 
   it("accepts a GET that carries either flag, and one that only reads", () => {
