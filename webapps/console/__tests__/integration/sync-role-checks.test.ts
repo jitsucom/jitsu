@@ -172,7 +172,8 @@ const ops: Op[] = [
   },
   {
     name: "discoverStreams",
-    call: (a, ids) => sync().discoverStreams(a.user, a.workspaceId, { serviceId: ids.serviceId }),
+    // a fresh discover starts a job; a plain read of an uncached catalog is answered `noCatalog` instead (tests below)
+    call: (a, ids) => sync().discoverStreams(a.user, a.workspaceId, { serviceId: ids.serviceId, refresh: true }),
     hit: "discover",
   },
 ];
