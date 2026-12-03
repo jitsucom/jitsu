@@ -20,6 +20,7 @@
   "scripts": {
     "clean": "rm -rf ./dist ./compiled",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run",
     "build": "tsc && tsx build.mts",
     "cli": "tsx src/index.ts",
     "run": "pnpm build && node dist/main.js",
