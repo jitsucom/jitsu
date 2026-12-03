@@ -161,6 +161,20 @@ describe("POST /api/mcp/oauth/token", () => {
     }
   });
 
+  // The token endpoint answers only POST. A GET, HEAD or OPTIONS guesses nothing, so it must not use up the budget that a real
+  // refresh or code exchange from the same address depends on.
+  it("does not charge the token budget for methods the endpoint refuses with 405", async () => {
+    vi.stubEnv("MINUTE_RATE_LIMIT_ENABLED", "true");
+    vi.stubEnv("AUTH_ATTEMPT_RATE_LIMIT", "2");
+    const ip = "198.51.100.55";
+    for (const method of ["GET", "HEAD", "OPTIONS", "GET", "GET"]) {
+      const res = await call(tokenRoute, { ...badToken(ip), method });
+      expect(res.statusCode, method).toBe(405);
+    }
+    // the budget of 2 is whole: a first failed POST is a 401, not a 429
+    expect((await call(tokenRoute, badToken(ip))).statusCode).toBe(401);
+  });
+
   it("charges the address the request comes from when X-Real-IP is not trusted", async () => {
     vi.stubEnv("MINUTE_RATE_LIMIT_ENABLED", "true");
     vi.stubEnv("AUTH_ATTEMPT_RATE_LIMIT", "2");
