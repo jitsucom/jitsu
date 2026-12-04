@@ -40,15 +40,19 @@ function isNavigationTarget(node: ts.Node): boolean {
   return ts.isPropertyAccessExpression(node) && node.name.text === "href" && isBrowserLocation(node.expression);
 }
 
-/** The destination expression of a navigation node, or undefined when the node is not a navigation. */
-function destinationOf(node: ts.Node): ts.Expression | undefined {
+/**
+ * The destination expressions of a navigation node, none when the node is not a navigation. The Pages Router's push and replace
+ * take two URLs (the route to render and the URL to display), and each is a destination of its own.
+ */
+function destinationsOf(node: ts.Node): ts.Expression[] {
   // router.push(x), router.replace(x), location.assign(x), location.replace(x)
   if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
     const { expression: target, name } = node.expression;
     const router =
       ts.isIdentifier(target) && target.text === "router" && (name.text === "push" || name.text === "replace");
     const browser = isBrowserLocation(target) && (name.text === "assign" || name.text === "replace");
-    if (router || browser) return node.arguments[0];
+    if (router) return node.arguments.slice(0, 2);
+    if (browser) return node.arguments.slice(0, 1);
   }
   // location = x, window.location = x, location.href = x (an assignment, not a comparison or a declaration)
   if (
@@ -56,9 +60,9 @@ function destinationOf(node: ts.Node): ts.Expression | undefined {
     node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
     isNavigationTarget(node.left)
   ) {
-    return node.right;
+    return [node.right];
   }
-  return undefined;
+  return [];
 }
 
 /** The scope a declaration lives in: the closest block, function body or file around it. */
@@ -130,12 +134,18 @@ const readsBackTo = (expression: ts.Node): boolean => {
  * text is parsed with the TypeScript parser, so comments, strings, templates and regular expression literals are what the
  * language says they are and not what a pattern guesses.
  */
-export function scan(text: string) {
-  const source = ts.createSourceFile("scanned.tsx", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+export function scan(text: string, fileName = "scanned.tsx") {
+  // .ts and .tsx differ: <string>x is a type assertion in one and an element in the other
+  const source = ts.createSourceFile(
+    fileName,
+    text,
+    ts.ScriptTarget.Latest,
+    true,
+    fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+  );
   const found: { line: number; validated: boolean; reads: boolean }[] = [];
   const visit = (node: ts.Node) => {
-    const destination = destinationOf(node);
-    if (destination) {
+    for (const destination of destinationsOf(node)) {
       // a variable is followed to its definition visible at the navigation: the one of the handler the navigation is in
       const expression = (ts.isIdentifier(destination) && definitionOf(source, destination.text, node)) || destination;
       found.push({
@@ -156,7 +166,7 @@ const files = dirs
   .filter(file => file.text.includes("backTo"));
 
 const checked = files.flatMap(file =>
-  scan(file.text).map(n => ({ ...n, file: file.name, where: `${file.name}:${n.line}` }))
+  scan(file.text, file.name).map(n => ({ ...n, file: file.name, where: `${file.name}:${n.line}` }))
 );
 
 describe("navigations that use a backTo query value", () => {
@@ -234,6 +244,21 @@ describe("the scan", () => {
     expect(flagged('router.push(/^\\//.test(backTo) ? backTo : "/destinations")')).toBe(1);
     expect(flagged("router.push(/'/.test(x) ? backTo : '/destinations')")).toBe(1);
     expect(flagged("router.push(/[)]/.test(x) ? backTo : '/destinations')")).toBe(1);
+  });
+
+  it("checks the displayed URL (the second argument) of push and replace on its own", () => {
+    expect(flagged("router.push('/settings', backTo)")).toBe(1);
+    expect(flagged("router.replace('/settings', router.query.backTo)")).toBe(1);
+    expect(flagged("router.push(backTo, '/settings')")).toBe(1);
+    // validation of one argument does not cover the other
+    expect(flagged("router.push(resolveBackTo(slug, backTo) ?? '/x', backTo)")).toBe(1);
+    expect(flagged("router.push('/settings', undefined, { shallow: true })")).toBe(0);
+  });
+
+  it("parses a .ts file as TypeScript and a .tsx file as TSX", () => {
+    const assertion = "const view = <string>selectedView;\nrouter.push(backTo);";
+    expect(scan(assertion, "page.ts").filter(n => !n.validated && n.reads)).toHaveLength(1);
+    expect(scan("const el = <div>{x}</div>;\nrouter.push(backTo);", "page.tsx").filter(n => n.reads)).toHaveLength(1);
   });
 
   it("passes a destination that comes from resolveBackTo, directly or through a variable", () => {
