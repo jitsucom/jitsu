@@ -8,7 +8,7 @@ import { db } from "../db";
 import { consoleKv, type FireAndForget, type KvStore } from "../kv";
 import { clickhouse } from "../clickhouse";
 import { getServerLog } from "../log";
-import { AuthChecker } from "./auth";
+import { AuthChecker, carriesTokenShape } from "./auth";
 import { OAuthHandlers } from "./oauth";
 import { registerTools } from "./tools";
 import { ConfigObjectsService } from "../config-objects-service";
@@ -17,6 +17,7 @@ import { SyncService } from "../sync-service";
 import { DebugService } from "../debug-service";
 import { ReportsService } from "../reports-service";
 import { AuditLogService } from "../audit-log-service";
+import { beginAuthAttempt, noAuthAttempt } from "../rate-limit/auth";
 
 const log = getServerLog("mcp-server");
 
@@ -88,8 +89,21 @@ export class McpServer {
   // SSE reconnect / persistent sessions require an external event bus and
   // can be added in a follow-up when real tools need it.
   handleMcpRequest = async (req: NextApiRequest, res: NextApiResponse) => {
-    const authInfo = await this.auth.requireAccessToken(req, res);
-    if (!authInfo) return; // 401 already sent
+    // an address that keeps failing to authenticate is refused before its token is looked up, and every failure counts. The
+    // place in the budget is held while the token is checked, so parallel requests cannot all get through before the first
+    // failure is counted. A request with no token in the `tokenId:secret` shape looks nothing up and guesses nothing: it is
+    // answered 401 (with the pointer to the OAuth metadata that discovery needs) and neither counts nor is refused
+    const attempt = carriesTokenShape(req) ? await beginAuthAttempt(req, res) : noAuthAttempt;
+    if (!attempt) return;
+    let authInfo;
+    try {
+      authInfo = await this.auth.requireAccessToken(req, res);
+      // 401 already sent
+      if (!authInfo) await attempt.recordFailure();
+    } finally {
+      attempt.release();
+    }
+    if (!authInfo) return;
 
     const sdkServer = new SdkMcpServer({ name: "jitsu", version: "0.1.0" });
     registerTools(sdkServer, {

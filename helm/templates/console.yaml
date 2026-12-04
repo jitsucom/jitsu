@@ -84,13 +84,19 @@ spec:
             # `jitsu-console-maintenance` (optional ConfigMap, key
             # `maintenance.json`). Manage via
             # webapps/console/scripts/maintenance-mode.sh.
-            {{- include "jitsu-dev.env" (dict "ctx" . "service" "console"
-                  "extra" (dict
-                    "BULKER_PORT" ""
-                    "ROTOR_PORT" ""
-                    "SYNCCTL_PORT" ""
-                    "INGMGR_PORT" ""
-                    "MAINTENANCE_CONFIG_FILE" "/etc/jitsu/maintenance/maintenance.json")) | nindent 12 }}
+            # AUTH_TRUST_X_REAL_IP: the chart's default applies to the console only (no other workload reads it, and
+            # adding it elsewhere would restart them on upgrade). It is left out when env.common sets it, so that value
+            # is not outranked; env.console still wins over both.
+            {{- $consoleExtra := dict
+                  "BULKER_PORT" ""
+                  "ROTOR_PORT" ""
+                  "SYNCCTL_PORT" ""
+                  "INGMGR_PORT" ""
+                  "MAINTENANCE_CONFIG_FILE" "/etc/jitsu/maintenance/maintenance.json" }}
+            {{- if not (hasKey (.Values.env.common | default dict) "AUTH_TRUST_X_REAL_IP") }}
+            {{- $_ := set $consoleExtra "AUTH_TRUST_X_REAL_IP" "false" }}
+            {{- end }}
+            {{- include "jitsu-dev.env" (dict "ctx" . "service" "console" "extra" $consoleExtra) | nindent 12 }}
           volumeMounts:
             - name: project
               mountPath: /project
