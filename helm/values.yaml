@@ -46,6 +46,14 @@ env:
   # Common to all services
   common:
     LOG_FORMAT: "text"
+    # Which address the anonymous login and MCP rate limits charge. This chart exposes the console through a LoadBalancer with no
+    # proxy that overwrites X-Real-IP, so the console must not trust that header here (a caller could pick its own address):
+    # the connection's address is charged instead. If the LoadBalancer hides the client address (the chart does not set
+    # externalTrafficPolicy, and with the Kubernetes default the source can be a node), all clients then share one budget. Set
+    # "true" only when every request reaches the console through a proxy that sets X-Real-IP.
+    # Set here, in the lowest layer, so that an operator's own value in env.common or in env.console wins over it. Only the console
+    # reads it. See webapps/console/docs/auth-rate-limits.md
+    AUTH_TRUST_X_REAL_IP: "false"
   # Per-service overrides — a key set here wins over env.common, computed
   # URLs (CONSOLE_URL, REPOSITORY_URL, ...) and chart defaults for that service
   ingest: {}
@@ -60,13 +68,6 @@ env:
     ENABLE_CREDENTIALS_LOGIN: true
     SEED_USER_EMAIL: admin@example.com
     SEED_USER_PASSWORD: changeme
-    # Which address the anonymous login and MCP rate limits charge. This chart exposes the console through a LoadBalancer with no
-    # proxy that overwrites X-Real-IP, so the console must not trust that header here (a caller could pick its own address):
-    # the connection's address is charged instead. If the LoadBalancer hides the client address (the chart does not set
-    # externalTrafficPolicy, and with the Kubernetes default the source can be a node), all clients then share one budget. Set
-    # "true" only when every request reaches the console through a proxy that sets X-Real-IP.
-    # See webapps/console/docs/auth-rate-limits.md
-    AUTH_TRUST_X_REAL_IP: "false"
     JITSU_PUBLIC_URL: "http://localhost:3000"
     JWT_SECRET: "dev-jwt-secret-change-in-production"
     SYNCS_ENABLED: true

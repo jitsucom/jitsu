@@ -37,6 +37,16 @@ class ConsoleAuthEnvTest(unittest.TestCase):
         env = console_env({"env": {"console": {"AUTH_TRUST_X_REAL_IP": "true"}}})
         self.assertEqual(env["AUTH_TRUST_X_REAL_IP"], "true")
 
+    # The chart's default must lose to both places an operator can set it: env.common (every service) and env.console. A default
+    # in the per-service block outranks env.common, so an operator who had trusted the header there would be switched off.
+    def test_an_explicit_common_setting_still_wins(self):
+        env = console_env({"env": {"common": {"AUTH_TRUST_X_REAL_IP": "true"}}})
+        self.assertEqual(env["AUTH_TRUST_X_REAL_IP"], "true")
+
+    def test_the_console_setting_wins_over_the_common_one(self):
+        env = console_env({"env": {"common": {"AUTH_TRUST_X_REAL_IP": "true"}, "console": {"AUTH_TRUST_X_REAL_IP": "false"}}})
+        self.assertEqual(env["AUTH_TRUST_X_REAL_IP"], "false")
+
 
 if __name__ == "__main__":
     unittest.main()
