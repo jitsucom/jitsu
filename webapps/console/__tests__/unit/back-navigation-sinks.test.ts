@@ -1,14 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import ts from "typescript";
 
 // A `backTo` query value is chosen by whoever sends the link, so the place a navigation goes to has to come from resolveBackTo
 // (lib/auth-redirect.ts). This reads the source of the pages and components, finds every navigation (router.push,
 // router.replace, location.assign, location.replace, and an assignment to location or location.href), takes the destination it
-// is given (the argument, or the variable it names, followed to the definition just before it in the same file, so each
-// handler gets its own) and asks of that destination: does it come from resolveBackTo, and if not, does it still read a backTo?
-// A destination that reads a backTo without resolveBackTo is a failure. It is a text scan: it follows a variable defined in the
-// same file with const or let, not a value that is passed through a function, a property or another file.
+// is given (the argument, or the variable it names, followed to the definition visible at that point, so each handler gets
+// its own) and asks of that destination: does it come from resolveBackTo, and if not, does it still read a backTo?
+// A destination that reads a backTo without resolveBackTo is a failure. The files are parsed with the TypeScript parser, so
+// comments, strings, templates and regular expression literals are read as the language reads them. A variable is followed to
+// its definition in the same file, not a value that is passed through a function, a property or another file.
 const root = path.resolve(__dirname, "../..");
 const dirs = ["pages", "components"];
 
@@ -20,109 +22,132 @@ function sources(dir: string): string[] {
   });
 }
 
-/** The text from `start` up to the `)` that closes the call, or up to the `;` or the closing bracket that ends an assignment. */
-function until(text: string, start: number, stop: (c: string, depth: number) => boolean): string {
-  let depth = 0;
-  let i = start;
-  for (; i < text.length; i++) {
-    const c = text[i];
-    if (c === '"' || c === "'" || c === "`") {
-      // a string literal: its brackets and semicolons are text, not structure (a template's ${...} is not followed into)
-      for (i++; i < text.length && text[i] !== c; i++) if (text[i] === "\\") i++;
-      continue;
-    }
-    if (stop(c, depth)) break;
-    if (c === "(" || c === "[" || c === "{") depth++;
-    else if (c === ")" || c === "]" || c === "}") depth--;
-  }
-  return text.slice(start, i).trim();
+const GLOBALS = new Set(["window", "document", "self", "top", "parent", "globalThis"]);
+
+/** True for `location`, `window.location`, `window.document.location` and the like: the browser's location, not a property of some other object. */
+function isBrowserLocation(node: ts.Node): boolean {
+  if (ts.isIdentifier(node)) return node.text === "location";
+  if (ts.isPropertyAccessExpression(node) && node.name.text === "location") return isGlobalChain(node.expression);
+  return false;
+}
+function isGlobalChain(node: ts.Node): boolean {
+  if (ts.isIdentifier(node)) return GLOBALS.has(node.text);
+  return ts.isPropertyAccessExpression(node) && GLOBALS.has(node.name.text) && isGlobalChain(node.expression);
+}
+/** `location`, `location.href` and their `window.` / `document.` forms: something that can be assigned to in order to navigate. */
+function isNavigationTarget(node: ts.Node): boolean {
+  if (isBrowserLocation(node)) return true;
+  return ts.isPropertyAccessExpression(node) && node.name.text === "href" && isBrowserLocation(node.expression);
 }
 
-/**
- * The text with its comments replaced by spaces (line breaks kept, so offsets and line numbers stay the same). A quote or a
- * bracket in a comment is not code, and a `//` inside a string ("https://...") is not a comment.
- */
-function withoutComments(text: string): string {
-  let out = "";
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (c === '"' || c === "'" || c === "`") {
-      let j = i + 1;
-      for (; j < text.length && text[j] !== c; j++) if (text[j] === "\\") j++;
-      out += text.slice(i, j + 1);
-      i = j;
-    } else if (c === "/" && text[i + 1] === "/") {
-      for (; i < text.length && text[i] !== "\n"; i++) out += " ";
-      out += "\n";
-    } else if (c === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2);
-      const stop = end < 0 ? text.length : end + 2;
-      out += text.slice(i, stop).replace(/[^\n]/g, " ");
-      i = stop - 1;
-    } else {
-      out += c;
-    }
-  }
-  return out;
-}
-
-/** Each navigation of a file: the text of its destination, where it is in the file and the line it starts on. */
-function navigations(text: string): { destination: string; index: number; line: number }[] {
-  const found: { destination: string; index: number; line: number }[] = [];
-  const add = (index: number, destination: string) =>
-    found.push({ destination, index, line: text.slice(0, index).split("\n").length });
+/** The destination expression of a navigation node, or undefined when the node is not a navigation. */
+function destinationOf(node: ts.Node): ts.Expression | undefined {
   // router.push(x), router.replace(x), location.assign(x), location.replace(x)
-  for (const match of text.matchAll(/(?:router\.(?:push|replace)|location\.(?:assign|replace))\(/g)) {
-    add(
-      match.index!,
-      until(text, match.index! + match[0].length, (c, depth) => c === ")" && depth === 0)
-    );
+  if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+    const { expression: target, name } = node.expression;
+    const router =
+      ts.isIdentifier(target) && target.text === "router" && (name.text === "push" || name.text === "replace");
+    const browser = isBrowserLocation(target) && (name.text === "assign" || name.text === "replace");
+    if (router || browser) return node.arguments[0];
   }
-  // location = x, window.location = x, location.href = x (not a comparison)
-  for (const match of text.matchAll(
-    /(?<!\b(?:const|let|var)\s+)(?<![\w$.])(?:(?:window|document|self|top|parent|globalThis)\.)*location(?:\.href)?\s*=(?![=>])/g
-  )) {
-    add(
-      match.index!,
-      until(
-        text,
-        match.index! + match[0].length,
-        (c, depth) => (c === ";" && depth === 0) || (depth === 0 && /[)\]}]/.test(c))
-      )
-    );
+  // location = x, window.location = x, location.href = x (an assignment, not a comparison or a declaration)
+  if (
+    ts.isBinaryExpression(node) &&
+    node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+    isNavigationTarget(node.left)
+  ) {
+    return node.right;
   }
-  return found;
+  return undefined;
 }
+
+/** The scope a declaration lives in: the closest block, function body or file around it. */
+function scopeOf(node: ts.Node): ts.Node {
+  let scope: ts.Node = node.parent;
+  while (scope.parent && !ts.isBlock(scope) && !ts.isSourceFile(scope) && !ts.isCaseBlock(scope)) scope = scope.parent;
+  return scope;
+}
+
+/** The initializer of the variable `name` that is visible at `at`: declared before it, in a scope that holds it, closest first. */
+function definitionOf(source: ts.SourceFile, name: string, at: ts.Node): ts.Expression | undefined {
+  let found: ts.VariableDeclaration | undefined;
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === name &&
+      node.initializer &&
+      node.getStart() < at.getStart()
+    ) {
+      const scope = scopeOf(node.parent.parent ?? node);
+      if (
+        scope.getStart() <= at.getStart() &&
+        at.getEnd() <= scope.getEnd() &&
+        (!found || node.getStart() > found.getStart())
+      ) {
+        found = node;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found?.initializer;
+}
+
+const fromResolveBackTo = (expression: ts.Node): boolean => {
+  let found = false;
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "resolveBackTo")
+      found = true;
+    ts.forEachChild(node, visit);
+  };
+  visit(expression);
+  return found;
+};
+
+// A backTo that is read: an identifier, a property or a string key named backTo. A value that is encoded into a query string
+// (encodeURIComponent(backTo)) is not a navigation to it, and a "backTo=" in a string is only text.
+const readsBackTo = (expression: ts.Node): boolean => {
+  let found = false;
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "encodeURIComponent")
+      return;
+    if (ts.isIdentifier(node) && node.text === "backTo") found = true;
+    if (
+      ts.isElementAccessExpression(node) &&
+      ts.isStringLiteralLike(node.argumentExpression) &&
+      node.argumentExpression.text === "backTo"
+    )
+      found = true;
+    ts.forEachChild(node, visit);
+  };
+  visit(expression);
+  return found;
+};
 
 /**
- * `const name = <expression>;` and `let name = <expression>;` of a file, with where each one is. The expression is read ahead,
- * not consumed, so a definition inside the expression of another (a handler that is itself a const) is found too.
+ * Every navigation of a source text, with whether its destination comes from resolveBackTo and whether it reads a backTo. The
+ * text is parsed with the TypeScript parser, so comments, strings, templates and regular expression literals are what the
+ * language says they are and not what a pattern guesses.
  */
-function definitions(text: string): { name: string; expression: string; index: number }[] {
-  return [...text.matchAll(/\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?=([^;]+);)/g)].map(m => ({
-    name: m[1],
-    expression: m[2],
-    index: m.index!,
-  }));
-}
-
-const fromResolveBackTo = (expression: string) => expression.includes("resolveBackTo(");
-// A backTo that is read, not the "backTo=" key of a query string, and not a value that is encoded into a query string.
-const readsBackTo = (expression: string) =>
-  /(?<![&?\w])backTo\b(?!=)/.test(expression.replace(/encodeURIComponent\((?:[^()]|\([^()]*\))*\)/g, ""));
-
-/** Every navigation of a source text, with whether its destination comes from resolveBackTo and whether it reads a backTo. */
-export function scan(source: string) {
-  const text = withoutComments(source);
-  const defs = definitions(text);
-  return navigations(text).map(({ destination, index, line }) => {
-    // the definition of the variable that is closest before the navigation: the one of the handler the navigation is in
-    const own = /^[A-Za-z_$][\w$]*$/.test(destination)
-      ? defs.filter(d => d.name === destination && d.index < index).pop()
-      : undefined;
-    const expression = own ? own.expression : destination;
-    return { line, validated: fromResolveBackTo(expression), reads: readsBackTo(expression) };
-  });
+export function scan(text: string) {
+  const source = ts.createSourceFile("scanned.tsx", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const found: { line: number; validated: boolean; reads: boolean }[] = [];
+  const visit = (node: ts.Node) => {
+    const destination = destinationOf(node);
+    if (destination) {
+      // a variable is followed to its definition visible at the navigation: the one of the handler the navigation is in
+      const expression = (ts.isIdentifier(destination) && definitionOf(source, destination.text, node)) || destination;
+      found.push({
+        line: source.getLineAndCharacterOfPosition(node.getStart()).line + 1,
+        validated: fromResolveBackTo(expression),
+        reads: readsBackTo(expression),
+      });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
 }
 
 const files = dirs
@@ -168,7 +193,7 @@ describe("the scan", () => {
     expect(flagged("location.href = `${backTo}`;")).toBe(1);
     expect(flagged("window.location.assign(backTo)")).toBe(1);
     expect(flagged("window.location.replace(backTo)")).toBe(1);
-    expect(flagged("onSuccess={() => (window.location.href = backTo)}")).toBe(1);
+    expect(flagged("const go = () => (window.location.href = backTo);")).toBe(1);
   });
 
   it("does not flag a comparison, a location read, or a navigation that does not use a backTo", () => {
@@ -203,6 +228,12 @@ describe("the scan", () => {
     expect(scan(comment)).toHaveLength(1);
     expect(flagged("router.push(x ? '/a' // it's a bracket ) here\n : backTo)")).toBe(1);
     expect(flagged("router.push(/* ) */ backTo)")).toBe(1);
+  });
+
+  it("is not thrown off by a regular expression literal", () => {
+    expect(flagged('router.push(/^\\//.test(backTo) ? backTo : "/destinations")')).toBe(1);
+    expect(flagged("router.push(/'/.test(x) ? backTo : '/destinations')")).toBe(1);
+    expect(flagged("router.push(/[)]/.test(x) ? backTo : '/destinations')")).toBe(1);
   });
 
   it("passes a destination that comes from resolveBackTo, directly or through a variable", () => {
