@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
 import { backfillGrandfathered } from "../../lib/server/domain-backfill";
@@ -274,6 +276,83 @@ describe("backfillGrandfathered", () => {
     vi.restoreAllMocks();
     const row = await claim(n, a.workspace.id);
     expect(row).toMatchObject({ status: "verified", verifiedVia: n, verifiedValue: "the-proof" });
+  });
+
+  // skipDuplicates turns a unique-index conflict into a zero-row insert. The report has to say what is the case, not that the
+  // workspace is covered.
+  it("reports raced, not already grandfathered, when another workspace became the verified owner after the backfill read", async () => {
+    await prisma().$executeRawUnsafe(readFileSync(path.join(__dirname, "../../prisma/domain-claim.sql"), "utf8"));
+    const a = await seedWorkspace();
+    const b = await seedWorkspace();
+    const n = name("lostrace");
+    await stream(a.workspace.id, [n]);
+    const real = prisma().domainClaim.findMany.bind(prisma().domainClaim);
+    vi.spyOn(prisma().domainClaim, "findMany").mockImplementation((async (args: any) => {
+      const rows = await real(args);
+      await prisma().domainClaim.create({
+        data: {
+          workspaceId: b.workspace.id,
+          domain: n,
+          status: "verified",
+          verifiedAt: new Date(),
+          verifiedValue: "v",
+        },
+      });
+      return rows;
+    }) as any);
+    const report = await run({ dryRun: false });
+    vi.restoreAllMocks();
+    expect(mine(report.raced, [n])).toEqual([{ domain: n, workspaceId: a.workspace.id }]);
+    expect(mine(report.alreadyGrandfathered, [n])).toEqual([]);
+  });
+
+  it("grandfathers a name whose pending row appears between its update and its insert, instead of reporting it covered", async () => {
+    const a = await seedWorkspace();
+    const n = name("latepending");
+    await stream(a.workspace.id, [n]);
+    const real = prisma().domainClaim.updateMany.bind(prisma().domainClaim);
+    let recorded = false;
+    vi.spyOn(prisma().domainClaim, "updateMany").mockImplementation((async (args: any) => {
+      const result = await real(args);
+      if (!recorded) {
+        recorded = true;
+        // an editor saves the stream: observe mode records the pending claim right after the backfill's update found no row
+        await prisma().domainClaim.create({ data: { workspaceId: a.workspace.id, domain: n } });
+      }
+      return result;
+    }) as any);
+    const report = await run({ dryRun: false });
+    vi.restoreAllMocks();
+    expect((await claim(n, a.workspace.id))?.status).toBe("grandfathered");
+    expect(mine(report.alreadyGrandfathered, [n])).toEqual([]);
+    expect(mine(report.grandfathered, [n])).toEqual([{ domain: n, workspaceId: a.workspace.id, was: "none" }]);
+  });
+
+  // candidateNames leaves out the name itself when its challenge host would be too long, so the parents are not at index 1 any more
+  it("still reports the overlap of a name too long for its own record and its parent", async () => {
+    const parentName = [
+      "p".repeat(60),
+      "q".repeat(60),
+      "r".repeat(40),
+      `x${randomId(6).toLowerCase()}`,
+      "example",
+      "com",
+    ].join(".");
+    const child = `${"c".repeat(60)}.${parentName}`;
+    expect(child.length).toBeGreaterThanOrEqual(237);
+    expect(child.length).toBeLessThanOrEqual(253);
+    expect(parentName.length + 17).toBeLessThanOrEqual(253);
+    const a = await seedWorkspace();
+    const b = await seedWorkspace();
+    await stream(a.workspace.id, [parentName]);
+    await stream(b.workspace.id, [child]);
+    const report = await run({ dryRun: true });
+    expect(report.overlaps.filter(o => o.parent.domain === parentName && o.child.domain === child)).toEqual([
+      {
+        parent: { domain: parentName, workspaceId: a.workspace.id },
+        child: { domain: child, workspaceId: b.workspace.id },
+      },
+    ]);
   });
 
   it("counts: how many claims, names and workspaces it saw", async () => {

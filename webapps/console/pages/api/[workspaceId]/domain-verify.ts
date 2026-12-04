@@ -26,21 +26,23 @@ export default createRoute()
     }),
   })
   .handler(async ({ user, query: { workspaceId: idOrSlug }, body }) => {
-    // recording a result is a change to the workspace, like provisioning an ingress entry: membership alone is not enough
-    await verifyAccessWithRole(user, idOrSlug, "editEntities");
-    if (!verificationActive()) {
-      throw new ApiError("Domain verification is not enabled", { status: 404 });
-    }
-    // The route is reachable by a workspace's slug as well as its id. The access check resolves a slug for its own use only: the
-    // proof, the claim and the rate limit are kept under the id, which is what the editor, the backfill and the export read.
-    const workspace = await db.prisma().workspace.findFirst({
+    // The route is reachable by a workspace's slug as well as its id. The workspace is resolved ONCE, and its id is what the
+    // permission check, the rate limit, the proof and the claim all use: the proof is kept under the id (what the editor, the
+    // backfill and the export read), and a slug that moves to another workspace in between cannot move the write with it.
+    const found = await db.prisma().workspace.findFirst({
       where: { OR: [{ id: idOrSlug }, { slug: idOrSlug }] },
       select: { id: true },
     });
-    if (!workspace) {
+    const workspaceId = found?.id ?? idOrSlug;
+    // recording a result is a change to the workspace, like provisioning an ingress entry: membership alone is not enough.
+    // An unknown workspace is refused here the same way as one the caller is not a member of.
+    await verifyAccessWithRole(user, workspaceId, "editEntities");
+    if (!found) {
       throw new ApiError(`Workspace ${idOrSlug} not found`, { status: 404 });
     }
-    const workspaceId = workspace.id;
+    if (!verificationActive()) {
+      throw new ApiError("Domain verification is not enabled", { status: 404 });
+    }
     const domain = normalizeName(body.domain);
     if (!checkDomain(domain)) {
       throw new ApiError(`Domain ${domain} is not a valid domain name`, { status: 400 });

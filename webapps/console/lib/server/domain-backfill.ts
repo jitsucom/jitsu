@@ -139,7 +139,8 @@ export async function backfillGrandfathered(
 
   // a name and a name under it, claimed by different workspaces
   for (const [child, childWs] of claimants) {
-    for (const parent of candidateNames(child).slice(1)) {
+    // every name that proves a parent: the candidates other than the name itself (which may not be among them when it is too long)
+    for (const parent of candidateNames(child).filter(c => c !== child)) {
       const parentWs = claimants.get(parent);
       if (!parentWs) {
         continue;
@@ -183,16 +184,35 @@ export async function backfillGrandfathered(
         });
         written = created.count > 0;
       }
-      if (written) {
-        report.grandfathered.push(w);
-      } else {
-        // a row that is not pending exists now: it stays as it is, and the report says what it is
-        const row = await prisma.domainClaim.findUnique({
-          where: { workspaceId_domain: { workspaceId: w.workspaceId, domain: w.domain } },
-        });
-        const target = row?.status === "verified" ? report.alreadyVerified : report.alreadyGrandfathered;
-        target.push({ domain: w.domain, workspaceId: w.workspaceId });
+      if (!written) {
+        // The insert wrote nothing: a row exists now, or another workspace owns the name (skipDuplicates also swallows the unique
+        // index of the one-owner rule). Say what is the case instead of that the workspace is covered.
+        const where = { workspaceId_domain: { workspaceId: w.workspaceId, domain: w.domain } };
+        let row = await prisma.domainClaim.findUnique({ where });
+        if (row?.status === "pending") {
+          // a pending claim was recorded between the update and the insert (an editor saved the stream)
+          const again = await prisma.domainClaim.updateMany({
+            where: { workspaceId: w.workspaceId, domain: w.domain, status: "pending" },
+            data: { status: "grandfathered", verifiedAt: now, verifiedVia: null, verifiedValue: null, lastError: null },
+          });
+          written = again.count > 0;
+          if (!written) {
+            row = await prisma.domainClaim.findUnique({ where });
+          }
+        }
+        if (!written) {
+          if (row?.status === "verified") {
+            report.alreadyVerified.push({ domain: w.domain, workspaceId: w.workspaceId });
+          } else if (row?.status === "grandfathered") {
+            report.alreadyGrandfathered.push({ domain: w.domain, workspaceId: w.workspaceId });
+          } else {
+            // no usable row of ours and nothing was written: another workspace became the owner after the check above
+            report.raced.push({ domain: w.domain, workspaceId: w.workspaceId });
+          }
+          continue;
+        }
       }
+      report.grandfathered.push(w);
     } catch (e: any) {
       // the partial unique index (prisma/domain-claim.sql): another workspace became the owner after the check above
       if (e?.code !== "P2002") {

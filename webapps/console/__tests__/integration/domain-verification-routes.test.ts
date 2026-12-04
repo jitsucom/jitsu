@@ -259,6 +259,36 @@ describe("POST domain-verify", () => {
     expect((await post(w, n)).body).toMatchObject({ outcome: "verified" });
   });
 
+  // verifyAccessWithRole resolves the slug for the permission check, and the handler resolves it again to find the id. If the slug
+  // moves to another workspace in between, the write must not land on the workspace the caller was never authorised for.
+  it("authorises and writes for the same workspace, even when the slug moves in between", async () => {
+    observe();
+    const n = name();
+    const mine = await workspaceWith(n);
+    const other = await seedWorkspace();
+    const slug = mine.workspace.slug as string;
+    const real = deps().prisma.workspace.findFirst.bind(deps().prisma.workspace);
+    let lookups = 0;
+    const spy = vi.spyOn(deps().prisma.workspace, "findFirst").mockImplementation(((args: any) => {
+      const found = real(args);
+      if (++lookups === 1) {
+        // the slug is handed to another workspace right after the permission check has resolved it
+        return found.then(async (w: any) => {
+          await deps().prisma.workspace.update({ where: { id: mine.workspace.id }, data: { slug: `${slug}-moved` } });
+          await deps().prisma.workspace.update({ where: { id: other.workspace.id }, data: { slug } });
+          return w;
+        });
+      }
+      return found;
+    }) as any);
+    try {
+      await call(domainVerifyRoute, "POST", mine.key, { query: { workspaceId: slug }, body: { domain: n } });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await deps().prisma.domainClaim.count({ where: { workspaceId: other.workspace.id } })).toBe(0);
+  });
+
   it("answers 404 for a slug or an id of no workspace, and records nothing", async () => {
     observe();
     const n = name();
