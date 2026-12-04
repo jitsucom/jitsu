@@ -46,6 +46,7 @@ import omit from "lodash/omit";
 import { EditorToolbar } from "../../components/EditorToolbar/EditorToolbar";
 import { DestinationConnections } from "../../components/DestinationConnections/DestinationConnections";
 import { reverseDestinationMetadata } from "@jitsu/destination-functions/src/reverse-etl/catalog";
+import { resolveBackTo } from "../../lib/auth-redirect";
 
 const log = getLog("destinations");
 const Loader: React.FC<{}> = () => {
@@ -830,7 +831,11 @@ const DestinationsList: React.FC<{ type?: string }> = ({ type }) => {
           }}
           dismiss={async () => {
             await setShowCatalog(false)
-              .then(() => router.push(`/${workspace.slugOrId}${router.query.backTo || "/destinations"}`))
+              .then(() =>
+                router.push(
+                  resolveBackTo(workspace.slugOrId, router.query.backTo) ?? `/${workspace.slugOrId}/destinations`
+                )
+              )
               .then(() => setRefresh(new Date()));
           }}
         />
