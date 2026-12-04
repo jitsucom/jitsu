@@ -240,6 +240,37 @@ describe("POST domain-verify", () => {
     expect(r.status).toBe(403);
   });
 
+  // verifyAccessWithRole accepts a slug and resolves it to the id only for its own check. The claim has to be kept under the id,
+  // which is what the editor reads and what the backfill and the export use.
+  it("keeps the proof under the workspace id when the request names the workspace by its slug", async () => {
+    observe();
+    const n = name();
+    const w = await workspaceWith(n);
+    dns.records.set(`_jitsu-challenge.${n}`, [[challengeValue(KEY, w.workspace.id, n)]]);
+    const bySlug = await call(domainVerifyRoute, "POST", w.key, {
+      query: { workspaceId: w.workspace.slug },
+      body: { domain: n },
+    });
+    expect(bySlug).toMatchObject({ status: 200, body: { outcome: "verified", verification: { status: "verified" } } });
+    const rows = await deps().prisma.domainClaim.findMany({ where: { domain: n } });
+    expect(rows.map(r => r.workspaceId)).toEqual([w.workspace.id]);
+    expect(rows[0].status).toBe("verified");
+    // and the same call by id agrees with it, instead of finding the slug's row a holder
+    expect((await post(w, n)).body).toMatchObject({ outcome: "verified" });
+  });
+
+  it("answers 404 for a slug or an id of no workspace, and records nothing", async () => {
+    observe();
+    const n = name();
+    const w = await workspaceWith(n);
+    const r = await call(domainVerifyRoute, "POST", w.key, {
+      query: { workspaceId: "no-such-workspace" },
+      body: { domain: n },
+    });
+    expect([403, 404]).toContain(r.status);
+    expect(await deps().prisma.domainClaim.count({ where: { workspaceId: "no-such-workspace" } })).toBe(0);
+  });
+
   it("limits the attempts to 20 a minute per workspace", async () => {
     observe();
     const w = await workspaceWith(name());

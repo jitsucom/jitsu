@@ -25,12 +25,22 @@ export default createRoute()
       verification: DomainVerificationInfo.optional(),
     }),
   })
-  .handler(async ({ user, query: { workspaceId }, body }) => {
+  .handler(async ({ user, query: { workspaceId: idOrSlug }, body }) => {
     // recording a result is a change to the workspace, like provisioning an ingress entry: membership alone is not enough
-    await verifyAccessWithRole(user, workspaceId, "editEntities");
+    await verifyAccessWithRole(user, idOrSlug, "editEntities");
     if (!verificationActive()) {
       throw new ApiError("Domain verification is not enabled", { status: 404 });
     }
+    // The route is reachable by a workspace's slug as well as its id. The access check resolves a slug for its own use only: the
+    // proof, the claim and the rate limit are kept under the id, which is what the editor, the backfill and the export read.
+    const workspace = await db.prisma().workspace.findFirst({
+      where: { OR: [{ id: idOrSlug }, { slug: idOrSlug }] },
+      select: { id: true },
+    });
+    if (!workspace) {
+      throw new ApiError(`Workspace ${idOrSlug} not found`, { status: 404 });
+    }
+    const workspaceId = workspace.id;
     const domain = normalizeName(body.domain);
     if (!checkDomain(domain)) {
       throw new ApiError(`Domain ${domain} is not a valid domain name`, { status: 400 });

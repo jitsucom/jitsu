@@ -139,6 +139,31 @@ describe("verifyClaim", () => {
     expect(await claimState(deps().prisma, a.workspace.id, n)).toMatchObject({ status: "verified" });
   });
 
+  // isDomainAvailable lets a name go when its workspace is deleted (the objects stay in the table, but no longer route). A claim row
+  // of that workspace must not hold the name either: the new owner could otherwise never verify it, and the one-owner index would
+  // refuse the second row for good.
+  it("does not let the claim of a deleted workspace hold the name: the new owner verifies it, and the old row is released", async () => {
+    const old = await seedWorkspace();
+    const next = await seedWorkspace();
+    const n = name("reused");
+    expect(
+      await verifyClaim(deps().prisma, old.workspace.id, n, {
+        resolver: hosting({ [`_jitsu-challenge.${n}`]: [challengeValue(KEY, old.workspace.id, n)] }),
+        keys: [KEY],
+      })
+    ).toEqual({ outcome: "verified" });
+    await applyOneOwnerIndex();
+    await deps().prisma.workspace.update({ where: { id: old.workspace.id }, data: { deleted: true } });
+
+    const r = await verifyClaim(deps().prisma, next.workspace.id, n, {
+      resolver: hosting({ [`_jitsu-challenge.${n}`]: [challengeValue(KEY, next.workspace.id, n)] }),
+      keys: [KEY],
+    });
+    expect(r).toEqual({ outcome: "verified" });
+    const all = await deps().prisma.domainClaim.findMany({ where: { domain: n } });
+    expect(all.map(row => [row.workspaceId, row.status])).toEqual([[next.workspace.id, "verified"]]);
+  });
+
   it("with the one-owner index, simultaneous proofs of one name give exactly one verified owner", async () => {
     await applyOneOwnerIndex();
     await applyOneOwnerIndex(); // safe to repeat

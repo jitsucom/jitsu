@@ -309,3 +309,40 @@ describe("allowVerifyAttempt", () => {
     expect(allowVerifyAttempt(ws, 1_000 + 60_001)).toBe(true);
   });
 });
+
+describe("names whose challenge host would be too long", () => {
+  // _jitsu-challenge. adds 17 characters, and a DNS name is at most 253. A valid hostname of 237 to 253 characters can be claimed,
+  // but no record can be published at its own challenge host: it must not be offered, and its ancestors still can be.
+  const long = (n: number) => {
+    const label = "a".repeat(60);
+    const parts: string[] = [];
+    let name = "";
+    while (name.length < n) {
+      parts.push(label);
+      name = parts.join(".") + ".example.com";
+    }
+    return name.slice(name.length - n).replace(/^\./, "x.");
+  };
+
+  it("never offers a record whose host is longer than 253 characters", () => {
+    for (const length of [236, 237, 245, 253]) {
+      const name = long(length);
+      expect(name.length).toBe(length);
+      for (const candidate of candidateNames(name)) {
+        expect(challengeHost(candidate).length, `${length}: ${candidate.length}`).toBeLessThanOrEqual(253);
+      }
+      for (const record of challengeRecords("ws", name, ["k"])) {
+        expect(record.host.length).toBeLessThanOrEqual(253);
+      }
+    }
+  });
+
+  it("still offers the ancestors that fit, and the name itself while it fits", () => {
+    const fits = long(236);
+    expect(candidateNames(fits)[0]).toBe(fits);
+    const tooLong = long(240);
+    const candidates = candidateNames(tooLong);
+    expect(candidates).not.toContain(tooLong);
+    expect(candidates.length).toBeGreaterThan(0);
+  });
+});

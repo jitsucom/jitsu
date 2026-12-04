@@ -223,9 +223,11 @@ describe("backfillGrandfathered", () => {
     const fine = name("fine");
     await stream(a.workspace.id, [raced]);
     await stream(b.workspace.id, [fine]);
-    const real = prisma().domainClaim.upsert.bind(prisma().domainClaim);
-    vi.spyOn(prisma().domainClaim, "upsert").mockImplementation(((args: any) => {
-      if (args.where.workspaceId_domain.domain === raced) {
+    // the backfill no longer upserts (an upsert overwrites a row that became verified in the meantime): a name with no row is
+    // created with createMany, and that is the call where the unique index of another owner shows up
+    const real = prisma().domainClaim.createMany.bind(prisma().domainClaim);
+    vi.spyOn(prisma().domainClaim, "createMany").mockImplementation(((args: any) => {
+      if (args.data[0].domain === raced) {
         return Promise.reject(Object.assign(new Error("unique violation"), { code: "P2002" }));
       }
       return real(args);
@@ -234,6 +236,44 @@ describe("backfillGrandfathered", () => {
     expect(mine(report.raced, [raced])).toEqual([{ domain: raced, workspaceId: a.workspace.id }]);
     expect((await claim(fine, b.workspace.id))?.status).toBe("grandfathered");
     expect(await claim(raced)).toBeNull();
+  });
+
+  it("does not count the claim of a deleted workspace as a holder: the live workspace is grandfathered and the old row is released", async () => {
+    const gone = await seedWorkspace();
+    const live = await seedWorkspace();
+    const n = name("reused");
+    await prisma().domainClaim.create({
+      data: { workspaceId: gone.workspace.id, domain: n, status: "grandfathered", verifiedAt: new Date() },
+    });
+    await prisma().workspace.update({ where: { id: gone.workspace.id }, data: { deleted: true } });
+    await stream(live.workspace.id, [n]);
+    const report = await run({ dryRun: false });
+    expect(mine(report.conflicts, [n])).toEqual([]);
+    expect(mine(report.grandfathered, [n])).toEqual([{ domain: n, workspaceId: live.workspace.id, was: "none" }]);
+    expect((await claimsOf(n)).map(r => [r.workspaceId, r.status])).toEqual([[live.workspace.id, "grandfathered"]]);
+  });
+
+  // The backfill reads the claims once and writes later. A proof recorded in between (an editor pressing Verify) must survive:
+  // turning that row into a grandfathered one would erase the proof (where it matched, and the exact value).
+  it("keeps a proof that was recorded between its read and its write", async () => {
+    const a = await seedWorkspace();
+    const n = name("verifiedlate");
+    await stream(a.workspace.id, [n]);
+    await prisma().domainClaim.create({ data: { workspaceId: a.workspace.id, domain: n } }); // pending, as observe mode leaves it
+    const real = prisma().domainClaim.findMany.bind(prisma().domainClaim);
+    vi.spyOn(prisma().domainClaim, "findMany").mockImplementation((async (args: any) => {
+      const rows = await real(args);
+      // the editor's Verify lands after the backfill has read the claims
+      await prisma().domainClaim.update({
+        where: { workspaceId_domain: { workspaceId: a.workspace.id, domain: n } },
+        data: { status: "verified", verifiedAt: new Date(), verifiedVia: n, verifiedValue: "the-proof" },
+      });
+      return rows;
+    }) as any);
+    await run({ dryRun: false });
+    vi.restoreAllMocks();
+    const row = await claim(n, a.workspace.id);
+    expect(row).toMatchObject({ status: "verified", verifiedVia: n, verifiedValue: "the-proof" });
   });
 
   it("counts: how many claims, names and workspaces it saw", async () => {

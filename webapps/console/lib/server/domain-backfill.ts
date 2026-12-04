@@ -1,5 +1,5 @@
 import type { PrismaClient } from "@prisma/client";
-import { candidateNames, normalizeName } from "./domain-verification";
+import { candidateNames, deletedWorkspaces, normalizeName } from "./domain-verification";
 
 /**
  * JITSU-304 phase 1: grandfather every claim that exists today.
@@ -78,7 +78,13 @@ export async function backfillGrandfathered(
     }
   }
 
-  const existing = await prisma.domainClaim.findMany({ where: { domain: { in: [...claimants.keys()] } } });
+  const allExisting = await prisma.domainClaim.findMany({ where: { domain: { in: [...claimants.keys()] } } });
+  // the rows of deleted workspaces hold nothing: they are left out of what follows, and removed before anything is written
+  const gone = await deletedWorkspaces(
+    prisma,
+    allExisting.map(r => r.workspaceId)
+  );
+  const existing = allExisting.filter(r => !gone.has(r.workspaceId));
   const rowOf = new Map(existing.map(r => [`${r.workspaceId}|${r.domain}`, r]));
   const holderOf = new Map<string, string>();
   for (const r of existing) {
@@ -151,18 +157,42 @@ export async function backfillGrandfathered(
     }
   }
 
+  if (!dryRun && gone.size > 0) {
+    await prisma.domainClaim.deleteMany({
+      where: { domain: { in: [...claimants.keys()] }, workspaceId: { in: [...gone] } },
+    });
+  }
   for (const w of toWrite) {
     if (dryRun) {
       report.grandfathered.push(w);
       continue;
     }
     try {
-      await prisma.domainClaim.upsert({
-        where: { workspaceId_domain: { workspaceId: w.workspaceId, domain: w.domain } },
-        create: { workspaceId: w.workspaceId, domain: w.domain, status: "grandfathered", verifiedAt: now },
-        update: { status: "grandfathered", verifiedAt: now, verifiedVia: null, verifiedValue: null, lastError: null },
+      // The claims were read a moment ago. Only a row that is still `pending` is turned into a grandfathered one, and a name with
+      // no row gets one without touching a row that appeared since: a proof recorded in between (an editor pressing Verify) is
+      // kept, with where it matched and the value.
+      const turned = await prisma.domainClaim.updateMany({
+        where: { workspaceId: w.workspaceId, domain: w.domain, status: "pending" },
+        data: { status: "grandfathered", verifiedAt: now, verifiedVia: null, verifiedValue: null, lastError: null },
       });
-      report.grandfathered.push(w);
+      let written = turned.count > 0;
+      if (!written) {
+        const created = await prisma.domainClaim.createMany({
+          data: [{ workspaceId: w.workspaceId, domain: w.domain, status: "grandfathered", verifiedAt: now }],
+          skipDuplicates: true,
+        });
+        written = created.count > 0;
+      }
+      if (written) {
+        report.grandfathered.push(w);
+      } else {
+        // a row that is not pending exists now: it stays as it is, and the report says what it is
+        const row = await prisma.domainClaim.findUnique({
+          where: { workspaceId_domain: { workspaceId: w.workspaceId, domain: w.domain } },
+        });
+        const target = row?.status === "verified" ? report.alreadyVerified : report.alreadyGrandfathered;
+        target.push({ domain: w.domain, workspaceId: w.workspaceId });
+      }
     } catch (e: any) {
       // the partial unique index (prisma/domain-claim.sql): another workspace became the owner after the check above
       if (e?.code !== "P2002") {

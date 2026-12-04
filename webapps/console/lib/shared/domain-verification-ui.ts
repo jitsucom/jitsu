@@ -87,12 +87,12 @@ export function describeVerifyOutcome(
 
 /** The rows for the instructions table: the record for the domain itself, then the records that would prove a parent zone. */
 export function txtInstructionRows(v: DomainVerificationInfo | undefined) {
-  if (!v?.txt) {
+  if (!v || (!v.txt && !v.ancestors?.length)) {
     return { own: [], ancestors: [] };
   }
   const ok = v.status === "verified";
   return {
-    own: [{ name: v.txt.host, type: "TXT", value: v.txt.value, ok }],
+    own: v.txt ? [{ name: v.txt.host, type: "TXT", value: v.txt.value, ok }] : [],
     ancestors: (v.ancestors ?? []).map(a => ({ name: a.host, type: "TXT", value: a.value, ok: false, scope: a.scope })),
   };
 }

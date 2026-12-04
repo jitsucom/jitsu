@@ -273,7 +273,7 @@ const DomainOwnership: React.FC<{
         <StatusBadge status={badge.tone === "success" ? "success" : badge.tone === "warning" ? "warning" : "info"}>
           {badge.label}
         </StatusBadge>
-        {badge.canVerify && info.txt && (
+        {badge.canVerify && (info.txt || (info.ancestors?.length ?? 0) > 0) && (
           <>
             <JitsuButton
               requiredPermission={"editEntities"}
@@ -285,9 +285,14 @@ const DomainOwnership: React.FC<{
             >
               Verify
             </JitsuButton>
-            <a className="ml-3 cursor-pointer" onClick={() => DomainVerificationInstructions.show({ domain, info })}>
+            <Button
+              type="link"
+              size="small"
+              className="ml-1"
+              onClick={() => DomainVerificationInstructions.show({ domain, info })}
+            >
               <u>TXT record instructions</u>
-            </a>
+            </Button>
           </>
         )}
       </div>
@@ -369,9 +374,16 @@ const DomainVerificationInstructions: React.FC<{ domain: string; info: DomainVer
   return (
     <div>
       <h3 className="mt-6 mb-2">Add this TXT record on your DNS provider to prove you control {domain}</h3>
-      <p className="bg-bgLight">
-        <DNSRecordTable records={rows.own} />
-      </p>
+      {rows.own.length > 0 ? (
+        <p className="bg-bgLight">
+          <DNSRecordTable records={rows.own} />
+        </p>
+      ) : (
+        <p>
+          The record for this exact name would be longer than a DNS name can be, so it cannot be added. Use the record
+          of a parent name below.
+        </p>
+      )}
       <p className="mt-4">
         The record is at <code>_jitsu-challenge.</code> followed by the domain, not at the domain itself, because a
         domain that points to Jitsu with a CNAME cannot hold other records. DNS changes can take a while to spread; then

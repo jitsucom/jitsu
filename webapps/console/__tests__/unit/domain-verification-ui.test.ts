@@ -81,6 +81,18 @@ describe("txtInstructionRows", () => {
   });
 });
 
+describe("txtInstructionRows for a name too long for its own record", () => {
+  it("has no own row but still lists the parent records, so the instructions can be opened", () => {
+    const rows = txtInstructionRows({
+      status: "pending",
+      ancestors: [{ scope: "example.com", host: "_jitsu-challenge.example.com", value: "jitsu-domain-verification=x" }],
+    });
+    expect(rows.own).toEqual([]);
+    expect(rows.ancestors).toHaveLength(1);
+    expect(txtInstructionRows({ status: "pending" })).toEqual({ own: [], ancestors: [] });
+  });
+});
+
 describe("the response schema", () => {
   const info: DomainVerificationInfo = { status: "pending", txt, ancestors };
 

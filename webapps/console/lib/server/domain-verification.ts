@@ -19,6 +19,7 @@ export const VALUE_PREFIX = "jitsu-domain-verification=";
 export const CHALLENGE_LABEL = "_jitsu-challenge";
 // the name itself plus its ancestors, never a single label (`com`)
 const MAX_CANDIDATES = 6;
+const MAX_DNS_NAME = 253;
 
 export type VerificationMode = "off" | "observe";
 
@@ -82,7 +83,12 @@ export function candidateNames(name: string): string[] {
   }
   const out: string[] = [];
   for (let i = 0; i < labels.length - 1 && out.length < MAX_CANDIDATES; i++) {
-    out.push(labels.slice(i).join("."));
+    const candidate = labels.slice(i).join(".");
+    // the record is at `_jitsu-challenge.` + the name, and a DNS name is at most 253 characters: a candidate whose record could
+    // not be published is not offered (its shorter ancestors can still be)
+    if (challengeHost(candidate).length <= MAX_DNS_NAME) {
+      out.push(candidate);
+    }
   }
   return out;
 }
@@ -190,6 +196,37 @@ export async function checkOwnership(
 
 type Client = Pick<PrismaClient, "domainClaim"> | Prisma.TransactionClient;
 
+/**
+ * The ids, among `workspaceIds`, of workspaces that are deleted. The objects of a deleted workspace stay in the table but no
+ * longer route, and isDomainAvailable already lets another workspace take their names: a claim row of such a workspace must not
+ * hold a name either.
+ */
+export async function deletedWorkspaces(prisma: PrismaClient, workspaceIds: string[]): Promise<Set<string>> {
+  if (workspaceIds.length === 0) {
+    return new Set();
+  }
+  const rows = await prisma.workspace.findMany({
+    where: { id: { in: [...new Set(workspaceIds)] }, deleted: true },
+    select: { id: true },
+  });
+  return new Set(rows.map(r => r.id));
+}
+
+/** Removes the claim rows of deleted workspaces for the given names, so they neither hold a name nor block the unique index. */
+export async function releaseDeletedHolders(prisma: PrismaClient, domains: string[]): Promise<void> {
+  const rows = await prisma.domainClaim.findMany({
+    where: { domain: { in: domains }, status: { in: ["verified", "grandfathered"] } },
+    select: { workspaceId: true },
+  });
+  const gone = await deletedWorkspaces(
+    prisma,
+    rows.map(r => r.workspaceId)
+  );
+  if (gone.size > 0) {
+    await prisma.domainClaim.deleteMany({ where: { domain: { in: domains }, workspaceId: { in: [...gone] } } });
+  }
+}
+
 /** Records a `pending` claim for each name that has none. Existing rows, verified or not, are left exactly as they are. */
 export async function recordPendingClaims(client: Client, workspaceId: string, names: string[]): Promise<void> {
   const domains = [...new Set(names.map(normalizeName))].filter(n => candidateNames(n).length > 0);
@@ -241,10 +278,12 @@ export async function verificationInfo(
     return { status: "unconfigured" };
   }
   const state = await claimState(client, workspaceId, name);
+  // the record of the name itself is offered when it fits in a DNS name; a very long name gets its ancestors only
+  const own = records.find(r => r.scope === normalizeName(name));
   return {
     status: state.status,
-    txt: { host: records[0].host, value: records[0].value },
-    ancestors: records.slice(1).map(r => ({ scope: r.scope, host: r.host, value: r.value })),
+    txt: own ? { host: own.host, value: own.value } : undefined,
+    ancestors: records.filter(r => r !== own).map(r => ({ scope: r.scope, host: r.host, value: r.value })),
     verifiedVia: state.verifiedVia,
     lastCheckedAt: state.lastCheckedAt?.toISOString(),
     lastError: state.lastError,
@@ -280,6 +319,8 @@ export async function verifyClaim(
     });
     return check.error ? { outcome: "error", error: check.error } : { outcome: "not_found" };
   }
+  // a workspace that was deleted since no longer holds the name
+  await releaseDeletedHolders(prisma, [domain]);
   const holder = await prisma.domainClaim.findFirst({
     where: { domain, workspaceId: { not: workspaceId }, status: { in: ["verified", "grandfathered"] } },
   });
