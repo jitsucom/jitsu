@@ -38,6 +38,34 @@ function until(text: string, start: number, stop: (c: string, depth: number) => 
   return text.slice(start, i).trim();
 }
 
+/**
+ * The text with its comments replaced by spaces (line breaks kept, so offsets and line numbers stay the same). A quote or a
+ * bracket in a comment is not code, and a `//` inside a string ("https://...") is not a comment.
+ */
+function withoutComments(text: string): string {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"' || c === "'" || c === "`") {
+      let j = i + 1;
+      for (; j < text.length && text[j] !== c; j++) if (text[j] === "\\") j++;
+      out += text.slice(i, j + 1);
+      i = j;
+    } else if (c === "/" && text[i + 1] === "/") {
+      for (; i < text.length && text[i] !== "\n"; i++) out += " ";
+      out += "\n";
+    } else if (c === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      const stop = end < 0 ? text.length : end + 2;
+      out += text.slice(i, stop).replace(/[^\n]/g, " ");
+      i = stop - 1;
+    } else {
+      out += c;
+    }
+  }
+  return out;
+}
+
 /** Each navigation of a file: the text of its destination, where it is in the file and the line it starts on. */
 function navigations(text: string): { destination: string; index: number; line: number }[] {
   const found: { destination: string; index: number; line: number }[] = [];
@@ -52,7 +80,7 @@ function navigations(text: string): { destination: string; index: number; line: 
   }
   // location = x, window.location = x, location.href = x (not a comparison)
   for (const match of text.matchAll(
-    /(?<!\b(?:const|let|var)\s+)(?<![\w$.])(?:window\.)?location(?:\.href)?\s*=(?![=>])/g
+    /(?<!\b(?:const|let|var)\s+)(?<![\w$.])(?:(?:window|document|self|top|parent|globalThis)\.)*location(?:\.href)?\s*=(?![=>])/g
   )) {
     add(
       match.index!,
@@ -84,7 +112,8 @@ const readsBackTo = (expression: string) =>
   /(?<![&?\w])backTo\b(?!=)/.test(expression.replace(/encodeURIComponent\((?:[^()]|\([^()]*\))*\)/g, ""));
 
 /** Every navigation of a source text, with whether its destination comes from resolveBackTo and whether it reads a backTo. */
-export function scan(text: string) {
+export function scan(source: string) {
+  const text = withoutComments(source);
   const defs = definitions(text);
   return navigations(text).map(({ destination, index, line }) => {
     // the definition of the variable that is closest before the navigation: the one of the handler the navigation is in
@@ -158,6 +187,22 @@ describe("the scan", () => {
     expect(flagged("const location = router.query.backTo;")).toBe(0);
     expect(flagged("let location = backTo;")).toBe(0);
     expect(scan("const location = backTo;")).toEqual([]);
+  });
+
+  it("flags an assignment through document.location, as well as window.location", () => {
+    expect(flagged("document.location.href = backTo;")).toBe(1);
+    expect(flagged("document.location = backTo;")).toBe(1);
+    expect(flagged("window.document.location.href = backTo;")).toBe(1);
+    expect(flagged("self.location.href = backTo;")).toBe(1);
+    expect(flagged("this.location = backTo;")).toBe(0); // a property of some other object, not the browser's location
+  });
+
+  it("is not thrown off by a quote or a bracket inside a comment", () => {
+    const comment = `router.replace("/destinations" /* don't retain the editor in history */);\nconst backTo = router.query.backTo;`;
+    expect(flagged(comment)).toBe(0);
+    expect(scan(comment)).toHaveLength(1);
+    expect(flagged("router.push(x ? '/a' // it's a bracket ) here\n : backTo)")).toBe(1);
+    expect(flagged("router.push(/* ) */ backTo)")).toBe(1);
   });
 
   it("passes a destination that comes from resolveBackTo, directly or through a variable", () => {
