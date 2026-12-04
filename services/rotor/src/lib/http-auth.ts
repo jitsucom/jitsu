@@ -15,8 +15,16 @@ let cached: { key: string; authorizer: Authorizer | "open" } | undefined;
  * to keep working, and a list written "a, b" accepts "b" as well.
  */
 function authorizerOf(list: string, check: (hashOrPlain: string, secret: string) => boolean): Authorizer {
-  const entries = list.split(",").filter(entry => entry.trim().length > 0);
-  return token => entries.some(entry => check(entry, token) || check(entry.trim(), token));
+  // each form once: an entry with no space around it is the same string as its trimmed form, and is checked once
+  const entries = [
+    ...new Set(
+      list
+        .split(",")
+        .filter(entry => entry.trim().length > 0)
+        .flatMap(entry => [entry, entry.trim()])
+    ),
+  ];
+  return token => entries.some(entry => check(entry, token));
 }
 
 function authorizerFor(env: HttpAuthEnv): Authorizer | "open" {

@@ -1,5 +1,22 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createHash } from "juava";
+
+// Counts the credential checks that are made, to see that a request is not checked twice against the same entry.
+const counted = vi.hoisted(() => ({ hash: 0, raw: 0 }));
+vi.mock("juava", async importOriginal => {
+  const original = await importOriginal<typeof import("juava")>();
+  return {
+    ...original,
+    checkHash: (hash: string, secret: string) => {
+      counted.hash++;
+      return original.checkHash(hash, secret);
+    },
+    checkRawToken: (plain: string, secret: string) => {
+      counted.raw++;
+      return original.checkRawToken(plain, secret);
+    },
+  };
+});
 import { checkHttpAuth } from "../src/lib/http-auth";
 
 const raw = (list: string) => (token: string) => checkHttpAuth(token, { ROTOR_RAW_AUTH_TOKENS: list });
@@ -91,5 +108,26 @@ describe("no token configured", () => {
   it("leaves rotor open", () => {
     expect(checkHttpAuth("", {})).toBe(true);
     expect(checkHttpAuth("anything", {})).toBe(true);
+  });
+});
+
+describe("the number of credential checks", () => {
+  it("is one per entry for an entry with no space around it, accepted or refused", () => {
+    const hashed = [createHash("a-secret-token"), createHash("another-token")].join(",");
+    counted.hash = 0;
+    expect(checkHttpAuth("wrong-token", { ROTOR_AUTH_TOKENS: hashed })).toBe(false);
+    expect(counted.hash).toBe(2);
+    counted.hash = 0;
+    expect(checkHttpAuth("another-token", { ROTOR_AUTH_TOKENS: hashed })).toBe(true);
+    expect(counted.hash).toBe(2);
+    counted.raw = 0;
+    expect(checkHttpAuth("wrong", { ROTOR_RAW_AUTH_TOKENS: "token-a,token-b" })).toBe(false);
+    expect(counted.raw).toBe(2);
+  });
+
+  it("is two for an entry with a space around it, one as written and one trimmed", () => {
+    counted.raw = 0;
+    expect(checkHttpAuth("wrong", { ROTOR_RAW_AUTH_TOKENS: " token-a" })).toBe(false);
+    expect(counted.raw).toBe(2);
   });
 });
