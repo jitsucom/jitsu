@@ -14,6 +14,15 @@ describe("a list of raw tokens", () => {
     expect(check("token-a,token-b")).toBe(false);
   });
 
+  // The console sends the same configured value after "Bearer ", untrimmed, and rotor used to compare it with the entry as it is
+  // written. A value that starts or ends with a space still has to work.
+  it("keeps accepting a token that has a space at its start or end, as it is written in the list", () => {
+    expect(raw(" token-a")(" token-a")).toBe(true);
+    expect(raw("token-a ")("token-a ")).toBe(true);
+    expect(raw("token-a, token-b")(" token-b")).toBe(true);
+    expect(raw(" token-a")("token-b")).toBe(false);
+  });
+
   it("does not accept a request without a token, whatever the list holds", () => {
     expect(raw("token-a")("")).toBe(false);
     expect(raw("token-a,token-b")("")).toBe(false);

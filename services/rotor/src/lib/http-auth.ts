@@ -1,10 +1,23 @@
-import { Authorizer, checkHash, checkRawToken, createAuthorized, getLog } from "juava";
+import { checkHash, checkRawToken, getLog } from "juava";
 
 const log = getLog("rotor-auth");
 
 export type HttpAuthEnv = { ROTOR_AUTH_TOKENS?: string; ROTOR_RAW_AUTH_TOKENS?: string };
 
+type Authorizer = (token: string) => boolean;
+
 let cached: { key: string; authorizer: Authorizer | "open" } | undefined;
+
+/**
+ * An authorizer for a comma separated list. An empty or blank entry (a trailing comma) is a typo, not a token that a request
+ * without an Authorization header could match, so it is dropped. An entry is compared as it is written AND trimmed: the
+ * console sends the same configured value after "Bearer " without trimming it, so a value with a space at its start or end has
+ * to keep working, and a list written "a, b" accepts "b" as well.
+ */
+function authorizerOf(list: string, check: (hashOrPlain: string, secret: string) => boolean): Authorizer {
+  const entries = list.split(",").filter(entry => entry.trim().length > 0);
+  return token => entries.some(entry => check(entry, token) || check(entry.trim(), token));
+}
 
 function authorizerFor(env: HttpAuthEnv): Authorizer | "open" {
   const key = JSON.stringify([env.ROTOR_AUTH_TOKENS ?? null, env.ROTOR_RAW_AUTH_TOKENS ?? null]);
@@ -15,9 +28,8 @@ function authorizerFor(env: HttpAuthEnv): Authorizer | "open" {
   if (env.ROTOR_AUTH_TOKENS || env.ROTOR_RAW_AUTH_TOKENS) {
     const hashed = !!env.ROTOR_AUTH_TOKENS;
     const list = (hashed ? env.ROTOR_AUTH_TOKENS : env.ROTOR_RAW_AUTH_TOKENS) as string;
-    // createAuthorized drops empty and blank entries: a trailing comma in the variable is a typo, not a token that a request
-    // without an Authorization header could match. A list with no token in it authorizes nobody.
-    authorizer = createAuthorized(list, hashed ? checkHash : checkRawToken);
+    // A list with no token in it authorizes nobody.
+    authorizer = authorizerOf(list, hashed ? checkHash : checkRawToken);
     if (!list.split(",").some(entry => entry.trim().length > 0)) {
       log
         .atError()
