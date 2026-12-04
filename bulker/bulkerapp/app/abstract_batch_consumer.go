@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -53,7 +54,6 @@ type AbstractBatchConsumer struct {
 	tableName       string
 	waitForMessages time.Duration
 
-	closed    chan struct{}
 	closeOnce sync.Once
 
 	running           atomic.Bool
@@ -113,7 +113,6 @@ func NewAbstractBatchConsumer(repository *Repository, destinationId string, batc
 		consumerConfig:   consumerConfig,
 		producerConfig:   producerConfig,
 		waitForMessages:  time.Duration(config.BatchRunnerWaitForMessagesSec) * time.Second,
-		closed:           make(chan struct{}),
 	}
 	bc.consumer = newConsumerRuntime(consumerConfig, topicId, consumerRuntimeHooks{
 		debugf:       bc.Debugf,
@@ -132,10 +131,12 @@ func (bc *AbstractBatchConsumer) initTransactionalProducer() (*kafka.Producer, e
 		metrics.ConsumerErrors(bc.topicId, bc.mode, bc.destinationId, bc.tableName, metrics.KafkaErrorCode(err)).Inc()
 		return nil, fmt.Errorf("error creating kafka producer: %v", err)
 	}
-	err = producer.InitTransactions(nil)
-	if err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := producer.InitTransactions(ctx); err != nil {
+		producer.Close()
 		metrics.ConsumerErrors(bc.topicId, bc.mode, bc.destinationId, bc.tableName, metrics.KafkaErrorCode(err)).Inc()
-		return nil, fmt.Errorf("error initializing kafka producer transactions: %v", err)
+		return nil, fmt.Errorf("error initializing kafka producer transactions: %w", err)
 	}
 	// Delivery reports channel for 'failed' producer messages
 	safego.RunWithRestart(func() {
@@ -152,11 +153,6 @@ func (bc *AbstractBatchConsumer) initTransactionalProducer() (*kafka.Producer, e
 		}
 		for {
 			select {
-			case <-bc.closed:
-				bc.Infof("Closing producer.")
-				producer.Close()
-				flush()
-				return
 			case <-ticker.C:
 				flush()
 			case e := <-producer.Events():
@@ -338,7 +334,7 @@ func (bc *AbstractBatchConsumer) ConsumeAll() (counters BatchCounters, err error
 		bc.countersMetric(batchCounters)
 		totalState.Merge(batchState)
 		counters.accumulate(batchCounters)
-		if batchCounters.consumed > 0 {
+		if err2 == nil && batchCounters.consumed > 0 {
 			if time.Since(lastOffsetQueryTime) > 1*time.Minute || !nextBatch {
 				var err1 error
 				_, updatedHighOffset, err1 = bc.consumer.queryWatermarkOffsets(bc.topicId, partition, 10_000, consumerEpoch)
@@ -362,7 +358,6 @@ func (bc *AbstractBatchConsumer) ConsumeAll() (counters BatchCounters, err error
 func (bc *AbstractBatchConsumer) close() error {
 	var err error
 	bc.closeOnce.Do(func() {
-		close(bc.closed)
 		err = bc.consumer.close()
 	})
 	return err

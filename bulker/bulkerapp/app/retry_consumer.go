@@ -32,7 +32,7 @@ func NewRetryConsumer(repository *Repository, destinationId string, batchPeriodS
 	return &rc, nil
 }
 
-func (rc *RetryConsumer) shouldConsumeFuncImpl(partitionId int32, committedOffset, highOffset int64, consumerEpoch uint64) bool {
+func (rc *RetryConsumer) shouldConsumeFuncImpl(partitionId int32, committedOffset, highOffset int64, consumerEpoch uint64) (ready bool) {
 	var firstPosition *kafka.TopicPartition
 	defer func() {
 		//recover
@@ -40,10 +40,16 @@ func (rc *RetryConsumer) shouldConsumeFuncImpl(partitionId int32, committedOffse
 			rc.SystemErrorf("Recovered from panic: %v", r)
 		}
 		if firstPosition != nil {
-			_, err := rc.consumer.seekPartitions([]kafka.TopicPartition{*firstPosition}, consumerEpoch)
+			positions, err := rc.consumer.seekPartitions([]kafka.TopicPartition{*firstPosition}, consumerEpoch)
+			if err == nil && len(positions) == 1 {
+				err = positions[0].Error
+			}
 			if err != nil {
-				rc.SystemErrorf("Failed to seek to first position: %v", err)
-				//rc.restartConsumer()
+				rc.Errorf("Failed to seek to first position: %v", err)
+				if !errors.Is(err, errConsumerAssignmentChanged) {
+					rc.restartConsumer(nil)
+				}
+				ready = false
 			}
 		}
 	}()
@@ -88,7 +94,6 @@ func (rc *RetryConsumer) batchSizes(_ *bulker.StreamOptions) (_, _, retryBatchSi
 func (rc *RetryConsumer) processBatchImpl(_ *Destination, _, _, _, retryBatchSize int, highOffset int64, updatedHighOffset int, consumerEpoch uint64) (counters BatchCounters, state bulker.State, nextBatch bool, err error) {
 	counters.firstOffset = int64(kafka.OffsetBeginning)
 
-	var firstPosition *kafka.TopicPartition
 	var lastPosition *kafka.TopicPartition
 
 	txOpened := false
@@ -103,21 +108,21 @@ func (rc *RetryConsumer) processBatchImpl(_ *Destination, _, _, _, retryBatchSiz
 		if err != nil {
 			counters.notReadyReadded = 0
 			counters.retryScheduled = 0
-			//cleanup
-			if firstPosition != nil {
-				_, err2 := rc.consumer.seekPartitions([]kafka.TopicPartition{*firstPosition}, consumerEpoch)
-				if err2 != nil {
-					rc.SystemErrorf("Failed to seek to first position: %v", err2)
-					//rc.restartConsumer()
-				}
-			}
 			if txOpened {
-				_ = producer.AbortTransaction(context.Background())
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if abortErr := producer.AbortTransaction(ctx); abortErr != nil {
+					rc.Errorf("Failed to abort retry transaction: %v", abortErr)
+				}
+				cancel()
 			}
 			nextBatch = false
 		}
 		if producer != nil {
 			producer.Close()
+		}
+		if err != nil && !errors.Is(err, errConsumerAssignmentChanged) {
+			// A failed commit can have succeeded on the broker. Rejoin using its committed offset, not a local rewind.
+			rc.restartConsumer(nil)
 		}
 	}()
 
@@ -140,26 +145,15 @@ func (rc *RetryConsumer) processBatchImpl(_ *Destination, _, _, _, retryBatchSiz
 				// waitForMessages period is over. it's ok. considering batch as full
 				break
 			}
-			return counters, state, false, rc.NewError("Failed to consume event from topic: %v", err)
+			return counters, state, false, fmt.Errorf("failed to consume event from topic: %w", err)
 		}
-		if firstPosition != nil && message.TopicPartition.Partition != firstPosition.Partition {
-			// partition assignment may change in the middle of consumption (rebalance)
-			// all messages in the batch must belong to a single partition to commit their offsets atomically.
-			// seek the foreign message back so it is re-read later and commit what was already consumed
-			rc.Infof("Got message from partition %d while consuming partition %d. Stopping batch", message.TopicPartition.Partition, firstPosition.Partition)
-			_, seekErr := rc.consumer.seekPartitions([]kafka.TopicPartition{message.TopicPartition}, consumerEpoch)
-			if seekErr != nil {
-				rc.SystemErrorf("Failed to seek back message from partition %d: %v", message.TopicPartition.Partition, seekErr)
-			}
-			// end the run: highOffset of the current run belongs to another partition. next run will query correct offsets
-			nextBatch = false
-			break
+		if lastPosition != nil && message.TopicPartition.Partition != lastPosition.Partition {
+			return counters, state, false, fmt.Errorf("retry partition changed from %d to %d during transaction", lastPosition.Partition, message.TopicPartition.Partition)
 		}
 		counters.consumed++
 		lastPosition = &message.TopicPartition
 		if counters.consumed == 1 {
 			counters.firstOffset = int64(message.TopicPartition.Offset)
-			firstPosition = &message.TopicPartition
 			producer, err = rc.initTransactionalProducer()
 			if err != nil {
 				return counters, state, false, err
@@ -208,7 +202,7 @@ func (rc *RetryConsumer) processBatchImpl(_ *Destination, _, _, _, retryBatchSiz
 				rc.Errorf("Message size too large: %d. Headers: %+v Skipping message", len(message.Value), headers)
 				singleCount.skipped++
 			} else {
-				return counters, state, false, fmt.Errorf("failed to put message to producer: %v", err)
+				return counters, state, false, fmt.Errorf("failed to put message to producer: %w", err)
 			}
 		}
 		counters.accumulate(singleCount)
@@ -219,18 +213,19 @@ func (rc *RetryConsumer) processBatchImpl(_ *Destination, _, _, _, retryBatchSiz
 	}
 	groupMetadata, err := rc.consumer.groupMetadata(consumerEpoch)
 	if err != nil {
-		return counters, state, false, fmt.Errorf("failed to get consumer group metadata: %v", err)
+		return counters, state, false, fmt.Errorf("failed to get consumer group metadata: %w", err)
 	}
 	offset := *lastPosition
 	offset.Offset++
-	//set consumer offset to the next message after failure. that happens atomically with whole producer transaction
-	err = producer.SendOffsetsToTransaction(context.Background(), []kafka.TopicPartition{offset}, groupMetadata)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err = producer.SendOffsetsToTransaction(ctx, []kafka.TopicPartition{offset}, groupMetadata)
 	if err != nil {
-		return counters, state, false, fmt.Errorf("failed to send consumer offset to producer transaction: %v", err)
+		return counters, state, false, fmt.Errorf("failed to send consumer offset to producer transaction: %w", err)
 	}
-	err = producer.CommitTransaction(context.Background())
+	err = producer.CommitTransaction(ctx)
 	if err != nil {
-		return counters, state, false, fmt.Errorf("failed to commit kafka transaction for producer: %v", err)
+		return counters, state, false, fmt.Errorf("failed to commit kafka transaction for producer: %w", err)
 	}
 	return
 }
