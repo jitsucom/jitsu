@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isLocalCliRedirect, isLocalPath, validateReturnUrl } from "../../lib/auth-redirect";
+import { isLocalCliRedirect, isLocalPath, resolveBackTo, validateReturnUrl } from "../../lib/auth-redirect";
 
 describe("isLocalCliRedirect", () => {
   it("accepts the local callback server of jitsu-cli", () => {
@@ -127,5 +127,85 @@ describe("validateReturnUrl", () => {
     ]) {
       expect(validateReturnUrl(url), JSON.stringify(url)).toBeUndefined();
     }
+  });
+});
+
+describe("resolveBackTo", () => {
+  const base = "https://console.example";
+
+  it("builds the workspace path for a path on this origin, query and fragment included", () => {
+    expect(resolveBackTo("ws1", "/destinations")).toBe("/ws1/destinations");
+    expect(resolveBackTo("ws1", "/connections?id=a&b=c")).toBe("/ws1/connections?id=a&b=c");
+    expect(resolveBackTo("cl9abc", "/syncs/edit?id=x#top")).toBe("/cl9abc/syncs/edit?id=x#top");
+  });
+
+  it("returns undefined when there is no usable value, so the caller keeps its own fallback", () => {
+    for (const value of [undefined, null, "", ["/a", "/b"], 5, {}]) {
+      expect(resolveBackTo("ws1", value), JSON.stringify(value)).toBeUndefined();
+    }
+  });
+
+  it("refuses a value that is not a path on this origin", () => {
+    for (const value of [
+      "//evil.example",
+      "/\\evil.example",
+      "https://evil.example",
+      "http://localhost:3000/x",
+      "evil.example",
+      "javascript:alert(1)",
+      " /x",
+      "x/y",
+    ]) {
+      expect(resolveBackTo("ws1", value), JSON.stringify(value)).toBeUndefined();
+    }
+  });
+
+  it("refuses control characters anywhere in the value: a browser drops tabs and newlines from a URL", () => {
+    for (const value of ["/\t", "/a\tb", "/a\nb", "/a\rb", "/a\u0000b", "/a\u007fb", "/a?x=\t", "/a#\n", "/\t/x"]) {
+      expect(resolveBackTo("ws1", value), JSON.stringify(value)).toBeUndefined();
+    }
+  });
+
+  it("refuses a value with a dot segment, written plain or percent-encoded: it must stay under the workspace prefix", () => {
+    for (const value of [
+      "/..",
+      "/../x",
+      "/a/../../x",
+      "/./x",
+      "/%2e%2e/x",
+      "/.%2E/x",
+      "/a/%2e%2e/%2e%2e/x",
+      "/a/..?x=1",
+      "/%2E",
+    ]) {
+      expect(resolveBackTo("ws1", value), JSON.stringify(value)).toBeUndefined();
+    }
+  });
+
+  it("accepts a dot inside a name, and a dot segment after the query starts", () => {
+    for (const value of ["/file.name", "/a..b", "/a/.hidden", "/a?next=/../x", "/a#/../x"]) {
+      expect(resolveBackTo("ws1", value), JSON.stringify(value)).toBe(`/ws1${value}`);
+    }
+  });
+
+  it("whatever it accepts stays on this origin, under the workspace prefix: every value of up to four characters from the hostile alphabet", () => {
+    const alphabet = [".", "/", "\t", "\n", "\r", "\\", "%", "2", "e", "E", "x", "?", "#", ":"];
+    let accepted = 0;
+    const walk = (prefix: string, depth: number) => {
+      const value = `/${prefix}`;
+      const result = resolveBackTo("ws1", value);
+      if (result !== undefined) {
+        accepted++;
+        const url = new URL(result, base);
+        expect(url.origin, JSON.stringify(result)).toBe(base);
+        expect(url.pathname === "/ws1" || url.pathname.startsWith("/ws1/"), JSON.stringify(result)).toBe(true);
+      }
+      if (depth > 0) {
+        for (const c of alphabet) walk(prefix + c, depth - 1);
+      }
+    };
+    walk("", 4);
+    // it is not a rule that rejects everything
+    expect(accepted).toBeGreaterThan(1000);
   });
 });
