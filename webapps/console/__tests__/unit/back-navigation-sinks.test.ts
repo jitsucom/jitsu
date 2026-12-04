@@ -26,6 +26,11 @@ function until(text: string, start: number, stop: (c: string, depth: number) => 
   let i = start;
   for (; i < text.length; i++) {
     const c = text[i];
+    if (c === '"' || c === "'" || c === "`") {
+      // a string literal: its brackets and semicolons are text, not structure (a template's ${...} is not followed into)
+      for (i++; i < text.length && text[i] !== c; i++) if (text[i] === "\\") i++;
+      continue;
+    }
     if (stop(c, depth)) break;
     if (c === "(" || c === "[" || c === "{") depth++;
     else if (c === ")" || c === "]" || c === "}") depth--;
@@ -46,7 +51,9 @@ function navigations(text: string): { destination: string; index: number; line: 
     );
   }
   // location = x, window.location = x, location.href = x (not a comparison)
-  for (const match of text.matchAll(/\blocation(?:\.href)?\s*=(?![=>])/g)) {
+  for (const match of text.matchAll(
+    /(?<!\b(?:const|let|var)\s+)(?<![\w$.])(?:window\.)?location(?:\.href)?\s*=(?![=>])/g
+  )) {
     add(
       match.index!,
       until(
@@ -138,6 +145,19 @@ describe("the scan", () => {
   it("does not flag a comparison, a location read, or a navigation that does not use a backTo", () => {
     expect(flagged("if (location.href == backTo) {}")).toBe(0);
     expect(flagged("const here = window.location.href; router.push('/home')")).toBe(0);
+  });
+
+  it("is not stopped by a bracket inside a string literal", () => {
+    expect(flagged('router.push(type.endsWith("]") ? "/destinations" : backTo)')).toBe(1);
+    expect(flagged("router.push(type.endsWith(')') ? '/destinations' : backTo)")).toBe(1);
+    expect(flagged("router.push(x ? `)` : backTo)")).toBe(1);
+    expect(flagged('window.location.href = ok ? "a;b" : backTo;')).toBe(1);
+  });
+
+  it("does not take a local variable named location for a navigation", () => {
+    expect(flagged("const location = router.query.backTo;")).toBe(0);
+    expect(flagged("let location = backTo;")).toBe(0);
+    expect(scan("const location = backTo;")).toEqual([]);
   });
 
   it("passes a destination that comes from resolveBackTo, directly or through a variable", () => {
