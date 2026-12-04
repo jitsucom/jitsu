@@ -12,6 +12,7 @@ import { createRoute, verifyAccess, verifyAccessWithRole } from "../../../lib/ap
 import { assertCustomDomainsEntitlement, domainsOf } from "../../../lib/server/plan-gate";
 import { db } from "../../../lib/server/db";
 import { requireDefined } from "juava";
+import { normalizeName, verificationInfo } from "../../../lib/server/domain-verification";
 
 const log = getServerLog("custom-domains");
 
@@ -29,6 +30,13 @@ export default createRoute()
       throw new Error(`CUSTOM_DOMAIN_CNAMES is not set`);
     }
     await verifyAccess(user, workspaceId);
+    // JITSU-304: where the proof of ownership of the domain stands, added to every answer. Nothing is added while
+    // DOMAIN_VERIFICATION is off, so the response of a deployment without it does not change.
+    const done = async (response: DomainCheckResponse): Promise<DomainCheckResponse> => {
+      const name = normalizeName(domain);
+      const verification = checkDomain(name) ? await verificationInfo(db.prisma(), workspaceId, name) : undefined;
+      return verification ? { ...response, verification } : response;
+    };
     const workspace = requireDefined(
       await db.prisma().workspace.findFirst({ where: { id: workspaceId } }),
       `Workspace ${workspaceId} not found`
@@ -36,7 +44,7 @@ export default createRoute()
     let domainToCheck = domain.trim().toLowerCase();
     if (!checkDomain(domainToCheck)) {
       log.atWarn().log(`Domain '${domainToCheck}' is not a valid domain name`);
-      return { ok: false, reason: "invalid_domain_name" };
+      return done({ ok: false, reason: "invalid_domain_name" });
     }
 
     const domainAvailability = await isDomainAvailable(domainToCheck, workspace);
@@ -46,7 +54,7 @@ export default createRoute()
         .log(
           `Domain '${domainToCheck}' can't be added to workspace ${workspace.id}. It is used by ${domainAvailability.usedInWorkspace}`
         );
-      return { ok: false, reason: "used_by_other_workspace" };
+      return done({ ok: false, reason: "used_by_other_workspace" });
     }
     if (!domainToCheck.startsWith("*")) {
       const wildcardDomains = await getWildcardDomains(workspace.id);
@@ -90,24 +98,24 @@ export default createRoute()
       log.atInfo().log(`Ingress status for ${domainToCheck}: ${JSON.stringify(ingressStatus)}`);
       if (!ingressStatus) {
         log.atWarn().log(`Incorrect ingress status ${domainToCheck} is not valid`);
-        return { ok: false, reason: "internal_error" };
+        return done({ ok: false, reason: "internal_error" });
       }
       if (ingressStatus.status === "ok") {
-        return { ok: true };
+        return done({ ok: true });
       } else if (ingressStatus.status === "pending_ssl") {
-        return { ok: false, reason: "pending_ssl" };
+        return done({ ok: false, reason: "pending_ssl" });
       } else if (ingressStatus.status === "dns_error") {
-        return {
+        return done({
           ok: false,
           reason: "requires_cname_configuration",
           cnames: ingressStatus.cnames ?? [{ name: domainToCheck, value: customDomainCnames[0], ok: false }],
-        };
+        });
       } else {
-        return { ok: false, reason: "internal_error" };
+        return done({ ok: false, reason: "internal_error" });
       }
     } catch (e) {
       log.atError().withCause(e).log(`Error checking ingress status for ${domainToCheck}`);
-      return { ok: false, reason: "internal_error" };
+      return done({ ok: false, reason: "internal_error" });
     }
   })
   .toNextApiHandler();
