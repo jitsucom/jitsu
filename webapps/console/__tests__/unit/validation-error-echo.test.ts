@@ -64,7 +64,7 @@ describe("connection options and sync options that fail validation", () => {
 
   // A stream name is chosen by the caller and ends up in the path of the issue. It must not bring a line break or a terminal
   // control character into the message, which the handler writes to the text log: that would add or alter log lines.
-  it("keep line breaks and terminal control characters of a stream name out of the message and the response", async () => {
+  it("keep line breaks and terminal control characters of a stream name out of the message", async () => {
     const hostile = [
       "a\nFORGED log line",
       "b\r\nFORGED",
@@ -80,14 +80,28 @@ describe("connection options and sync options that fail validation", () => {
       );
       expect(r.status).toBe(400);
       expect(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(r.error.message), JSON.stringify(name)).toBe(false);
-      expect(
-        /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(JSON.stringify(r.error.responseObject)),
-        JSON.stringify(name)
-      ).toBe(false);
       // the caller can still tell which stream it was
       expect(r.error.message).toContain(name.slice(0, 1));
       expect(r.error.message).toContain("sync_mode");
     }
+  });
+
+  // The path in the response is for a program: it has to name the exact key that failed. Two different keys (a real tab, and the
+  // text backslash-u-0009) must not end up with the same path.
+  it("keep the exact stream key in the paths of the response, for keys that differ only by a control character", async () => {
+    const tab = "s\tx";
+    const literal = "s\\u0009x";
+    const r = await failure(() =>
+      (service as any).validateLinkData("w1", "sync", "d1", {
+        streams: { [tab]: { sync_mode: "nope" }, [literal]: { sync_mode: "full_refresh" } },
+      })
+    );
+    expect(r.status).toBe(400);
+    const paths = r.error.responseObject.zodError.issues.map((i: any) => i.path);
+    expect(paths.some((p: any[]) => p[1] === tab)).toBe(true);
+    expect(paths.some((p: any[]) => p[1] === literal)).toBe(false);
+    // the message is text for a log, and still carries no raw control character
+    expect(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(r.error.message)).toBe(false);
   });
 
   it("do not repeat an enum value in the message or in the response", async () => {

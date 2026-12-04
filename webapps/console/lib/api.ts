@@ -10,7 +10,12 @@ import { nextAuthConfig } from "./nextauth.config";
 import { inferTokenTypeFromId, SessionUser } from "./schema";
 import { db } from "./server/db";
 import { isMaintenanceActive, isReadOnly } from "./server/maintenance";
-import { prepareZodObjectForDeserialization, safeParseWithDate, validationIssues } from "./zod";
+import {
+  escapeControlCharacters,
+  prepareZodObjectForDeserialization,
+  safeParseWithDate,
+  validationIssues,
+} from "./zod";
 import { ApiError } from "./shared/errors";
 import { getServerLog } from "./server/log";
 import { runWithRequestContext } from "./server/request-context";
@@ -523,12 +528,18 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
           log
             .atError()
             .withCause(e)
-            .log(`Request for ${req.method} ${req.url} failed - ${JSON.stringify(e.responseObject)}`);
+            .log(
+              `Request for ${req.method} ${req.url} failed - ${escapeControlCharacters(
+                JSON.stringify(e.responseObject)
+              )}`
+            );
         } else {
           log
             .atError()
             .log(
-              `Request for ${req.method} ${req.url} failed - ${JSON.stringify(e.responseObject)}: ${errorBody.message}`
+              `Request for ${req.method} ${req.url} failed - ${escapeControlCharacters(
+                JSON.stringify(e.responseObject)
+              )}: ${errorBody.message}`
             );
         }
         res.status(status).send(errorBody);

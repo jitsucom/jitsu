@@ -54,6 +54,11 @@ const withEnum = createRoute()
   .handler(async () => ({ ok: true }))
   .toNextApiHandler();
 
+const withStreams = createRoute()
+  .POST({ auth: false, body: z.object({ streams: z.record(z.object({ mode: z.enum(["read", "write"]) })) }) })
+  .handler(async () => ({ ok: true }))
+  .toNextApiHandler();
+
 async function call(handler: any, body: unknown) {
   const res: any = { statusCode: 200, headers: {} as Record<string, string>, payload: undefined as unknown };
   res.setHeader = (k: string, v: string) => {
@@ -128,6 +133,20 @@ describe("a request that fails validation does not leave its body in the log or 
     expect(errors.length).toBeGreaterThan(0);
     expect(errors.map(l => l.text).join("\n")).toContain("/api/test");
     expect(errors.map(l => l.text).join("\n")).toContain("newPassword");
+  });
+
+  // The response names the exact key. The log is text for people and terminals: JSON.stringify leaves DEL, the C1 controls and
+  // the Unicode line separators as they are, so the log line must write them out.
+  it("a hostile key stays exact in the response and is written out in the log", async () => {
+    for (const key of ["a\u0085b", "c\u007fd", "e\u2028f", "g\u001b[31mh"]) {
+      logged.lines.length = 0;
+      const r = await call(withStreams, { streams: { [key]: { mode: "nope" } } });
+      expect(r.status).toBe(400);
+      expect(JSON.parse(r.response).zodError.issues[0].path).toEqual(["streams", key, "mode"]);
+      const text = logged.lines.map(l => l.text).join("\n");
+      expect(text, JSON.stringify(key)).toContain("mode");
+      expect(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/.test(text), JSON.stringify(key)).toBe(false);
+    }
   });
 
   it("a valid body still works", async () => {

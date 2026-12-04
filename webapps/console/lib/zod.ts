@@ -61,7 +61,7 @@ export function createDisplayName(name: string) {
  * byte), DEL and the Unicode line and paragraph separators. A name the caller chose can end up in an issue path or message, and
  * the message is written to the text log, where a line break adds a line and an escape sequence reaches the terminal.
  */
-function escapeControlCharacters(text: string): string {
+export function escapeControlCharacters(text: string): string {
   return text.replace(
     /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g,
     c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`
@@ -75,8 +75,10 @@ function escapeControlCharacters(text: string): string {
  * ZodError itself is not that: the issues of an enum mismatch put the received value in the message and in a `received` field,
  * and a union keeps the issues of every branch. A request body can hold a password or a connector credential, and a field of a
  * secret type that is also an enum, literal or union is rare but possible, so the message of those codes is rebuilt from the
- * schema alone. A `custom` message is the one the schema author wrote, and is kept as it is. A path or a message may hold a name
- * the caller chose (a stream name, an unknown key), so control characters in them are written out, see above.
+ * schema alone. A `custom` message is the one the schema author wrote, and is kept as it is. A message may hold a name the
+ * caller chose (an unknown key), so control characters in it are written out, see above. The path is NOT rewritten: it is for a
+ * program, and it has to name the exact key that failed (a key with a tab and a key with the text \u0009 are two keys). A
+ * caller that writes a path to a log or a message escapes it there, see describeValidationIssues and the API wrapper.
  */
 export function validationIssues(error: ZodError): {
   name: "ZodError";
@@ -95,7 +97,7 @@ export function validationIssues(error: ZodError): {
       }
       return {
         code: issue.code,
-        path: issue.path.map(segment => (typeof segment === "string" ? escapeControlCharacters(segment) : segment)),
+        path: issue.path,
         message: escapeControlCharacters(message),
       };
     }),
@@ -105,6 +107,6 @@ export function validationIssues(error: ZodError): {
 /** The issues of validationIssues() as one line of text, for an error message: "path: message; path: message". */
 export function describeValidationIssues(error: ZodError): string {
   return validationIssues(error)
-    .issues.map(issue => `${issue.path.join(".") || "(root)"}: ${issue.message}`)
+    .issues.map(issue => `${escapeControlCharacters(issue.path.join(".")) || "(root)"}: ${issue.message}`)
     .join("; ");
 }
