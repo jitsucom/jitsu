@@ -62,6 +62,34 @@ describe("profile builder with an invalid body", () => {
 describe("connection options and sync options that fail validation", () => {
   const service = new ConfigObjectsService({ prisma: {} as any });
 
+  // A stream name is chosen by the caller and ends up in the path of the issue. It must not bring a line break or a terminal
+  // control character into the message, which the handler writes to the text log: that would add or alter log lines.
+  it("keep line breaks and terminal control characters of a stream name out of the message and the response", async () => {
+    const hostile = [
+      "a\nFORGED log line",
+      "b\r\nFORGED",
+      "c\u001b[31mred",
+      "d\u009bcsi",
+      "e\u2028sep",
+      "f\u0000nul",
+      "g\u007fdel",
+    ];
+    for (const name of hostile) {
+      const r = await failure(() =>
+        (service as any).validateLinkData("w1", "sync", "d1", { streams: { [name]: { sync_mode: "nope" } } })
+      );
+      expect(r.status).toBe(400);
+      expect(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(r.error.message), JSON.stringify(name)).toBe(false);
+      expect(
+        /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(JSON.stringify(r.error.responseObject)),
+        JSON.stringify(name)
+      ).toBe(false);
+      // the caller can still tell which stream it was
+      expect(r.error.message).toContain(name.slice(0, 1));
+      expect(r.error.message).toContain("sync_mode");
+    }
+  });
+
   it("do not repeat an enum value in the message or in the response", async () => {
     const r = await failure(() =>
       (service as any).validateLinkData("w1", "sync", "d1", { streams: {}, schemaChanges: SECRET })
