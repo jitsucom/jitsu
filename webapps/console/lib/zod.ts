@@ -1,4 +1,4 @@
-import { SafeParseReturnType, ZodSchema } from "zod";
+import { SafeParseReturnType, ZodError, ZodSchema } from "zod";
 
 const isoRegex = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2}(?:\.\d*)?)((-(\d{2}):(\d{2})|Z)?)$/;
 
@@ -54,4 +54,40 @@ export function createDisplayName(name: string) {
   return name
     .replace(/([A-Z])/g, " $1")
     .replace(/([-_][a-z]|^[a-z])/g, group => group.toUpperCase().replace("-", " ").replace("_", " "));
+}
+
+/**
+ * The issues of a failed validation, in a form that is safe to return to the caller and to write to a log: where it failed
+ * (path), what kind of failure (code) and a message. It never carries the value that was sent.
+ *
+ * ZodError itself is not that: the issues of an enum mismatch put the received value in the message and in a `received` field,
+ * and a union keeps the issues of every branch. A request body can hold a password or a connector credential, and a field of a
+ * secret type that is also an enum, literal or union is rare but possible, so the message of those codes is rebuilt from the
+ * schema alone. A `custom` message is the one the schema author wrote, and is kept as it is.
+ */
+export function validationIssues(error: ZodError): {
+  name: "ZodError";
+  issues: { code: string; path: (string | number)[]; message: string }[];
+} {
+  return {
+    name: "ZodError",
+    issues: error.issues.map(issue => {
+      let message = issue.message;
+      if (issue.code === "invalid_enum_value") {
+        message = `Invalid enum value. Expected ${issue.options
+          .map(o => (typeof o === "string" ? `'${o}'` : String(o)))
+          .join(" | ")}`;
+      } else if (issue.code === "invalid_union") {
+        message = "Invalid input";
+      }
+      return { code: issue.code, path: issue.path, message };
+    }),
+  };
+}
+
+/** The issues of validationIssues() as one line of text, for an error message: "path: message; path: message". */
+export function describeValidationIssues(error: ZodError): string {
+  return validationIssues(error)
+    .issues.map(issue => `${issue.path.join(".") || "(root)"}: ${issue.message}`)
+    .join("; ");
 }
