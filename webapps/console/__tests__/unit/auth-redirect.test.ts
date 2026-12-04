@@ -182,6 +182,31 @@ describe("resolveBackTo", () => {
     }
   });
 
+  // Next reads a bracketed segment of the path as a route parameter and fills it in from the query of the same address, after
+  // the check: "[a]" with "?a=.." becomes "..", a parent segment that the check on the raw string never saw.
+  it("refuses a route template in the path: Next fills a bracketed segment in from the query, after this check", () => {
+    for (const value of [
+      "/[a]/x?a=..",
+      "/[...a]/x?a=..&a=..",
+      "/[[...a]]/x",
+      "/[a]/[b]/x?a=..&b=",
+      "/x/[a]",
+      "/%5Ba%5D/x",
+      "/%5ba%5d/x",
+      "/a%5B",
+      "/x]",
+      "/[",
+    ]) {
+      expect(resolveBackTo("ws1", value), JSON.stringify(value)).toBeUndefined();
+    }
+  });
+
+  it("accepts square brackets after the path has ended, in the query or the fragment", () => {
+    for (const value of ["/a?filter[]=1", "/a?x=[1,2]", "/a#[top]", "/a/b?ids[0]=x#frag[1]"]) {
+      expect(resolveBackTo("ws1", value), JSON.stringify(value)).toBe(`/ws1${value}`);
+    }
+  });
+
   it("accepts a dot inside a name, and a dot segment after the query starts", () => {
     for (const value of ["/file.name", "/a..b", "/a/.hidden", "/a?next=/../x", "/a#/../x"]) {
       expect(resolveBackTo("ws1", value), JSON.stringify(value)).toBe(`/ws1${value}`);
@@ -189,7 +214,7 @@ describe("resolveBackTo", () => {
   });
 
   it("whatever it accepts stays on this origin, under the workspace prefix: every value of up to four characters from the hostile alphabet", () => {
-    const alphabet = [".", "/", "\t", "\n", "\r", "\\", "%", "2", "e", "E", "x", "?", "#", ":"];
+    const alphabet = [".", "/", "\t", "\n", "\r", "\\", "%", "2", "e", "E", "x", "?", "#", ":", "[", "]", "5", "B"];
     let accepted = 0;
     const walk = (prefix: string, depth: number) => {
       const value = `/${prefix}`;
@@ -199,6 +224,9 @@ describe("resolveBackTo", () => {
         const url = new URL(result, base);
         expect(url.origin, JSON.stringify(result)).toBe(base);
         expect(url.pathname === "/ws1" || url.pathname.startsWith("/ws1/"), JSON.stringify(result)).toBe(true);
+        // and the path has no route template for Next to fill in
+        const path = result.split(/[?#]/, 1)[0];
+        expect(/[[\]]|%5b|%5d/i.test(path), JSON.stringify(result)).toBe(false);
       }
       if (depth > 0) {
         for (const c of alphabet) walk(prefix + c, depth - 1);

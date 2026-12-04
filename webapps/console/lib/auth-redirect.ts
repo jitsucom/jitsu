@@ -133,7 +133,7 @@ export function addReturnUrlToSignin(signinUrl: string, returnUrl: string | null
  * does not make it safe: a dot segment climbs out of the prefix, and a browser drops tabs and newlines from a URL, so a
  * value built from them can turn "/<workspace>/..", then a gap, then "/host" into a protocol-relative URL of another host.
  * The value therefore has to be a path on this origin (no control characters, no backslash, no "//"), has to have no dot
- * segment (plain or percent-encoded) and has to resolve under the workspace prefix.
+ * segment and no square bracket in its path (plain or percent-encoded), and has to resolve under the workspace prefix.
  */
 export function resolveBackTo(slugOrId: string, backTo: unknown): string | undefined {
   if (typeof backTo !== "string" || !isLocalPath(backTo)) {
@@ -147,6 +147,11 @@ export function resolveBackTo(slugOrId: string, backTo: unknown): string | undef
       return undefined;
     }
     if (decoded === "." || decoded === "..") {
+      return undefined;
+    }
+    // Next reads a bracketed segment of a path as a route parameter and fills it in from the query of the same address when it
+    // resolves the destination, after this check: "/[a]/x?a=.." becomes "/<workspace>/../x". No path of ours has a bracket.
+    if (/[[\]]/.test(decoded)) {
       return undefined;
     }
   }
