@@ -24,6 +24,37 @@ describe("the management CLI bundle (pnpm build:manage)", () => {
     expect(() => execFileSync(esbuild, flags(path.join(out, "manage.js")), { cwd: root, stdio: "pipe" })).not.toThrow();
   });
 
+  // The image copies the bundle from the builder stage. The .node file has a hash in its name that changes, so it cannot be named in a COPY:
+  // the folder is copied, or the pattern has to match it. A file that is built but not copied is a bundle that fails to load in the image.
+  it("reaches the Docker image whole: every file the build writes next to manage.js is covered by a COPY of all.Dockerfile", () => {
+    const out = mkdtempSync(path.join(os.tmpdir(), "manage-bundle-"));
+    execFileSync(esbuild, flags(path.join(out, "manage.js")), { cwd: root, stdio: "pipe" });
+    const written = readdirSync(out);
+    expect(written).toContain("manage.js");
+    expect(written.some(f => f.endsWith(".node"))).toBe(true);
+
+    const dockerfile = readFileSync(path.join(root, "../../all.Dockerfile"), "utf8");
+    const sources = [...dockerfile.matchAll(/^COPY\s+--from=\S+\s+(\S*webapps\/console\/build\S*)\s+\S+/gm)].map(
+      m => m[1]
+    );
+    expect(sources.length, "all.Dockerfile copies the management bundle").toBeGreaterThan(0);
+    const covers = (source: string, file: string) => {
+      if (source.endsWith("/build") || source.endsWith("/build/")) return true; // the whole folder
+      const pattern = new RegExp(
+        "^" +
+          source
+            .split("/")
+            .pop()!
+            .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+            .replace(/\*/g, ".*") +
+          "$"
+      );
+      return pattern.test(file);
+    };
+    const uncovered = written.filter(file => !sources.some(source => covers(source, file)));
+    expect(uncovered).toEqual([]);
+  });
+
   it("can hash and verify a password when run from the folder it was built into, with nothing else around it", () => {
     const out = mkdtempSync(path.join(os.tmpdir(), "manage-bundle-"));
     const entry = path.join(out, "entry.ts");
