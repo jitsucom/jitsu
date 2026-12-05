@@ -18,6 +18,44 @@ const flags = (outfile: string, entry?: string) =>
     .split(/\s+/)
     .map(a => (a.startsWith("--outfile=") ? `--outfile=${outfile}` : entry && !a.startsWith("--") ? entry : a));
 
+/**
+ * For each of `files` (built into the console `build/` folder), the folders it lands in through the COPY lines of one stage of a Dockerfile.
+ * A folder copy (source ending in /build or /build/) brings all the files into the destination folder; a file or a pattern brings the files it matches
+ * (a destination ending in / is a folder, anything else is the new file name). Destinations are resolved against the stage's WORKDIR.
+ */
+export function landing(dockerfile: string, stage: string, files: string[]): Record<string, string[]> {
+  const lines = dockerfile.split("\n");
+  const start = lines.findIndex(l => new RegExp(`^FROM\\s+.*\\s+AS\\s+${stage}\\s*$`, "i").test(l));
+  if (start < 0) return {};
+  let end = lines.findIndex((l, i) => i > start && /^FROM\s/i.test(l));
+  if (end < 0) end = lines.length;
+  let workdir = "/";
+  const result: Record<string, string[]> = {};
+  for (const line of lines.slice(start, end)) {
+    const wd = /^WORKDIR\s+(\S+)/i.exec(line);
+    if (wd) workdir = path.posix.resolve(workdir, wd[1]);
+    const copy = /^COPY\s+(?:--\S+\s+)*(\S+)\s+(\S+)\s*$/i.exec(line);
+    if (!copy || !/webapps\/console\/build/.test(copy[1])) continue;
+    const [, source, destination] = copy;
+    const resolved = path.posix.resolve(workdir, destination);
+    for (const file of files) {
+      const wholeFolder = source.endsWith("/build") || source.endsWith("/build/");
+      const pattern = new RegExp(
+        "^" +
+          path.posix
+            .basename(source)
+            .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+            .replace(/\*/g, ".*") +
+          "$"
+      );
+      if (!wholeFolder && !pattern.test(file)) continue;
+      const dir = wholeFolder || destination.endsWith("/") ? resolved : path.posix.dirname(resolved);
+      (result[file] ??= []).includes(dir) || result[file].push(dir);
+    }
+  }
+  return result;
+}
+
 describe("the management CLI bundle (pnpm build:manage)", () => {
   it("builds", () => {
     const out = mkdtempSync(path.join(os.tmpdir(), "manage-bundle-"));
@@ -25,34 +63,61 @@ describe("the management CLI bundle (pnpm build:manage)", () => {
   });
 
   // The image copies the bundle from the builder stage. The .node file has a hash in its name that changes, so it cannot be named in a COPY:
-  // the folder is copied, or the pattern has to match it. A file that is built but not copied is a bundle that fails to load in the image.
-  it("reaches the Docker image whole: every file the build writes next to manage.js is covered by a COPY of all.Dockerfile", () => {
+  // the folder is copied, or the pattern has to match it. A file that is built but not copied, or copied to another folder than manage.js, is a
+  // bundle that fails to load in the image (it loads the binding by a relative path).
+  it("reaches the Docker image whole: every file the build writes lands in the folder that docker-start-console.sh runs manage.js from", () => {
     const out = mkdtempSync(path.join(os.tmpdir(), "manage-bundle-"));
     execFileSync(esbuild, flags(path.join(out, "manage.js")), { cwd: root, stdio: "pipe" });
     const written = readdirSync(out);
     expect(written).toContain("manage.js");
     expect(written.some(f => f.endsWith(".node"))).toBe(true);
 
+    const startScript = readFileSync(path.join(root, "../../docker-start-console.sh"), "utf8");
+    const runsFrom = /node\s+(\S+)\/manage\.js/.exec(startScript)?.[1];
+    expect(runsFrom, "docker-start-console.sh runs manage.js").toBeTruthy();
+
     const dockerfile = readFileSync(path.join(root, "../../all.Dockerfile"), "utf8");
-    const sources = [...dockerfile.matchAll(/^COPY\s+--from=\S+\s+(\S*webapps\/console\/build\S*)\s+\S+/gm)].map(
-      m => m[1]
-    );
-    expect(sources.length, "all.Dockerfile copies the management bundle").toBeGreaterThan(0);
-    const covers = (source: string, file: string) => {
-      if (source.endsWith("/build") || source.endsWith("/build/")) return true; // the whole folder
-      const pattern = new RegExp(
-        "^" +
-          source
-            .split("/")
-            .pop()!
-            .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-            .replace(/\*/g, ".*") +
-          "$"
-      );
-      return pattern.test(file);
-    };
-    const uncovered = written.filter(file => !sources.some(source => covers(source, file)));
-    expect(uncovered).toEqual([]);
+    const landed = landing(dockerfile, "console", written);
+    for (const file of written) {
+      expect(landed[file], `${file} is copied into the console stage`).toEqual([runsFrom]);
+    }
+  });
+
+  describe("landing (what the check reads from a Dockerfile)", () => {
+    const stage = (copies: string) =>
+      `FROM node AS base\nWORKDIR /app\nFROM base AS console\nWORKDIR /app\n${copies}\nENTRYPOINT ["x"]\nFROM base AS rotor\n`;
+    const files = ["manage.js", "argon2.linux-x64-gnu-AB12.node"];
+
+    it("accepts the folder copied into the folder the start script runs from", () => {
+      const copies = "COPY --from=builder /app/webapps/console/build/ ./webapps/console/build/";
+      expect(landing(stage(copies), "console", files)).toEqual({
+        "manage.js": ["/app/webapps/console/build"],
+        "argon2.linux-x64-gnu-AB12.node": ["/app/webapps/console/build"],
+      });
+    });
+
+    it("sees a binding that goes to another folder than manage.js", () => {
+      const copies = [
+        "COPY --from=builder /app/webapps/console/build/manage.js ./webapps/console/build/",
+        "COPY --from=builder /app/webapps/console/build/*.node ./",
+      ].join("\n");
+      expect(landing(stage(copies), "console", files)).toEqual({
+        "manage.js": ["/app/webapps/console/build"],
+        "argon2.linux-x64-gnu-AB12.node": ["/app"],
+      });
+    });
+
+    it("sees a binding that is not copied at all, and ignores a copy made in another stage", () => {
+      const copies = "COPY --from=builder /app/webapps/console/build/manage.js ./webapps/console/build/";
+      const other = `${stage(copies)}COPY --from=builder /app/webapps/console/build/ ./webapps/console/build/\n`;
+      expect(landing(other, "console", files)["argon2.linux-x64-gnu-AB12.node"]).toBeUndefined();
+    });
+
+    it("follows a different working directory and a file copied to a file name", () => {
+      const text =
+        "FROM base AS console\nWORKDIR /srv\nCOPY --from=builder /app/webapps/console/build/manage.js ./cli/run.js\n";
+      expect(landing(text, "console", ["manage.js"])).toEqual({ "manage.js": ["/srv/cli"] });
+    });
   });
 
   it("can hash and verify a password when run from the folder it was built into, with nothing else around it", () => {
