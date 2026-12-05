@@ -51,26 +51,35 @@ export async function verifyPassword(stored: string | null | undefined, password
   if (typeof stored === "string") {
     const argon = ARGON2ID.exec(stored);
     if (argon) {
-      let ok = false;
       try {
-        ok = await verify(stored, password);
+        const ok = await verify(stored, password);
+        if (ok) {
+          const weaker = Number(argon[1]) < MEMORY_COST || Number(argon[2]) < TIME_COST;
+          return { ok, needsRehash: weaker };
+        }
+        return { ok: false, needsRehash: false };
       } catch {
-        ok = false; // a malformed hash is a refusal, not an error
+        // a malformed hash is a refusal, not an error: it fails at once, so it pays the dummy check below
       }
-      const weaker = Number(argon[1]) < MEMORY_COST || Number(argon[2]) < TIME_COST;
-      return { ok, needsRehash: ok && weaker };
-    }
-    if (LEGACY.test(stored)) {
-      const ok = checkHash(stored, password);
-      return { ok, needsRehash: ok };
+    } else if (LEGACY.test(stored)) {
+      if (checkHash(stored, password)) {
+        return { ok: true, needsRehash: true };
+      }
+      // a wrong password for an old hash is as fast as a SHA-512 check: it pays an argon2 check too, or the time of the answer
+      // would tell which accounts still have an old hash
     }
   }
+  await refuseSlowly(password);
+  return { ok: false, needsRehash: false };
+}
+
+/** The cost of a real check, for a refusal that would otherwise be fast. */
+async function refuseSlowly(password: string): Promise<void> {
   try {
     await verify(await dummyHash(), password);
   } catch {
     // only the time matters
   }
-  return { ok: false, needsRehash: false };
 }
 
 /**

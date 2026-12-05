@@ -88,6 +88,32 @@ describe("verifyPassword", () => {
   });
 });
 
+// Every refusal has to cost about what a real check costs, or the time of the answer says which accounts exist and which still have an old hash.
+describe("the work done for a refusal", () => {
+  it("a wrong password for an old hash also pays one argon2 check, like an unknown user does", async () => {
+    const legacy = tokenHash("old-password");
+    calls.verify = 0;
+    expect((await verifyPassword(legacy, "wrong")).ok).toBe(false);
+    expect(calls.verify).toBe(1);
+  });
+
+  it("a right password for an old hash pays no extra argon2 check (the upgrade does its own work)", async () => {
+    const legacy = tokenHash("old-password");
+    calls.verify = 0;
+    expect((await verifyPassword(legacy, "old-password")).ok).toBe(true);
+    expect(calls.verify).toBe(0);
+  });
+
+  it("a wrong password for an argon2id hash, a malformed value and a missing one each pay exactly one argon2 check", async () => {
+    const stored = await hashPassword("pw-for-timing");
+    for (const value of [stored, "$argon2id$v=19$m=19456,t=2,p=1$broken", "", undefined]) {
+      calls.verify = 0;
+      expect((await verifyPassword(value, "wrong")).ok).toBe(false);
+      expect(calls.verify, String(value)).toBe(value === "$argon2id$v=19$m=19456,t=2,p=1$broken" ? 2 : 1);
+    }
+  });
+});
+
 describe("checkPasswordAndUpgrade", () => {
   const prismaWith = (update: (args: any) => Promise<unknown>) =>
     ({ userPassword: { updateMany: vi.fn(update) } } as any);
