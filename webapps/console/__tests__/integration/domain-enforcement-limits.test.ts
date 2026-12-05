@@ -40,6 +40,28 @@ describe("names waiting for verification, per workspace", () => {
     ).toBe(1);
   });
 
+  // A configured name can have no claim row (a backfill conflict left it out). It is withheld all the same, so it waits like a pending one.
+  it("counts the configured names that have no claim at all, and not those that are served", async () => {
+    enforce();
+    const w = await seedWorkspace();
+    const unclaimed = names(MAX_PENDING_CLAIMS, "unclaimed");
+    await prisma().configurationObject.create({
+      data: { workspaceId: w.workspace.id, type: "stream", config: { name: "legacy", domains: unclaimed } },
+    });
+    // 50 names with no row: one more waiting name goes past the limit
+    await expect(saveStream(w, names(1, "straw"))).rejects.toThrow(String(MAX_PENDING_CLAIMS));
+    // the same names served: they do not count
+    await prisma().domainClaim.createMany({
+      data: unclaimed.map(domain => ({
+        workspaceId: w.workspace.id,
+        domain,
+        status: "grandfathered",
+        verifiedAt: new Date(),
+      })),
+    });
+    await expect(saveStream(w, names(2, "after"))).resolves.toBeTruthy();
+  });
+
   it("does not count names that are verified or grandfathered, nor names of objects that were deleted", async () => {
     enforce();
     const w = await seedWorkspace();
@@ -74,7 +96,7 @@ describe("names waiting for verification, per workspace", () => {
 });
 
 describe("verification checks, per IP", () => {
-  async function post(key: string, workspaceId: string, domain: string, ip: string) {
+  async function post(key: string, workspaceId: string, domain: string, ip: string, socketAddress = ip) {
     const out = { status: 200 };
     const res: any = {
       status(code: number) {
@@ -99,7 +121,7 @@ describe("verification checks, per IP", () => {
         body: { domain },
         cookies: {},
         url: "/",
-        socket: { remoteAddress: ip },
+        socket: { remoteAddress: socketAddress },
       } as any,
       res
     );
@@ -130,5 +152,32 @@ describe("verification checks, per IP", () => {
     expect(statuses.slice(0, 60).every(s => s !== 429)).toBe(true);
     expect(statuses.slice(60)).toEqual([429, 429]);
     expect(await post(keys[0], workspaces[0].workspace.id, `other-${id()}.example.com`, "198.51.100.7")).not.toBe(429);
+  }, 120_000);
+
+  // X-Forwarded-For is whatever the caller writes. The address is the one the connection comes from (or a valid X-Real-IP, which the ingress sets),
+  // so a different forwarded address on every request does not start a new count.
+  it("is not partitioned by an X-Forwarded-For the caller chooses", async () => {
+    vi.stubEnv("DOMAIN_VERIFICATION", "observe");
+    vi.stubEnv("DOMAIN_VERIFICATION_KEYS", "limits-key");
+    vi.stubEnv("DOMAIN_VERIFICATION_DNS_SERVERS", "127.0.0.1:1");
+    const workspaces = await Promise.all(Array.from({ length: 4 }, () => seedWorkspace()));
+    const keys = await Promise.all(
+      workspaces.map(async w => {
+        const secret = randomId(24);
+        const token = await prisma().userApiToken.create({
+          data: { hint: "x***", hash: createHash(secret), userId: w.user.internalId },
+        });
+        return `${token.id}:${secret}`;
+      })
+    );
+    const socket = `192.0.2.${Math.floor(Math.random() * 200) + 1}`;
+    const statuses: number[] = [];
+    for (let i = 0; i < 62; i++) {
+      const k = i % workspaces.length;
+      statuses.push(
+        await post(keys[k], workspaces[k].workspace.id, `xff${i}-${id()}.example.com`, `10.9.${i}.1`, socket)
+      );
+    }
+    expect(statuses.slice(60)).toEqual([429, 429]);
   }, 120_000);
 });

@@ -84,7 +84,11 @@ describe("GET domain-check under enforce", () => {
     const w = await workspaceWith(n);
     await claim(w.workspace.id, n, "pending").catch(() => undefined); // the write recorded it already in enforce mode
     const r = await call(w.key, { workspaceId: w.workspace.id, domain: n });
-    expect(r.body).toMatchObject({ ok: false, reason: "requires_verification", verification: { status: "pending" } });
+    expect(r.body).toMatchObject({
+      ok: false,
+      reason: "requires_verification",
+      verification: { status: "pending", enforced: true },
+    });
     expect(ingress.calls).toEqual([]);
   });
 
@@ -113,6 +117,23 @@ describe("GET domain-check under enforce", () => {
     expect(ingress.calls).toEqual([]);
   });
 
+  // domain-check used to replace the name by a saved wildcard of the workspace before the ingress call. A verified subdomain must be provisioned as
+  // itself: a wildcard would create a DNS authorization, which enforce keeps away from the ingress manager.
+  it("provisions a verified name as itself even when the workspace has a saved wildcard that covers it", async () => {
+    enforce();
+    const zone = `cover-${id()}.example.com`;
+    const child = `track.${zone}`;
+    const w = await workspaceWith(`*.${zone}`);
+    await prisma().domainClaim.upsert({
+      where: { workspaceId_domain: { workspaceId: w.workspace.id, domain: child } },
+      create: { workspaceId: w.workspace.id, domain: child, status: "verified", verifiedAt: new Date() },
+      update: { status: "verified", verifiedAt: new Date() },
+    });
+    const r = await call(w.key, { workspaceId: w.workspace.id, domain: child });
+    expect(r.body).toMatchObject({ ok: true });
+    expect(ingress.calls).toEqual([child]);
+  });
+
   it("is unchanged while the mode is observe: the ingress manager is called for a pending name", async () => {
     vi.stubEnv("DOMAIN_VERIFICATION", "observe");
     vi.stubEnv("DOMAIN_VERIFICATION_KEYS", "ingress-key");
@@ -120,6 +141,7 @@ describe("GET domain-check under enforce", () => {
     const w = await workspaceWith(n);
     const r = await call(w.key, { workspaceId: w.workspace.id, domain: n });
     expect(r.body).toMatchObject({ ok: true });
+    expect(r.body.verification).not.toHaveProperty("enforced"); // the answer of observe does not change
     expect(ingress.calls).toContain(n);
   });
 });

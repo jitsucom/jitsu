@@ -319,10 +319,16 @@ export async function domainClaimAuditLog(
   reason: string,
   req?: NextApiRequest
 ): Promise<void> {
+  // the audit table is optional, so this line is often the only trace: it carries the reason, with control characters written out so a reason cannot
+  // add or alter a log line
+  const reasonOnOneLine = reason.replace(
+    /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g,
+    c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`
+  );
   log
     .atWarn()
     .log(
-      `Admin ${admin.email} (${admin.internalId}) ${change.action} claim of ${change.domain} for workspace ${change.workspaceId}: ${change.before} -> ${change.after}`
+      `Admin ${admin.email} (${admin.internalId}) ${change.action} claim of ${change.domain} for workspace ${change.workspaceId}: ${change.before} -> ${change.after}; reason: ${reasonOnOneLine}`
     );
   if (!enableAuditLog) {
     return;

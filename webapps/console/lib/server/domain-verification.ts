@@ -278,8 +278,8 @@ export const servedKey = (workspaceId: string, name: string) => `${workspaceId}|
 
 /**
  * Refuses a write (by throwing, inside its transaction) that leaves the workspace with more than MAX_PENDING_CLAIMS names waiting for their
- * proof. Only names its live stream and domain objects still list count, and only pending ones: a verified or grandfathered name, a name of a
- * deleted object, and a row of a name that was dropped do not.
+ * proof. Only names its live stream and domain objects still list count, and only those that are not served: a verified or grandfathered name, a
+ * name of a deleted object, and a row of a name that was dropped do not. A name with no claim row counts, since it is withheld all the same.
  */
 export async function assertPendingLimit(client: Prisma.TransactionClient, workspaceId: string): Promise<void> {
   const objects = await client.configurationObject.findMany({
@@ -294,9 +294,12 @@ export async function assertPendingLimit(client: Prisma.TransactionClient, works
       if (typeof n === "string") listed.add(normalizeName(n));
     }
   }
-  const waiting = await client.domainClaim.count({
-    where: { workspaceId, status: "pending", domain: { in: [...listed] } },
+  // a configured name is waiting when it is not served: pending, or with no claim at all (a backfill conflict leaves such names)
+  const supported = [...listed].filter(n => candidateNames(n).length > 0);
+  const served = await client.domainClaim.count({
+    where: { workspaceId, status: { in: ["verified", "grandfathered"] }, domain: { in: supported } },
   });
+  const waiting = supported.length - served;
   if (waiting > MAX_PENDING_CLAIMS) {
     throw new ApiError(
       `At most ${MAX_PENDING_CLAIMS} domain names can wait for ownership verification at once: verify or remove some of them first`,
@@ -336,17 +339,20 @@ export async function verificationInfo(
   if (!verificationActive()) {
     return undefined;
   }
+  // said only when it is so, so the answers of observe and off do not change
+  const enforced = verificationEnforced() ? ({ enforced: true } as const) : {};
   if (candidateNames(name).length === 0) {
-    return { status: "unsupported" };
+    return { status: "unsupported", ...enforced };
   }
   const records = challengeRecords(workspaceId, name);
   if (records.length === 0) {
-    return { status: "unconfigured" };
+    return { status: "unconfigured", ...enforced };
   }
   const state = await claimState(client, workspaceId, name);
   // the record of the name itself is offered when it fits in a DNS name; a very long name gets its ancestors only
   const own = records.find(r => r.scope === normalizeName(name));
   return {
+    ...enforced,
     status: state.status,
     txt: own ? { host: own.host, value: own.value } : undefined,
     ancestors: records.filter(r => r !== own).map(r => ({ scope: r.scope, host: r.host, value: r.value })),
@@ -359,6 +365,8 @@ export async function verificationInfo(
 export type VerifyOutcome = "verified" | "not_found" | "held_by_other_workspace" | "error" | "unsupported";
 
 const HELD = "held by another workspace";
+/** The holder's claim changed between the check of its proof and the write: the check no longer says anything about it. */
+class HolderChanged extends Error {}
 const LAPSED = "the proof is no longer in DNS: the name was taken over by a workspace that proves it";
 
 /**
@@ -450,10 +458,20 @@ export async function verifyClaim(
   };
   const record = async (client: Pick<PrismaClient, "domainClaim">) => {
     if (lapsed) {
-      await client.domainClaim.update({
-        where: { id: lapsed.id },
+      // only while the row still holds the status and the proof that were checked: an admin who granted the holder the name while its proof was
+      // being looked up must not be undone
+      const demoted = await client.domainClaim.updateMany({
+        where: {
+          id: lapsed.id,
+          status: "verified",
+          verifiedVia: lapsed.verifiedVia,
+          verifiedValue: lapsed.verifiedValue,
+        },
         data: { status: "pending", verifiedAt: null, verifiedVia: null, verifiedValue: null, lastError: LAPSED },
       });
+      if (demoted.count !== 1) {
+        throw new HolderChanged();
+      }
     }
     await client.domainClaim.upsert({ where, create: { workspaceId, domain, ...verified }, update: verified });
   };
@@ -465,8 +483,8 @@ export async function verifyClaim(
       await record(prisma);
     }
   } catch (e: any) {
-    // the partial unique index (prisma/domain-claim.sql): another workspace was recorded between the check and the write
-    if (e?.code === "P2002") {
+    // the partial unique index (prisma/domain-claim.sql): another workspace was recorded between the check and the write, or the holder changed
+    if (e?.code === "P2002" || e instanceof HolderChanged) {
       await prisma.domainClaim.upsert({
         where,
         create: { workspaceId, domain, lastCheckedAt: now, lastError: HELD },

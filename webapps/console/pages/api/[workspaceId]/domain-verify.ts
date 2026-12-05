@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { createRoute, verifyAccessWithRole } from "../../../lib/api";
 import { db } from "../../../lib/server/db";
-import { extractRequestProvenance } from "../../../lib/server/origin";
+import { authClientIp } from "../../../lib/server/rate-limit/auth";
 import { ApiError } from "../../../lib/shared/errors";
 import { checkDomain } from "../../../lib/server/custom-domains";
 import {
@@ -48,7 +48,8 @@ export default createRoute()
     if (!checkDomain(domain)) {
       throw new ApiError(`Domain ${domain} is not a valid domain name`, { status: 400 });
     }
-    if (!allowVerifyAttempt(workspaceId, Date.now(), extractRequestProvenance(req).ip)) {
+    // the address of the connection (or a valid X-Real-IP, which the ingress sets), as the login limits take it: never a caller-chosen X-Forwarded-For
+    if (!allowVerifyAttempt(workspaceId, Date.now(), authClientIp(req))) {
       throw new ApiError("Too many verification attempts, try again in a minute", { status: 429 });
     }
     const result = await verifyClaim(db.prisma(), workspaceId, domain);

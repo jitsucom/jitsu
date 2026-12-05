@@ -6,8 +6,9 @@ import { candidateNames, deletedWorkspaces, normalizeName } from "./domain-verif
  * JITSU-304 phase 2: what a platform admin can do with a claim, for a customer who lost DNS access or a holder that has to go.
  *
  * `grant` records the name for a workspace WITHOUT a DNS proof, as `grandfathered`: it is served, it has no stored proof to re-check, and so
- * another workspace cannot take it over by proving it. `remove` deletes the claim, so the name is no longer served for that workspace.
- * Both say what the claim was before, for the audit entry the route writes.
+ * another workspace cannot take it over by proving it. `remove` stops the name being served for that workspace: a verified or grandfathered claim is
+ * DEMOTED to pending (an update, so the export that ingest caches changes; deleting a row cannot move the newest update time forward), and a pending
+ * claim, which serves nothing, is deleted. Both say what the claim was before, for the audit entry the route writes.
  */
 export type ClaimAction = "grant" | "remove";
 export type ClaimChange = {
@@ -15,7 +16,7 @@ export type ClaimChange = {
   workspaceId: string;
   domain: string;
   before: "none" | "pending" | "verified" | "grandfathered";
-  after: "none" | "grandfathered";
+  after: "none" | "pending" | "grandfathered";
 };
 
 export async function changeClaim(
@@ -43,6 +44,19 @@ export async function changeClaim(
   const before = (existing?.status ?? "none") as ClaimChange["before"];
 
   if (action === "remove") {
+    if (existing?.status === "verified" || existing?.status === "grandfathered") {
+      await prisma.domainClaim.update({
+        where,
+        data: {
+          status: "pending",
+          verifiedAt: null,
+          verifiedVia: null,
+          verifiedValue: null,
+          lastError: "the claim was removed by an administrator",
+        },
+      });
+      return { action, workspaceId, domain, before, after: "pending" };
+    }
     if (existing) {
       await prisma.domainClaim.delete({ where });
     }

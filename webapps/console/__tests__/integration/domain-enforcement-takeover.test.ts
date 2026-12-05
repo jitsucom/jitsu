@@ -118,6 +118,77 @@ describe("taking over a name from a holder that lapsed (enforce)", () => {
     expect(await rowOf(a.workspace.id, n)).toMatchObject({ status: "verified" });
   });
 
+  // The lookup of the holder's proof runs before the write. An admin who grants the holder a grandfathered claim in between must not be undone.
+  it("does not demote a holder that an admin granted a grandfathered claim while its proof was being looked up", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const n = `race-${id()}.example.com`;
+    const [a, b] = [await seedWorkspace(), await seedWorkspace()];
+    await holder(a.workspace.id, n, challengeValue(KEY, a.workspace.id, n));
+    const proofB = challengeValue(KEY, b.workspace.id, n);
+    // B's own proof is looked up first (the name and its parent), then the holder's proof is re-checked at the same host: that second look at the name is
+    // where the admin's grant lands, and the record is not there
+    const hostOfName = `_jitsu-challenge.${n}`;
+    let looksAtName = 0;
+    const resolver: TxtResolver = async host => {
+      if (host !== hostOfName) throw Object.assign(new Error("not found"), { code: "ENOTFOUND" });
+      if (++looksAtName === 1) return [[proofB]];
+      await prisma().domainClaim.update({
+        where: { workspaceId_domain: { workspaceId: a.workspace.id, domain: n } },
+        data: { status: "grandfathered", verifiedValue: null, verifiedVia: null },
+      });
+      throw Object.assign(new Error("not found"), { code: "ENOTFOUND" });
+    };
+    expect(await verifyClaim(prisma(), b.workspace.id, n, { resolver, keys: [KEY] })).toMatchObject({
+      outcome: "held_by_other_workspace",
+    });
+    expect(await rowOf(a.workspace.id, n)).toMatchObject({ status: "grandfathered" });
+  });
+
+  it("does not call a failing lookup a lapse: the holder keeps the name and the new workspace is told it is held", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const n = `flaky-${id()}.example.com`;
+    const [a, b] = [await seedWorkspace(), await seedWorkspace()];
+    const proofB = challengeValue(KEY, b.workspace.id, n);
+    await holder(a.workspace.id, n, challengeValue(KEY, a.workspace.id, n));
+    let calls = 0;
+    // B's own proof is found at the first lookup; the re-check of A's proof then fails with a server error
+    const resolver: TxtResolver = async () => {
+      if (++calls === 1) return [[proofB]];
+      throw Object.assign(new Error("server failure"), { code: "ESERVFAIL" });
+    };
+    expect(await verifyClaim(prisma(), b.workspace.id, n, { resolver, keys: [KEY] })).toMatchObject({
+      outcome: "held_by_other_workspace",
+    });
+    expect(await rowOf(a.workspace.id, n)).toMatchObject({ status: "verified" });
+  });
+
+  // The lookup of the holder's proof runs before the write. An admin who grants the holder a grandfathered claim in between must not be undone.
+  it("does not demote a holder that an admin granted a grandfathered claim while its proof was being looked up", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const n = `race-${id()}.example.com`;
+    const [a, b] = [await seedWorkspace(), await seedWorkspace()];
+    await holder(a.workspace.id, n, challengeValue(KEY, a.workspace.id, n));
+    const proofB = challengeValue(KEY, b.workspace.id, n);
+    let lookups = 0;
+    const resolver: TxtResolver = async () => {
+      if (++lookups === 1) return [[proofB]]; // B's own proof
+      // while A's proof is being looked up: the admin grants A the name, and the record is not there
+      await prisma().domainClaim.update({
+        where: { workspaceId_domain: { workspaceId: a.workspace.id, domain: n } },
+        data: { status: "grandfathered", verifiedValue: null, verifiedVia: null },
+      });
+      throw Object.assign(new Error("not found"), { code: "ENOTFOUND" });
+    };
+    expect(await verifyClaim(prisma(), b.workspace.id, n, { resolver, keys: [KEY] })).toMatchObject({
+      outcome: "held_by_other_workspace",
+    });
+    expect(await rowOf(a.workspace.id, n)).toMatchObject({ status: "grandfathered" });
+    expect(await rowOf(b.workspace.id, n)).not.toMatchObject({ status: "verified" });
+  });
+
   it("is not done while the mode is observe: the holder keeps the name even if its proof is gone", async () => {
     vi.stubEnv("DOMAIN_VERIFICATION", "observe");
     vi.stubEnv("DOMAIN_VERIFICATION_KEYS", KEY);

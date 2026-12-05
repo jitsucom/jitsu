@@ -8,6 +8,8 @@ export const DomainVerificationInfo = z.object({
   txt: z.object({ host: z.string(), value: z.string() }).optional(),
   ancestors: z.array(z.object({ scope: z.string(), host: z.string(), value: z.string() })).optional(),
   verifiedVia: z.string().optional(),
+  // present (true) only when the server enforces: a name that is not verified is then not served, and the text says so
+  enforced: z.boolean().optional(),
   lastCheckedAt: z.string().optional(),
   lastError: z.string().optional(),
 });

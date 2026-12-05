@@ -3,6 +3,7 @@ import { createHash, randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
 import claimsRoute from "../../pages/api/admin/domain-claims";
 import reportRoute from "../../pages/api/admin/domains-report";
+import { getExport } from "../../pages/api/admin/export/[name]";
 
 // JITSU-304 phase 2: the support path. A platform admin can grant a workspace a name without a DNS proof (recorded as grandfathered: served, not
 // re-checked, not taken over) or remove a claim, and each action leaves an audit entry. Real handlers, real API keys, real database.
@@ -141,9 +142,16 @@ describe("POST /api/admin/domain-claims", () => {
     expect(await rowOf(target.workspace.id, n)).toMatchObject({ status: "grandfathered" });
   });
 
-  it("removes a claim, says what it was, and audits it; removing nothing is answered and audited as before: none", async () => {
+  // Deleting a row can only leave the newest update time of the claims unchanged or move it back, so ingest would keep its cached export (304) and keep
+  // routing the name to the revoked workspace. A served claim is therefore demoted to pending, which is an update.
+  it("removes a served claim by demoting it to pending, which moves the export, and audits it; a pending claim is deleted; nothing is answered as none", async () => {
+    vi.stubEnv("DOMAIN_VERIFICATION", "enforce");
+    vi.stubEnv("DOMAIN_VERIFICATION_KEYS", "admin-key");
     const [a, target] = [await admin(), await seedWorkspace()];
     const n = `remove-${id()}.example.com`;
+    await prisma().configurationObject.create({
+      data: { workspaceId: target.workspace.id, type: "stream", config: { name: "site", domains: [n] } },
+    });
     await prisma().domainClaim.create({
       data: {
         workspaceId: target.workspace.id,
@@ -154,22 +162,44 @@ describe("POST /api/admin/domain-claims", () => {
         verifiedValue: "v",
       },
     });
+    const exp = getExport("streams-with-destinations");
+    const before = (await exp.lastModified())!;
+    await new Promise(r => setTimeout(r, 30));
     const r = await post(a.key, {
       action: "remove",
       workspaceId: target.workspace.id,
       domain: n,
       reason: "customer left",
     });
-    expect(r).toMatchObject({ status: 200, body: { action: "remove", before: "verified", after: "none" } });
-    expect(await rowOf(target.workspace.id, n)).toBeNull();
+    expect(r).toMatchObject({ status: 200, body: { action: "remove", before: "verified", after: "pending" } });
+    expect(await rowOf(target.workspace.id, n)).toMatchObject({
+      status: "pending",
+      verifiedVia: null,
+      verifiedValue: null,
+      verifiedAt: null,
+    });
+    expect((await exp.lastModified())!.getTime()).toBeGreaterThan(before.getTime());
+
     const again = await post(a.key, {
       action: "remove",
       workspaceId: target.workspace.id,
       domain: n,
       reason: "customer left",
     });
-    expect(again).toMatchObject({ status: 200, body: { before: "none", after: "none" } });
-    expect((await auditOf(target.workspace.id, n)).map(e => (e.changes as any).before)).toEqual(["verified", "none"]);
+    expect(again).toMatchObject({ status: 200, body: { before: "pending", after: "none" } });
+    expect(await rowOf(target.workspace.id, n)).toBeNull();
+    const nothing = await post(a.key, {
+      action: "remove",
+      workspaceId: target.workspace.id,
+      domain: n,
+      reason: "customer left",
+    });
+    expect(nothing).toMatchObject({ status: 200, body: { before: "none", after: "none" } });
+    expect((await auditOf(target.workspace.id, n)).map(e => (e.changes as any).before)).toEqual([
+      "verified",
+      "pending",
+      "none",
+    ]);
   });
 
   it("refuses a missing reason, an unknown action, a wildcard, a single label and a workspace that does not exist or is deleted", async () => {

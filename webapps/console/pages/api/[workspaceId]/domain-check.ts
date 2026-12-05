@@ -61,7 +61,8 @@ export default createRoute()
         );
       return done({ ok: false, reason: "used_by_other_workspace" });
     }
-    if (!domainToCheck.startsWith("*")) {
+    // under enforce the ingress manager gets the name that was proven, never a wildcard that covers it: a wildcard would create a DNS authorization
+    if (!domainToCheck.startsWith("*") && !verificationEnforced()) {
       const wildcardDomains = await getWildcardDomains(workspace.id);
       for (const wildcardDomain of wildcardDomains) {
         if (

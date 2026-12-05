@@ -20,7 +20,7 @@ export default createRoute()
       workspaceId: z.string(),
       domain: z.string(),
       before: z.enum(["none", "pending", "verified", "grandfathered"]),
-      after: z.enum(["none", "grandfathered"]),
+      after: z.enum(["none", "pending", "grandfathered"]),
     }),
   })
   .handler(async ({ req, user, body }) => {
