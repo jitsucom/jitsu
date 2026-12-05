@@ -49,6 +49,7 @@
     "@modelcontextprotocol/sdk": "^1.31.0",
     "@monaco-editor/react": "^4.6.0",
     "@nangohq/frontend": "^0.21.11",
+    "@node-rs/argon2": "2.2.2",
     "@prisma/client": "^6.5.0",
     "@react-email/components": "^1.0.12",
     "@react-email/render": "^2.0.6",
