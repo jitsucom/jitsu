@@ -19,9 +19,11 @@ const flags = (outfile: string, entry?: string) =>
     .map(a => (a.startsWith("--outfile=") ? `--outfile=${outfile}` : entry && !a.startsWith("--") ? entry : a));
 
 /**
- * For each of `files` (built into the console `build/` folder), the folders it lands in through the COPY lines of one stage of a Dockerfile.
- * A folder copy (source ending in /build or /build/) brings all the files into the destination folder; a file or a pattern brings the files it matches
- * (a destination ending in / is a folder, anything else is the new file name). Destinations are resolved against the stage's WORKDIR.
+ * For each of `files` (built into the console `build/` folder), the full paths it ends up at through the COPY lines of one stage of a Dockerfile.
+ * A folder copy (source ending in /build or /build/) brings every file into the destination folder under its own name; a file or a pattern brings
+ * the files it matches (a destination ending in / is a folder, so the name is kept; any other destination of a plain file is the new file name).
+ * Destinations are resolved against the stage's WORKDIR. The name matters: the start script runs manage.js by name, and the bundle loads the
+ * binding by its own name.
  */
 export function landing(dockerfile: string, stage: string, files: string[]): Record<string, string[]> {
   const lines = dockerfile.split("\n");
@@ -38,19 +40,15 @@ export function landing(dockerfile: string, stage: string, files: string[]): Rec
     if (!copy || !/webapps\/console\/build/.test(copy[1])) continue;
     const [, source, destination] = copy;
     const resolved = path.posix.resolve(workdir, destination);
+    const wholeFolder = source.endsWith("/build") || source.endsWith("/build/");
+    const baseName = path.posix.basename(source);
+    const pattern = new RegExp("^" + baseName.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$");
     for (const file of files) {
-      const wholeFolder = source.endsWith("/build") || source.endsWith("/build/");
-      const pattern = new RegExp(
-        "^" +
-          path.posix
-            .basename(source)
-            .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-            .replace(/\*/g, ".*") +
-          "$"
-      );
       if (!wholeFolder && !pattern.test(file)) continue;
-      const dir = wholeFolder || destination.endsWith("/") ? resolved : path.posix.dirname(resolved);
-      (result[file] ??= []).includes(dir) || result[file].push(dir);
+      // a folder, a wildcard or a destination ending in / keeps the name; a plain file copied to a plain name takes that name
+      const renamed = !wholeFolder && !baseName.includes("*") && !destination.endsWith("/");
+      const target = renamed ? resolved : path.posix.join(resolved, file);
+      (result[file] ??= []).includes(target) || result[file].push(target);
     }
   }
   return result;
@@ -79,7 +77,10 @@ describe("the management CLI bundle (pnpm build:manage)", () => {
     const dockerfile = readFileSync(path.join(root, "../../all.Dockerfile"), "utf8");
     const landed = landing(dockerfile, "console", written);
     for (const file of written) {
-      expect(landed[file], `${file} is copied into the console stage`).toEqual([runsFrom]);
+      // the full path, name included: the start script runs manage.js by its name, and the bundle loads the binding by its own name
+      expect(landed[file], `${file} is copied into the console stage, under its own name`).toEqual([
+        `${runsFrom}/${file}`,
+      ]);
     }
   });
 
@@ -87,12 +88,13 @@ describe("the management CLI bundle (pnpm build:manage)", () => {
     const stage = (copies: string) =>
       `FROM node AS base\nWORKDIR /app\nFROM base AS console\nWORKDIR /app\n${copies}\nENTRYPOINT ["x"]\nFROM base AS rotor\n`;
     const files = ["manage.js", "argon2.linux-x64-gnu-AB12.node"];
+    const build = "/app/webapps/console/build";
 
-    it("accepts the folder copied into the folder the start script runs from", () => {
+    it("accepts the folder copied into the folder the start script runs from, every file under its own name", () => {
       const copies = "COPY --from=builder /app/webapps/console/build/ ./webapps/console/build/";
       expect(landing(stage(copies), "console", files)).toEqual({
-        "manage.js": ["/app/webapps/console/build"],
-        "argon2.linux-x64-gnu-AB12.node": ["/app/webapps/console/build"],
+        "manage.js": [`${build}/manage.js`],
+        "argon2.linux-x64-gnu-AB12.node": [`${build}/argon2.linux-x64-gnu-AB12.node`],
       });
     });
 
@@ -102,8 +104,19 @@ describe("the management CLI bundle (pnpm build:manage)", () => {
         "COPY --from=builder /app/webapps/console/build/*.node ./",
       ].join("\n");
       expect(landing(stage(copies), "console", files)).toEqual({
-        "manage.js": ["/app/webapps/console/build"],
-        "argon2.linux-x64-gnu-AB12.node": ["/app"],
+        "manage.js": [`${build}/manage.js`],
+        "argon2.linux-x64-gnu-AB12.node": ["/app/argon2.linux-x64-gnu-AB12.node"],
+      });
+    });
+
+    it("sees a file that is renamed on the way: the start script runs manage.js by its name", () => {
+      const copies = [
+        "COPY --from=builder /app/webapps/console/build/manage.js ./webapps/console/build/run.js",
+        "COPY --from=builder /app/webapps/console/build/*.node ./webapps/console/build/",
+      ].join("\n");
+      expect(landing(stage(copies), "console", files)).toEqual({
+        "manage.js": [`${build}/run.js`],
+        "argon2.linux-x64-gnu-AB12.node": [`${build}/argon2.linux-x64-gnu-AB12.node`],
       });
     });
 
@@ -116,7 +129,7 @@ describe("the management CLI bundle (pnpm build:manage)", () => {
     it("follows a different working directory and a file copied to a file name", () => {
       const text =
         "FROM base AS console\nWORKDIR /srv\nCOPY --from=builder /app/webapps/console/build/manage.js ./cli/run.js\n";
-      expect(landing(text, "console", ["manage.js"])).toEqual({ "manage.js": ["/srv/cli"] });
+      expect(landing(text, "console", ["manage.js"])).toEqual({ "manage.js": ["/srv/cli/run.js"] });
     });
   });
 
