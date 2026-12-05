@@ -15,13 +15,15 @@ import domainVerifyRoute from "../../pages/api/[workspaceId]/domain-verify";
 const ingress = vi.hoisted(() => ({
   calls: [] as string[],
   hang: new Set<string>(),
+  signals: new Map<string, AbortSignal | undefined>(),
   onCall: undefined as undefined | ((domain: string) => Promise<void>),
 }));
 vi.mock("../../lib/server/custom-domains", async importOriginal => ({
   ...(await importOriginal<typeof import("../../lib/server/custom-domains")>()),
   customDomainCnames: ["cname.jitsu.test"],
-  checkOrAddToIngress: async (domain: string) => {
+  checkOrAddToIngress: async (domain: string, signal?: AbortSignal) => {
     ingress.calls.push(domain);
+    ingress.signals.set(domain, signal);
     await ingress.onCall?.(domain);
     if (ingress.hang.has(domain)) await new Promise(() => {}); // a certificate operation that never answers
     return { status: "ok" };
@@ -37,6 +39,7 @@ afterAll(async () => dns.close());
 beforeEach(() => {
   ingress.calls.length = 0;
   ingress.hang.clear();
+  ingress.signals.clear();
   ingress.onCall = undefined;
   dns.records.clear();
 });
@@ -353,7 +356,7 @@ describe("a save that takes names over (enforce)", () => {
 });
 
 describe("provisioning after a takeover commits", () => {
-  it("is bounded: a name whose ingress call never answers does not hold up the save or the other names", async () => {
+  it("is bounded: a call that never answers is aborted at the deadline, and the names after it are left to domain-check instead of piling up requests", async () => {
     const w = await seedWorkspace();
     const [slow, fast] = [`slow-${id()}.example.com`, `fast-${id()}.example.com`];
     for (const n of [slow, fast]) {
@@ -365,7 +368,8 @@ describe("provisioning after a takeover commits", () => {
     const started = Date.now();
     await provisionTakenOver(prisma(), w.workspace.id, [slow, fast], 100);
     expect(Date.now() - started).toBeLessThan(3000);
-    expect(ingress.calls).toEqual([slow, fast]);
+    expect(ingress.signals.get(slow)?.aborted).toBe(true); // the request is cancelled, not only no longer waited for
+    expect(ingress.calls).toEqual([slow]); // no second request while the manager is not answering
   });
 
   it("asks for the entry of a name only while this workspace still holds a served claim on it", async () => {

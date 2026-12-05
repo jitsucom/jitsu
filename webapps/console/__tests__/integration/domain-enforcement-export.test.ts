@@ -42,18 +42,31 @@ async function workspaceWith(streamDomains: string[], domainObjects: string[] = 
 
 describe("streams-with-destinations under DOMAIN_VERIFICATION=enforce", () => {
   // Ingest indexes and looks up hosts by the exact string, and a request's host is lower case. An older console stored a name in the spelling it was typed in,
-  // so under enforce (where the claim is kept in the canonical spelling) the export says the canonical one, or the name would be served under a key that no request matches.
-  it("exports a served name in its canonical spelling, whatever spelling the configuration stored", async () => {
+  // so under enforce the export keeps the stored spelling (an exact match that works today keeps working) and adds the canonical spelling as an alias.
+  it("exports a served legacy spelling as it was stored and adds the canonical spelling next to it", async () => {
     enforce();
     const [s, o] = [name("legacy-s"), name("legacy-o")];
-    const { workspace, stream } = await workspaceWith(
-      [s.replace("legacy", "LEGACY") + "."],
-      [o.replace("legacy", "LEGACY")]
-    );
+    const stored = [s.replace("legacy", "LEGACY") + ".", o.replace("legacy", "LEGACY")];
+    const { workspace, stream } = await workspaceWith([stored[0]], [stored[1]]);
     await claim(workspace.id, s, "verified");
     await claim(workspace.id, o, "verified");
-    expect(await exported(stream.id)).toEqual(expect.arrayContaining([s, o]));
-    expect(await exported(stream.id)).toHaveLength(2);
+    const out = await exported(stream.id);
+    expect([...out!].sort()).toEqual([...stored, s, o].sort());
+  });
+
+  // Two streams of one workspace that spell the same name differently are admitted by the same claim. Each keeps its own exact match, and the alias is not
+  // added where another stream already lists that canonical name, or lower case traffic would start to land in the legacy stream.
+  it("does not alias a legacy spelling onto the canonical name that another stream of the workspace already lists", async () => {
+    enforce();
+    const n = name("two");
+    const legacy = n.replace("two", "TWO");
+    const { workspace, stream: legacyStream } = await workspaceWith([legacy]);
+    const canonicalStream = await prisma().configurationObject.create({
+      data: { workspaceId: workspace.id, type: "stream", config: { name: "other", domains: [n] } },
+    });
+    await claim(workspace.id, n, "verified");
+    expect(await exported(legacyStream.id)).toEqual([legacy]);
+    expect(await exported(canonicalStream.id)).toEqual([n]);
   });
 
   it("carries the verified and the grandfathered names, from the stream and from domain objects, and withholds the rest", async () => {
@@ -90,7 +103,8 @@ describe("streams-with-destinations under DOMAIN_VERIFICATION=enforce", () => {
     const n = name("case");
     const { workspace, stream } = await workspaceWith([n.toUpperCase()]);
     await claim(workspace.id, n, "verified");
-    expect((await exported(stream.id))!.map(d => d.toLowerCase())).toEqual([n]);
+    // served as stored, and under its canonical spelling too
+    expect([...(await exported(stream.id))!].sort()).toEqual([n, n.toUpperCase()].sort());
   });
 
   it("serves everything it did before while the mode is observe or off, claims or not", async () => {

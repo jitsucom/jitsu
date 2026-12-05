@@ -255,14 +255,15 @@ export async function checkCname(cname?: string): Promise<boolean> {
   return !!(cname && customDomainCnames.includes(cname.toLowerCase()));
 }
 
-export async function checkOrAddToIngress(domain: string): Promise<any> {
+export async function checkOrAddToIngress(domain: string, signal?: AbortSignal): Promise<any> {
   const serverEnv = getServerEnv();
   const ingmgrURLEnv = requireDefined(serverEnv.INGMGR_URL, "env INGMGR_URL is not defined");
   const ingmgrAuthKey = serverEnv.INGMGR_AUTH_KEY ?? "";
   const isHttps = ingmgrURLEnv.startsWith("https://");
-  const options = {
+  const options: any = {
     agent: (isHttps ? httpsAgent : httpAgent)(),
     headers: {},
+    signal,
   };
   if (ingmgrAuthKey) {
     options.headers["Authorization"] = `Bearer ${ingmgrAuthKey}`;

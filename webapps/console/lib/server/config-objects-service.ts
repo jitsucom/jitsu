@@ -40,18 +40,27 @@ export async function provisionTakenOver(
         log.atInfo().log(`Not provisioning ${domain}: workspace ${workspaceId} no longer holds a served claim on it`);
         continue;
       }
+      const controller = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;
       const deadline = new Promise<"timeout">(resolve => {
-        timer = setTimeout(() => resolve("timeout"), deadlineMs);
+        timer = setTimeout(() => {
+          controller.abort(); // cancel the request itself, not only the wait for it
+          resolve("timeout");
+        }, deadlineMs);
       });
-      const status = await Promise.race([checkOrAddToIngress(domain), deadline]).finally(() => clearTimeout(timer));
+      const status = await Promise.race([checkOrAddToIngress(domain, controller.signal), deadline]).finally(() =>
+        clearTimeout(timer)
+      );
       if (status === "timeout") {
+        // the manager is not answering: no further request is started for the names after this one, they are left to domain-check
         log
           .atWarn()
-          .log(`Provisioning of taken over domain ${domain} did not finish in ${deadlineMs} ms, left to domain-check`);
-      } else {
-        log.atInfo().log(`Ingress status for taken over domain ${domain}: ${JSON.stringify(status)}`);
+          .log(
+            `Provisioning of taken over domain ${domain} did not finish in ${deadlineMs} ms, the rest is left to domain-check`
+          );
+        return;
       }
+      log.atInfo().log(`Ingress status for taken over domain ${domain}: ${JSON.stringify(status)}`);
     } catch (e) {
       log.atError().withCause(e).log(`Error provisioning taken over domain ${domain}`);
     }

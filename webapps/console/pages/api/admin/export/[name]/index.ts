@@ -896,17 +896,42 @@ async function exportStreamsWithDestinations(writer: Writer) {
   const served = verificationEnforced() ? await servedClaims(db.prisma()) : undefined;
   const isServed = (workspaceId: string, name: string) => !served || served.has(servedKey(workspaceId, name));
   // Ingest indexes hosts by the exact string and a request's host is lower case, while an older console stored a name in the spelling it was typed in.
-  // Under enforce the claim is kept in the canonical spelling, so the name is exported in it too: otherwise a served name could be indexed under a key
-  // that no request matches. Outside enforce the export is exactly as before.
-  const canonical = (name: string) => (served ? normalizeName(name) : name);
+  // Under enforce the claim is kept in the canonical spelling. A served name is exported as it was stored (an exact match that works today keeps working)
+  // and the canonical spelling is added as an alias, unless another served name of the same workspace is already written exactly like that: two streams
+  // that spell one name differently must not be merged under one key, or traffic would start to land in the other one. Outside enforce the export is
+  // exactly as before.
   const domainsMap = new Map<string, string[]>();
   for (const domain of domains) {
     const name = ObjectConfig.parse(domain.config).name;
     if (name && !name.includes("*") && isServed(domain.workspaceId, name)) {
       const d = domainsMap.get(domain.workspaceId) || [];
-      domainsMap.set(domain.workspaceId, [...d, canonical(name)]);
+      domainsMap.set(domain.workspaceId, [...d, name]);
     }
   }
+  const writtenAs = new Map<string, Set<string>>(); // workspace id -> the served names exactly as they are stored
+  if (served) {
+    const add = (workspaceId: string, name: string) => {
+      if (!writtenAs.has(workspaceId)) writtenAs.set(workspaceId, new Set());
+      writtenAs.get(workspaceId)!.add(name);
+    };
+    for (const [workspaceId, names] of domainsMap) names.forEach(n => add(workspaceId, n));
+    const streamRows = await db.prisma().configurationObject.findMany({
+      where: { deleted: false, type: "stream", workspace: { deleted: false } },
+      select: { workspaceId: true, config: true },
+    });
+    for (const row of streamRows) {
+      for (const d of StreamConfig.parse(row.config).domains ?? []) {
+        if (isServed(row.workspaceId, d)) add(row.workspaceId, d);
+      }
+    }
+  }
+  const withAlias = (workspaceId: string, names: string[]) =>
+    !served
+      ? names
+      : names.flatMap(n => {
+          const c = normalizeName(n);
+          return c !== n && !writtenAs.get(workspaceId)?.has(c) ? [n, c] : [n];
+        });
   const classicMappings = await db.prisma().configurationObject.findMany({
     where: {
       deleted: false,
@@ -999,10 +1024,12 @@ async function exportStreamsWithDestinations(writer: Writer) {
               publicKeys: [classicKeys.publicKeys ?? [], streamConfig.publicKeys ?? []].flat(),
               privateKeys: [classicKeys.privateKeys ?? [], streamConfig.privateKeys ?? []].flat(),
               domains: [
-                ...new Set([
-                  ...(domainsMap.get(obj.workspace.id) ?? []),
-                  ...(streamConfig.domains ?? []).filter(d => isServed(obj.workspace.id, d)).map(canonical),
-                ]),
+                ...new Set(
+                  withAlias(obj.workspace.id, [
+                    ...(domainsMap.get(obj.workspace.id) ?? []),
+                    ...(streamConfig.domains ?? []).filter(d => isServed(obj.workspace.id, d)),
+                  ])
+                ),
               ],
             },
             workspaceId: obj.workspace.id,
