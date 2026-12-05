@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { createRoute, verifyAccessWithRole } from "../../../lib/api";
 import { db } from "../../../lib/server/db";
+import { extractRequestProvenance } from "../../../lib/server/origin";
 import { ApiError } from "../../../lib/shared/errors";
 import { checkDomain } from "../../../lib/server/custom-domains";
 import {
@@ -25,7 +26,7 @@ export default createRoute()
       verification: DomainVerificationInfo.optional(),
     }),
   })
-  .handler(async ({ user, query: { workspaceId: idOrSlug }, body }) => {
+  .handler(async ({ req, user, query: { workspaceId: idOrSlug }, body }) => {
     // The route is reachable by a workspace's slug as well as its id. The workspace is resolved ONCE, and its id is what the
     // permission check, the rate limit, the proof and the claim all use: the proof is kept under the id (what the editor, the
     // backfill and the export read), and a slug that moves to another workspace in between cannot move the write with it.
@@ -47,7 +48,7 @@ export default createRoute()
     if (!checkDomain(domain)) {
       throw new ApiError(`Domain ${domain} is not a valid domain name`, { status: 400 });
     }
-    if (!allowVerifyAttempt(workspaceId)) {
+    if (!allowVerifyAttempt(workspaceId, Date.now(), extractRequestProvenance(req).ip)) {
       throw new ApiError("Too many verification attempts, try again in a minute", { status: 429 });
     }
     const result = await verifyClaim(db.prisma(), workspaceId, domain);

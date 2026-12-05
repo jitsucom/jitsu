@@ -11,6 +11,14 @@ const state = vi.hoisted(() => ({
   billing: { enabled: true, loading: false, settings: {} as any },
   entitlements: { loading: false, customDomains: true as boolean | null, identityStitching: true as boolean | null },
   featuresEnabled: [] as string[],
+  response: {
+    ok: true,
+    verification: {
+      status: "pending",
+      txt: { host: "_jitsu-challenge.data.example.com", value: "jitsu-domain-verification=abc" },
+      ancestors: [],
+    },
+  } as any,
   retry: vi.fn(),
   confirmOp: vi.fn(async (_message: string) => true),
 }));
@@ -20,16 +28,7 @@ vi.mock("../../lib/context", () => ({
 }));
 vi.mock("../../components/Billing/BillingProvider", () => ({ useBilling: () => state.billing }));
 vi.mock("../../lib/entitlements", () => ({ useEntitlements: () => ({ ...state.entitlements, retry: state.retry }) }));
-vi.mock("../../lib/useApi", () => ({
-  get: vi.fn(async () => ({
-    ok: true,
-    verification: {
-      status: "pending",
-      txt: { host: "_jitsu-challenge.data.example.com", value: "jitsu-domain-verification=abc" },
-      ancestors: [],
-    },
-  })),
-}));
+vi.mock("../../lib/useApi", () => ({ get: vi.fn(async () => state.response) }));
 vi.mock("../../lib/modal", () => ({ useAntdModal: () => ({}), getAntdModal: () => ({}) }));
 vi.mock("../../lib/ui", () => ({ confirmOp: state.confirmOp, feedbackError: vi.fn() }));
 vi.mock("next/router", () => ({ useRouter: () => ({ push: vi.fn(), query: {} }) }));
@@ -83,5 +82,22 @@ describe("the TXT record instructions of a domain", () => {
     const focusable =
       control!.tagName === "BUTTON" || control!.hasAttribute("href") || control!.getAttribute("tabindex") === "0";
     expect(focusable).toBe(true);
+  });
+});
+
+describe("the status of a domain that is not verified under enforce", () => {
+  it("says Verification Required, and still offers the instructions", async () => {
+    state.response = {
+      ok: false,
+      reason: "requires_verification",
+      verification: {
+        status: "pending",
+        txt: { host: "_jitsu-challenge.data.example.com", value: "jitsu-domain-verification=abc" },
+        ancestors: [],
+      },
+    };
+    renderEditor();
+    expect(await screen.findByText("Verification Required")).toBeTruthy();
+    expect(screen.getByText("TXT record instructions")).toBeTruthy();
   });
 });

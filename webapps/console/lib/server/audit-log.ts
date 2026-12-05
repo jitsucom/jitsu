@@ -309,6 +309,44 @@ export async function impersonationAuditLog(
   }
 }
 
+/**
+ * A platform admin granted or removed a domain claim (JITSU-304). Security severity, always logged, since the audit table is optional
+ * (CONSOLE_ENABLE_AUDIT_LOG) and this action changes which customer a hostname's traffic goes to.
+ */
+export async function domainClaimAuditLog(
+  admin: Pick<SessionUser, "internalId" | "email" | "authType">,
+  change: { action: string; workspaceId: string; domain: string; before: string; after: string },
+  reason: string,
+  req?: NextApiRequest
+): Promise<void> {
+  log
+    .atWarn()
+    .log(
+      `Admin ${admin.email} (${admin.internalId}) ${change.action} claim of ${change.domain} for workspace ${change.workspaceId}: ${change.before} -> ${change.after}`
+    );
+  if (!enableAuditLog) {
+    return;
+  }
+  const { ip, headers } = extractRequestProvenance(req);
+  try {
+    await db.prisma().auditLog.create({
+      data: {
+        type: "domain-claim-admin",
+        severity: "security",
+        userId: admin.internalId,
+        workspaceId: change.workspaceId,
+        objectId: change.domain,
+        authType: admin.authType ?? null,
+        ip,
+        requestHeaders: headers ?? undefined,
+        changes: { ...change, reason, adminEmail: admin.email },
+      },
+    });
+  } catch (err) {
+    log.atError().withCause(err).log(`Failed to write domain claim audit log`);
+  }
+}
+
 const membershipEventToType: Record<MembershipOp, AccountAlertEventType> = {
   invited: "member-invited",
   joined: "member-joined",

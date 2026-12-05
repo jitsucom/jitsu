@@ -7,7 +7,14 @@ import { WorkspaceDbModel } from "../../prisma/schema";
 import { Prisma, PrismaClient } from "@prisma/client";
 import { ApiError } from "../shared/errors";
 import { getServerEnv } from "./serverEnv";
-import { recordPendingClaims, verificationActive } from "./domain-verification";
+import {
+  assertPendingLimit,
+  deletedWorkspaces,
+  normalizeName,
+  recordPendingClaims,
+  verificationActive,
+  verificationEnforced,
+} from "./domain-verification";
 
 type DomainAvailability = { available: true; usedInWorkspaces?: never } | { available: false; usedInWorkspace: string };
 
@@ -22,13 +29,31 @@ export function checkDomain(domain: string): boolean {
 export async function isDomainAvailable(
   domain: string,
   workspace: z.infer<typeof WorkspaceDbModel>,
-  client: Pick<PrismaClient, "$queryRaw"> = db.prisma()
+  client: Pick<PrismaClient, "$queryRaw" | "domainClaim" | "workspace"> = db.prisma()
 ): Promise<DomainAvailability> {
   const workspaceId = workspace.id;
   const siblings = (workspace.featuresEnabled ?? [])
     .filter(f => f.startsWith("sibling="))
     .flatMap(f => f.replace("sibling=", "").split(","));
   siblings.push(workspaceId);
+
+  // JITSU-304 phase 2. Under enforce a name conflicts only with the SAME name held (verified or grandfathered) by another live workspace: a
+  // pending claim holds nothing, and a parent and a child held by different workspaces do not conflict, because each has to be proven on its
+  // own (the TXT record is at the name or at an ancestor, which only the zone's owner can edit). Wildcards are not proven in this version, so a
+  // wildcard name keeps the rule below.
+  if (verificationEnforced() && !domain.trim().startsWith("*")) {
+    const name = normalizeName(domain);
+    const holders = await client.domainClaim.findMany({
+      where: { domain: name, status: { in: ["verified", "grandfathered"] }, workspaceId: { notIn: siblings } },
+      select: { workspaceId: true },
+    });
+    const gone = await deletedWorkspaces(
+      client as PrismaClient,
+      holders.map(h => h.workspaceId)
+    );
+    const holder = holders.find(h => !gone.has(h.workspaceId));
+    return holder ? { available: false, usedInWorkspace: holder.workspaceId } : { available: true };
+  }
 
   const domainSuffix = domain.replace(/^[*]/, "");
   const fullTextPattern = `%${domainSuffix.toLowerCase()}%`;
@@ -107,6 +132,10 @@ export async function writeClaimingDomains<T>(
     // Nothing is withheld because of it while DOMAIN_VERIFICATION is observe, and nothing at all while it is off.
     if (verificationActive()) {
       await recordPendingClaims(tx, workspace.id, domains);
+    }
+    // under enforce a workspace may not pile up claims that nobody has proven: past the limit the whole write is undone
+    if (verificationEnforced()) {
+      await assertPendingLimit(tx, workspace.id);
     }
     return written;
   });

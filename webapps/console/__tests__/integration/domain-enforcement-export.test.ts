@@ -1,0 +1,121 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { randomId } from "juava";
+import { deps, seedWorkspace } from "./support/harness";
+import { getExport } from "../../pages/api/admin/export/[name]";
+
+// JITSU-304 phase 2: under DOMAIN_VERIFICATION=enforce the export that ingest reads carries only the names a workspace has proven (verified) or
+// that were grandfathered. Real database. Every assertion looks only at the names of its own test.
+afterEach(() => vi.unstubAllEnvs());
+
+const name = (label = "t") => `${label}-${randomId(8).toLowerCase()}.example.com`;
+const prisma = () => deps().prisma;
+
+function enforce() {
+  vi.stubEnv("DOMAIN_VERIFICATION", "enforce");
+  vi.stubEnv("DOMAIN_VERIFICATION_KEYS", "export-key");
+}
+
+async function exported(streamId: string) {
+  const chunks: string[] = [];
+  await getExport("streams-with-destinations").data({ write: s => void chunks.push(s) });
+  const rows: any[] = JSON.parse(chunks.join(""));
+  return rows.find(r => r.id === streamId)?.stream?.domains as string[] | undefined;
+}
+const claim = (workspaceId: string, domain: string, status: string) =>
+  prisma().domainClaim.create({
+    data: { workspaceId, domain, status, verifiedAt: status === "pending" ? null : new Date() },
+  });
+
+/** A workspace with a stream that lists the given names, and domain objects for the others. */
+async function workspaceWith(streamDomains: string[], domainObjects: string[] = []) {
+  const { workspace } = await seedWorkspace();
+  const stream = await prisma().configurationObject.create({
+    data: { workspaceId: workspace.id, type: "stream", config: { name: "site", domains: streamDomains } },
+  });
+  for (const d of domainObjects) {
+    await prisma().configurationObject.create({
+      data: { workspaceId: workspace.id, type: "domain", config: { name: d } },
+    });
+  }
+  return { workspace, stream };
+}
+
+describe("streams-with-destinations under DOMAIN_VERIFICATION=enforce", () => {
+  it("carries the verified and the grandfathered names, from the stream and from domain objects, and withholds the rest", async () => {
+    enforce();
+    const [verified, grandfathered, pending, noRow, objVerified, objPending] = ["v", "g", "p", "n", "ov", "op"].map(l =>
+      name(l)
+    );
+    const { workspace, stream } = await workspaceWith(
+      [verified, grandfathered, pending, noRow],
+      [objVerified, objPending]
+    );
+    await claim(workspace.id, verified, "verified");
+    await claim(workspace.id, grandfathered, "grandfathered");
+    await claim(workspace.id, pending, "pending");
+    await claim(workspace.id, objVerified, "verified");
+    await claim(workspace.id, objPending, "pending");
+    const domains = (await exported(stream.id))!;
+    expect([...domains].sort()).toEqual([grandfathered, objVerified, verified].sort());
+  });
+
+  it("does not serve a name to a workspace because ANOTHER workspace holds it", async () => {
+    enforce();
+    const n = name("shared");
+    const owner = await workspaceWith([n]);
+    const other = await workspaceWith([n]);
+    await claim(owner.workspace.id, n, "verified");
+    await claim(other.workspace.id, n, "pending");
+    expect(await exported(owner.stream.id)).toEqual([n]);
+    expect(await exported(other.stream.id)).toEqual([]);
+  });
+
+  it("compares names as they are stored: case and a trailing dot do not hide a claim", async () => {
+    enforce();
+    const n = name("case");
+    const { workspace, stream } = await workspaceWith([n.toUpperCase()]);
+    await claim(workspace.id, n, "verified");
+    expect((await exported(stream.id))!.map(d => d.toLowerCase())).toEqual([n]);
+  });
+
+  it("serves everything it did before while the mode is observe or off, claims or not", async () => {
+    const [a, b] = [name("a"), name("b")];
+    const { workspace, stream } = await workspaceWith([a], [b]);
+    await claim(workspace.id, a, "pending");
+    expect([...(await exported(stream.id))!].sort()).toEqual([a, b].sort()); // off
+    vi.stubEnv("DOMAIN_VERIFICATION", "observe");
+    vi.stubEnv("DOMAIN_VERIFICATION_KEYS", "export-key");
+    expect([...(await exported(stream.id))!].sort()).toEqual([a, b].sort());
+  });
+
+  it("does not read the claim table at all while the mode is not enforce", async () => {
+    const { stream } = await workspaceWith([name()]);
+    const spy = vi.spyOn(prisma().domainClaim, "findMany");
+    await exported(stream.id);
+    vi.stubEnv("DOMAIN_VERIFICATION", "observe");
+    await exported(stream.id);
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  it("changes the last-modified time of the export when a claim changes, so that ingest fetches it again", async () => {
+    enforce();
+    const n = name("lm");
+    const { workspace } = await workspaceWith([n]);
+    const exp = getExport("streams-with-destinations");
+    const before = (await exp.lastModified())!;
+    await new Promise(r => setTimeout(r, 20));
+    await claim(workspace.id, n, "verified");
+    const after = (await exp.lastModified())!;
+    expect(after.getTime()).toBeGreaterThan(before.getTime());
+  });
+
+  it("does not look at the claim table for the last-modified time while the mode is not enforce", async () => {
+    const { workspace } = await workspaceWith([name()]);
+    const exp = getExport("streams-with-destinations");
+    const base = (await exp.lastModified())!;
+    await new Promise(r => setTimeout(r, 20));
+    await claim(workspace.id, name("late"), "verified");
+    expect((await exp.lastModified())!.getTime()).toBe(base.getTime());
+  });
+});

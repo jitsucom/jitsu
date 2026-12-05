@@ -12,7 +12,12 @@ import { createRoute, verifyAccess, verifyAccessWithRole } from "../../../lib/ap
 import { assertCustomDomainsEntitlement, domainsOf } from "../../../lib/server/plan-gate";
 import { db } from "../../../lib/server/db";
 import { requireDefined } from "juava";
-import { normalizeName, verificationInfo } from "../../../lib/server/domain-verification";
+import {
+  isServedClaim,
+  normalizeName,
+  verificationEnforced,
+  verificationInfo,
+} from "../../../lib/server/domain-verification";
 
 const log = getServerLog("custom-domains");
 
@@ -91,6 +96,19 @@ export default createRoute()
       // entry is an entity mutation, so membership alone is insufficient.
       await verifyAccessWithRole(user, workspaceId, "editEntities");
       await assertCustomDomainsEntitlement(user, workspace, req, [domainToCheck]);
+    }
+
+    // JITSU-304 phase 2. Under enforce nothing is provisioned for a name this workspace has not proven (or had grandfathered): no certificate, and
+    // for a wildcard no DNS authorization (the ingress manager creates it before it looks at DNS). The name asked about is judged, not the
+    // wildcard it may be covered by; wildcards are not proven in this version.
+    if (verificationEnforced()) {
+      const asked = normalizeName(domain);
+      if (asked.startsWith("*") || !(await isServedClaim(db.prisma(), workspaceId, asked))) {
+        log
+          .atInfo()
+          .log(`Domain '${asked}' of workspace ${workspaceId} is not verified: nothing is provisioned for it`);
+        return done({ ok: false, reason: "requires_verification" });
+      }
     }
 
     try {

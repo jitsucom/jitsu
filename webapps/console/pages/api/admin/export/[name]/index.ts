@@ -17,6 +17,7 @@ import hash from "object-hash";
 import { default as stableHash } from "stable-hash";
 import { FunctionsServerDbModel } from "../../../../../prisma/schema";
 import { getServerEnv } from "../../../../../lib/server/serverEnv";
+import { servedClaims, servedKey, verificationEnforced } from "../../../../../lib/server/domain-verification";
 import { Prisma } from "@prisma/client";
 import { isBackupEnabled } from "../../../../../lib/shared/data-retention";
 import {
@@ -290,9 +291,15 @@ function selectFunctionsServer(
 }
 
 async function getLastUpdated(): Promise<Date | undefined> {
+  // JITSU-304: under enforce, the names the streams export carries depend on the claims, so a claim that changes must make ingest fetch it
+  // again. The claim table is read ONLY then: a console that runs before the table exists must not break every export.
+  const claimsUpdated = verificationEnforced()
+    ? Prisma.sql`(select max("updatedAt") from newjitsu."DomainClaim"),`
+    : Prisma.empty;
   const rows = await db.prisma().$queryRaw<{ last_updated: Date | null }[]>`
         select
             greatest(
+                    ${claimsUpdated}
                     (select max("updatedAt") from newjitsu."ConfigurationObjectLink"),
                     (select max("updatedAt") from newjitsu."ProfileBuilder"),
                     (select max("updatedAt") from newjitsu."ConfigurationObject"),
@@ -880,10 +887,13 @@ async function exportStreamsWithDestinations(writer: Writer) {
   const domains = await db.prisma().configurationObject.findMany({
     where: { deleted: false, type: "domain", workspace: { deleted: false } },
   });
+  // JITSU-304: under enforce only the names a workspace has proven (or that were grandfathered) are served; otherwise everything, as before
+  const served = verificationEnforced() ? await servedClaims(db.prisma()) : undefined;
+  const isServed = (workspaceId: string, name: string) => !served || served.has(servedKey(workspaceId, name));
   const domainsMap = new Map<string, string[]>();
   for (const domain of domains) {
     const name = ObjectConfig.parse(domain.config).name;
-    if (name && !name.includes("*")) {
+    if (name && !name.includes("*") && isServed(domain.workspaceId, name)) {
       const d = domainsMap.get(domain.workspaceId) || [];
       domainsMap.set(domain.workspaceId, [...d, name]);
     }
@@ -979,7 +989,12 @@ async function exportStreamsWithDestinations(writer: Writer) {
               ...omit(streamConfig, "shard"),
               publicKeys: [classicKeys.publicKeys ?? [], streamConfig.publicKeys ?? []].flat(),
               privateKeys: [classicKeys.privateKeys ?? [], streamConfig.privateKeys ?? []].flat(),
-              domains: [...new Set([...(domainsMap.get(obj.workspace.id) ?? []), ...(streamConfig.domains ?? [])])],
+              domains: [
+                ...new Set([
+                  ...(domainsMap.get(obj.workspace.id) ?? []),
+                  ...(streamConfig.domains ?? []).filter(d => isServed(obj.workspace.id, d)),
+                ]),
+              ],
             },
             workspaceId: obj.workspace.id,
           },

@@ -197,6 +197,8 @@ const CustomDomain: React.FC<{
               return <StatusBadge status="warning">Configuration Required</StatusBadge>;
             } else if (data?.reason === "pending_ssl") {
               return <StatusBadge status="info">Issuing Certificate</StatusBadge>;
+            } else if (data?.reason === "requires_verification") {
+              return <StatusBadge status="warning">Verification Required</StatusBadge>;
             } else {
               return <StatusBadge status="error">{data?.reason || "ERROR"}</StatusBadge>;
             }

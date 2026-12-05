@@ -25,6 +25,7 @@ export const DomainCheckResponse = z.union([
       z.literal("used_by_other_workspace"),
       z.literal("invalid_domain_name"),
       z.literal("pending_ssl"),
+      z.literal("requires_verification"),
       z.literal("internal_error"),
     ]),
     cnames: z.never().optional(),

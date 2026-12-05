@@ -1,0 +1,80 @@
+import type { PrismaClient } from "@prisma/client";
+import { ApiError } from "../shared/errors";
+import { candidateNames, deletedWorkspaces, normalizeName } from "./domain-verification";
+
+/**
+ * JITSU-304 phase 2: what a platform admin can do with a claim, for a customer who lost DNS access or a holder that has to go.
+ *
+ * `grant` records the name for a workspace WITHOUT a DNS proof, as `grandfathered`: it is served, it has no stored proof to re-check, and so
+ * another workspace cannot take it over by proving it. `remove` deletes the claim, so the name is no longer served for that workspace.
+ * Both say what the claim was before, for the audit entry the route writes.
+ */
+export type ClaimAction = "grant" | "remove";
+export type ClaimChange = {
+  action: ClaimAction;
+  workspaceId: string;
+  domain: string;
+  before: "none" | "pending" | "verified" | "grandfathered";
+  after: "none" | "grandfathered";
+};
+
+export async function changeClaim(
+  prisma: PrismaClient,
+  action: ClaimAction,
+  workspaceId: string,
+  rawDomain: string,
+  now = new Date()
+): Promise<ClaimChange> {
+  const domain = normalizeName(rawDomain);
+  if (candidateNames(domain).length === 0) {
+    throw new ApiError(`${rawDomain} is not a name that can be verified (no wildcard, no single label)`, {
+      status: 400,
+    });
+  }
+  const workspace = await prisma.workspace.findFirst({
+    where: { id: workspaceId },
+    select: { id: true, deleted: true },
+  });
+  if (!workspace || workspace.deleted) {
+    throw new ApiError(`Workspace ${workspaceId} not found`, { status: 404 });
+  }
+  const where = { workspaceId_domain: { workspaceId, domain } };
+  const existing = await prisma.domainClaim.findUnique({ where });
+  const before = (existing?.status ?? "none") as ClaimChange["before"];
+
+  if (action === "remove") {
+    if (existing) {
+      await prisma.domainClaim.delete({ where });
+    }
+    return { action, workspaceId, domain, before, after: "none" };
+  }
+
+  const holders = await prisma.domainClaim.findMany({
+    where: { domain, workspaceId: { not: workspaceId }, status: { in: ["verified", "grandfathered"] } },
+    select: { workspaceId: true },
+  });
+  const gone = await deletedWorkspaces(
+    prisma,
+    holders.map(h => h.workspaceId)
+  );
+  const holder = holders.find(h => !gone.has(h.workspaceId));
+  if (holder) {
+    throw new ApiError(`${domain} is held by workspace ${holder.workspaceId}: remove that claim first`, {
+      status: 409,
+    });
+  }
+  // a deleted holder's row would make the one-owner index refuse the new one
+  if (gone.size > 0) {
+    await prisma.domainClaim.deleteMany({ where: { domain, workspaceId: { in: [...gone] } } });
+  }
+  const granted = { status: "grandfathered", verifiedAt: now, verifiedVia: null, verifiedValue: null, lastError: null };
+  try {
+    await prisma.domainClaim.upsert({ where, create: { workspaceId, domain, ...granted }, update: granted });
+  } catch (e: any) {
+    if (e?.code === "P2002") {
+      throw new ApiError(`${domain} was claimed by another workspace in the meantime`, { status: 409 });
+    }
+    throw e;
+  }
+  return { action, workspaceId, domain, before, after: "grandfathered" };
+}

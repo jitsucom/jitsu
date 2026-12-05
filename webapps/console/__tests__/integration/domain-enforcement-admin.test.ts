@@ -1,0 +1,250 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createHash, randomId } from "juava";
+import { deps, seedWorkspace } from "./support/harness";
+import claimsRoute from "../../pages/api/admin/domain-claims";
+import reportRoute from "../../pages/api/admin/domains-report";
+
+// JITSU-304 phase 2: the support path. A platform admin can grant a workspace a name without a DNS proof (recorded as grandfathered: served, not
+// re-checked, not taken over) or remove a claim, and each action leaves an audit entry. Real handlers, real API keys, real database.
+vi.mock("../../lib/server/custom-domains", async importOriginal => ({
+  ...(await importOriginal<typeof import("../../lib/server/custom-domains")>()),
+  isDomainCnameValid: async () => true,
+}));
+afterEach(() => vi.unstubAllEnvs());
+
+const id = () => randomId(8).toLowerCase();
+const prisma = () => deps().prisma;
+
+async function keyFor(userId: string) {
+  const secret = randomId(24);
+  const token = await prisma().userApiToken.create({ data: { hint: "x***", hash: createHash(secret), userId } });
+  return `${token.id}:${secret}`;
+}
+function fakeRes() {
+  const out = { status: 200, body: undefined as any, text: "" };
+  const res: any = {
+    status(code: number) {
+      out.status = code;
+      return this;
+    },
+    json(b: any) {
+      out.body = b;
+      return this;
+    },
+    send(b: any) {
+      out.body = b;
+      return this;
+    },
+    writeHead(code: number) {
+      out.status = code;
+    },
+    write(chunk: string) {
+      out.text += chunk;
+    },
+    setHeader() {},
+    getHeader() {},
+    end() {},
+  };
+  return { out, res };
+}
+async function post(key: string, body: unknown) {
+  const { out, res } = fakeRes();
+  await claimsRoute(
+    {
+      method: "POST",
+      headers: { host: "localhost", authorization: `Bearer ${key}` },
+      query: {},
+      body,
+      cookies: {},
+      url: "/",
+      socket: { remoteAddress: "127.0.0.1" },
+    } as any,
+    res
+  );
+  return out;
+}
+const admin = async () => {
+  const w = await seedWorkspace({ admin: true });
+  return { ...w, key: await keyFor(w.user.internalId) };
+};
+const rowOf = (workspaceId: string, domain: string) =>
+  prisma().domainClaim.findUnique({ where: { workspaceId_domain: { workspaceId, domain } } });
+const auditOf = (workspaceId: string, domain: string) =>
+  prisma().auditLog.findMany({
+    where: { type: "domain-claim-admin", workspaceId, objectId: domain },
+    orderBy: { timestamp: "asc" },
+  });
+
+describe("POST /api/admin/domain-claims", () => {
+  it("is for platform admins only", async () => {
+    const [member, target] = [await seedWorkspace(), await seedWorkspace()];
+    const n = `noadmin-${id()}.example.com`;
+    const r = await post(await keyFor(member.user.internalId), {
+      action: "grant",
+      workspaceId: target.workspace.id,
+      domain: n,
+      reason: "support",
+    });
+    expect(r.status).toBe(403);
+    expect(await rowOf(target.workspace.id, n)).toBeNull();
+  });
+
+  it("grants a name without a proof: recorded as grandfathered, served, and audited with who, what, before and after", async () => {
+    const [a, target] = [await admin(), await seedWorkspace()];
+    const n = `grant-${id()}.example.com`;
+    await prisma().domainClaim.create({ data: { workspaceId: target.workspace.id, domain: n } }); // pending
+    const r = await post(a.key, {
+      action: "grant",
+      workspaceId: target.workspace.id,
+      domain: n.toUpperCase(),
+      reason: "lost DNS access, ticket 1",
+    });
+    expect(r).toMatchObject({
+      status: 200,
+      body: { action: "grant", domain: n, workspaceId: target.workspace.id, before: "pending", after: "grandfathered" },
+    });
+    expect(await rowOf(target.workspace.id, n)).toMatchObject({
+      status: "grandfathered",
+      verifiedVia: null,
+      verifiedValue: null,
+    });
+    const audit = await auditOf(target.workspace.id, n);
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ severity: "security", userId: a.user.internalId });
+    expect(audit[0].changes).toMatchObject({
+      action: "grant",
+      before: "pending",
+      after: "grandfathered",
+      reason: "lost DNS access, ticket 1",
+    });
+  });
+
+  it("refuses to grant a name that another live workspace holds (409), and says who; a deleted holder does not count", async () => {
+    const [a, holder, target] = [await admin(), await seedWorkspace(), await seedWorkspace()];
+    const n = `held-${id()}.example.com`;
+    await prisma().domainClaim.create({
+      data: { workspaceId: holder.workspace.id, domain: n, status: "verified", verifiedAt: new Date() },
+    });
+    const refused = await post(a.key, {
+      action: "grant",
+      workspaceId: target.workspace.id,
+      domain: n,
+      reason: "support",
+    });
+    expect(refused.status).toBe(409);
+    expect(await rowOf(target.workspace.id, n)).toBeNull();
+    expect(await auditOf(target.workspace.id, n)).toHaveLength(0);
+    await prisma().workspace.update({ where: { id: holder.workspace.id }, data: { deleted: true } });
+    expect(
+      (await post(a.key, { action: "grant", workspaceId: target.workspace.id, domain: n, reason: "support" })).status
+    ).toBe(200);
+    expect(await rowOf(target.workspace.id, n)).toMatchObject({ status: "grandfathered" });
+  });
+
+  it("removes a claim, says what it was, and audits it; removing nothing is answered and audited as before: none", async () => {
+    const [a, target] = [await admin(), await seedWorkspace()];
+    const n = `remove-${id()}.example.com`;
+    await prisma().domainClaim.create({
+      data: {
+        workspaceId: target.workspace.id,
+        domain: n,
+        status: "verified",
+        verifiedAt: new Date(),
+        verifiedVia: n,
+        verifiedValue: "v",
+      },
+    });
+    const r = await post(a.key, {
+      action: "remove",
+      workspaceId: target.workspace.id,
+      domain: n,
+      reason: "customer left",
+    });
+    expect(r).toMatchObject({ status: 200, body: { action: "remove", before: "verified", after: "none" } });
+    expect(await rowOf(target.workspace.id, n)).toBeNull();
+    const again = await post(a.key, {
+      action: "remove",
+      workspaceId: target.workspace.id,
+      domain: n,
+      reason: "customer left",
+    });
+    expect(again).toMatchObject({ status: 200, body: { before: "none", after: "none" } });
+    expect((await auditOf(target.workspace.id, n)).map(e => (e.changes as any).before)).toEqual(["verified", "none"]);
+  });
+
+  it("refuses a missing reason, an unknown action, a wildcard, a single label and a workspace that does not exist or is deleted", async () => {
+    const [a, target, gone] = [await admin(), await seedWorkspace(), await seedWorkspace()];
+    await prisma().workspace.update({ where: { id: gone.workspace.id }, data: { deleted: true } });
+    const n = `bad-${id()}.example.com`;
+    const ok = { action: "grant", workspaceId: target.workspace.id, domain: n, reason: "support" };
+    // a body that fails its schema is refused by the handler wrapper: 400 once PR 1684 is in, 500 before it, so only "an error status" is asserted
+    expect((await post(a.key, { ...ok, reason: "" })).status).toBeGreaterThanOrEqual(400);
+    expect((await post(a.key, { ...ok, action: "delete" })).status).toBeGreaterThanOrEqual(400);
+    expect((await post(a.key, { ...ok, domain: `*.${n}` })).status).toBe(400);
+    expect((await post(a.key, { ...ok, domain: "localhost" })).status).toBe(400);
+    expect((await post(a.key, { ...ok, workspaceId: "no-such-workspace" })).status).toBe(404);
+    expect((await post(a.key, { ...ok, workspaceId: gone.workspace.id })).status).toBe(404);
+    expect(await rowOf(target.workspace.id, n)).toBeNull();
+  });
+});
+
+describe("GET /api/admin/domains-report", () => {
+  async function report(key: string) {
+    const { out, res } = fakeRes();
+    await reportRoute(
+      {
+        method: "GET",
+        headers: { host: "localhost", authorization: `Bearer ${key}` },
+        query: {},
+        cookies: {},
+        url: "/",
+      } as any,
+      res
+    );
+    return JSON.parse(out.text.replace(/\n/g, "")) as any[];
+  }
+
+  it("adds the ownership state and where it was proven to each domain, while the mode is not off", async () => {
+    vi.stubEnv("DOMAIN_VERIFICATION", "observe");
+    vi.stubEnv("DOMAIN_VERIFICATION_KEYS", "report-key");
+    const [a, w] = [await admin(), await seedWorkspace()];
+    const [proven, pending, bare] = [
+      `rep-v-${id()}.example.com`,
+      `rep-p-${id()}.example.com`,
+      `rep-n-${id()}.example.com`,
+    ];
+    await prisma().configurationObject.create({
+      data: { workspaceId: w.workspace.id, type: "stream", config: { name: "site", domains: [proven, pending, bare] } },
+    });
+    await prisma().domainClaim.create({
+      data: {
+        workspaceId: w.workspace.id,
+        domain: proven,
+        status: "verified",
+        verifiedAt: new Date(),
+        verifiedVia: proven,
+        verifiedValue: "v",
+      },
+    });
+    await prisma().domainClaim.create({ data: { workspaceId: w.workspace.id, domain: pending } });
+    const rows = (await report(a.key)).filter(r => r.workspaceId === w.workspace.id);
+    const by = (d: string) => rows.find(r => r.domain === d);
+    expect(by(proven)).toMatchObject({ ownership: "verified", verifiedVia: proven, configured: true });
+    expect(by(pending)).toMatchObject({ ownership: "pending" });
+    expect(by(bare)).toMatchObject({ ownership: "none" });
+  });
+
+  it("is exactly as before while the mode is off: no ownership columns and no claim table read", async () => {
+    const [a, w] = [await admin(), await seedWorkspace()];
+    const d = `rep-off-${id()}.example.com`;
+    await prisma().configurationObject.create({
+      data: { workspaceId: w.workspace.id, type: "stream", config: { name: "site", domains: [d] } },
+    });
+    const spy = vi.spyOn(prisma().domainClaim, "findMany");
+    const row = (await report(a.key)).find(r => r.domain === d && r.workspaceId === w.workspace.id)!;
+    expect(row).toBeTruthy();
+    expect(Object.keys(row)).not.toContain("ownership");
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+});
