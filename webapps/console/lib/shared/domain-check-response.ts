@@ -31,6 +31,8 @@ export const DomainCheckResponse = z.union([
       z.literal("internal_error"),
     ]),
     cnames: z.never().optional(),
+    // under enforce, for used_by_other_workspace: the claim that holds the name is verified, so it can lapse and be taken over by proving the name
+    transferable: z.boolean().optional(),
     verification: DomainVerificationInfo.optional(),
   }),
   z.object({

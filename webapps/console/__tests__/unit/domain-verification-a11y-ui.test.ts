@@ -21,6 +21,7 @@ const state = vi.hoisted(() => ({
   } as any,
   verifyResponse: { outcome: "verified" } as any,
   confirm: vi.fn(),
+  feedbackError: vi.fn(),
   onChange: vi.fn(async () => {}),
   gets: [] as { url: string; opts?: any }[],
   retry: vi.fn(),
@@ -42,7 +43,7 @@ vi.mock("../../lib/modal", () => ({
   useAntdModal: () => ({}),
   getAntdModal: () => ({ confirm: state.confirm, info: vi.fn() }),
 }));
-vi.mock("../../lib/ui", () => ({ confirmOp: state.confirmOp, feedbackError: vi.fn() }));
+vi.mock("../../lib/ui", () => ({ confirmOp: state.confirmOp, feedbackError: state.feedbackError }));
 vi.mock("next/router", () => ({ useRouter: () => ({ push: vi.fn(), query: {} }) }));
 vi.mock("../../components/Workspace/WLink", () => ({
   WLink: ({ children, href }: any) => React.createElement("a", { href }, children),
@@ -82,6 +83,7 @@ beforeEach(() => {
   state.entitlements = { loading: false, customDomains: true, identityStitching: true };
   state.featuresEnabled = [];
   state.confirm.mockReset();
+  state.feedbackError.mockReset();
   state.onChange.mockClear();
   state.gets.length = 0;
   state.verifyResponse = { outcome: "verified" };
@@ -119,15 +121,11 @@ describe("the status of a domain that is not verified under enforce", () => {
 });
 
 describe("adding a name that another workspace has verified, under enforce", () => {
-  const holdOther = {
-    ok: false,
-    reason: "used_by_other_workspace",
-    verification: {
-      status: "none",
-      enforced: true,
-      txt: { host: "_jitsu-challenge.taken.example.com", value: "jitsu-domain-verification=zzz" },
-      ancestors: [],
-    },
+  const verification = {
+    status: "none",
+    enforced: true,
+    txt: { host: "_jitsu-challenge.taken.example.com", value: "jitsu-domain-verification=zzz" },
+    ancestors: [],
   };
   const addName = async (name: string) => {
     renderEditor();
@@ -136,41 +134,34 @@ describe("adding a name that another workspace has verified, under enforce", () 
     fireEvent.click(screen.getByRole("button", { name: "Add" }));
   };
 
-  // The old answer ended here with an error: the new owner never got the record to add or a Verify action, so the takeover of a name whose proof
-  // had lapsed could not be started from the editor.
-  it("offers the TXT record and a Verify action instead of stopping with an error", async () => {
-    state.response = holdOther;
+  // The takeover happens when the stream is SAVED, on the server. The dialog only explains and adds the name to the form, so cancelling anything changes
+  // nothing on the server, and the old holder does not lose its route before this workspace has a stream for the name.
+  it("for a claim that can be taken over: shows the TXT record and adds the name to the form, and calls nothing on the server", async () => {
+    state.response = { ok: false, reason: "used_by_other_workspace", transferable: true, verification };
     await addName("taken.example.com");
     await waitFor(() => expect(state.confirm).toHaveBeenCalledTimes(1));
     const dialog = state.confirm.mock.calls[0][0];
-    expect(dialog.okText).toBe("Verify and add");
+    expect(dialog.okText).toBe("Add");
     expect(JSON.stringify(dialog.content)).toContain("_jitsu-challenge.taken.example.com");
-    expect(state.onChange).not.toHaveBeenCalled(); // nothing is saved before the proof
-  });
-
-  it("verifies on confirm and adds the name only when the proof is found", async () => {
-    state.response = holdOther;
-    await addName("taken.example.com");
-    await waitFor(() => expect(state.confirm).toHaveBeenCalled());
-    await state.confirm.mock.calls[0][0].onOk();
-    const verify = state.gets.find(g => g.url.includes("/domain-verify"))!;
-    expect(verify.opts).toMatchObject({ method: "POST", body: { domain: "taken.example.com" } });
+    expect(JSON.stringify(dialog.content)).toMatch(/when you save/i);
+    expect(state.onChange).not.toHaveBeenCalled(); // not before the user agrees
+    await dialog.onOk();
     expect(state.onChange).toHaveBeenCalledWith(["data.example.com", "taken.example.com"]);
+    expect(state.gets.some(g => g.url.includes("/domain-verify"))).toBe(false); // no takeover from the editor
   });
 
-  it("does not add the name when the proof is not found, and says so", async () => {
-    state.response = holdOther;
-    state.verifyResponse = { outcome: "held_by_other_workspace", error: "held by another workspace" };
+  it("for a claim that cannot be taken over (a grandfathered one): shows the usual error, no dialog", async () => {
+    state.response = { ok: false, reason: "used_by_other_workspace", transferable: false, verification };
     await addName("taken.example.com");
-    await waitFor(() => expect(state.confirm).toHaveBeenCalled());
-    await state.confirm.mock.calls[0][0].onOk();
+    await waitFor(() => expect(state.feedbackError).toHaveBeenCalledTimes(1));
+    expect(state.confirm).not.toHaveBeenCalled();
     expect(state.onChange).not.toHaveBeenCalled();
   });
 
-  it("keeps the old message when the server does not enforce (no verification block with a record)", async () => {
+  it("keeps the usual error when the server does not enforce (no transferable, no verification block)", async () => {
     state.response = { ok: false, reason: "used_by_other_workspace" };
     await addName("taken.example.com");
-    await waitFor(() => expect(state.gets.length).toBeGreaterThan(0));
+    await waitFor(() => expect(state.feedbackError).toHaveBeenCalledTimes(1));
     expect(state.confirm).not.toHaveBeenCalled();
     expect(state.onChange).not.toHaveBeenCalled();
   });

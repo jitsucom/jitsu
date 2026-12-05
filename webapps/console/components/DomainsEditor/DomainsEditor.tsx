@@ -446,14 +446,15 @@ export const DomainsEditor: React.FC<
           <code>{name}</code> is verified by another workspace
         </h2>
       ),
-      okText: "Verify and add",
+      okText: "Add",
       cancelText: "Cancel",
       content: (
         <div>
           <p>
-            If you control this domain, add the TXT record below on your DNS provider and press <b>Verify and add</b>.
-            The domain moves to this workspace only if the proof of the other workspace is no longer in DNS; otherwise
-            it stays where it is. Contact <code>support@jitsu.com</code> if you think this is a mistake.
+            If you control this domain, add the TXT record below on your DNS provider, then add the domain here and
+            save. When you save, the domain moves to this workspace if the proof of the other workspace is no longer in
+            DNS; otherwise saving is refused and the domain stays where it is. Nothing changes before you save. Contact{" "}
+            <code>support@jitsu.com</code> if you think this is a mistake.
           </p>
           <p className="bg-bgLight mt-2">
             <DNSRecordTable records={rows.own} />
@@ -461,17 +462,8 @@ export const DomainsEditor: React.FC<
         </div>
       ),
       onOk: async () => {
-        try {
-          const result = await get(`/api/${workspace.id}/domain-verify`, { method: "POST", body: { domain: name } });
-          const message = describeVerifyOutcome(result.outcome, result.error);
-          if (result.outcome === "verified") {
-            await onChange([...(domains ?? []), name]);
-            setAddValue(undefined);
-          }
-          notification[message.kind]({ message: message.message });
-        } catch (e) {
-          feedbackError(`Can't verify domain ${name}`, { error: e });
-        }
+        await onChange([...(domains ?? []), name]);
+        setAddValue(undefined);
       },
     });
   };
@@ -486,9 +478,9 @@ export const DomainsEditor: React.FC<
       const available: DomainCheckResponse = await get(`/api/${workspace.id}/domain-check?domain=${addValue}`);
       if (!available.ok) {
         if (available.reason === "used_by_other_workspace") {
-          // Under enforce another workspace's verified claim can be taken over by whoever proves the name, if the old proof is gone from DNS. The
-          // new owner has to see the record and a Verify action BEFORE the name is saved, because saving it is refused while the other claim holds.
-          if (available.verification?.enforced && available.verification.txt) {
+          // Under enforce another workspace's VERIFIED claim can be taken over by whoever proves the name, if the old proof is gone from DNS. The
+          // takeover is made by the server when the stream is saved; here the user only sees the record and adds the name to the form.
+          if (available.transferable && available.verification?.txt) {
             offerTakeover(addValue as string, available.verification);
             return;
           }

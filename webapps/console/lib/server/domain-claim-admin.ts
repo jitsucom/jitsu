@@ -7,8 +7,10 @@ import { candidateNames, deletedWorkspaces, normalizeName } from "./domain-verif
  *
  * `grant` records the name for a workspace WITHOUT a DNS proof, as `grandfathered`: it is served, it has no stored proof to re-check, and so
  * another workspace cannot take it over by proving it. `remove` stops the name being served for that workspace: a verified or grandfathered claim is
- * DEMOTED to pending (an update, so the export that ingest caches changes; deleting a row cannot move the newest update time forward), and a pending
- * claim, which serves nothing, is deleted. Both say what the claim was before, for the audit entry the route writes.
+ * DEMOTED to pending (an update, so the export that ingest caches changes; deleting a row cannot move the newest update time forward). A pending claim
+ * serves nothing and is left as it is, and NOT deleted: a retry before ingest has polled would otherwise delete the very row that carried the newest update
+ * time, and the export would answer 304 against the cache that still routes the name to the revoked workspace. Both say what the claim was before, for
+ * the audit entry the route writes.
  */
 export type ClaimAction = "grant" | "remove";
 export type ClaimChange = {
@@ -57,10 +59,7 @@ export async function changeClaim(
       });
       return { action, workspaceId, domain, before, after: "pending" };
     }
-    if (existing) {
-      await prisma.domainClaim.delete({ where });
-    }
-    return { action, workspaceId, domain, before, after: "none" };
+    return { action, workspaceId, domain, before, after: existing ? "pending" : "none" };
   }
 
   const holders = await prisma.domainClaim.findMany({

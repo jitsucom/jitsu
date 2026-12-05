@@ -134,6 +134,38 @@ describe("GET domain-check under enforce", () => {
     expect(ingress.calls).toEqual([child]);
   });
 
+  // The editor offers the takeover dialog only for a claim that can be taken over: a verified one. A grandfathered one has no proof to lapse, and
+  // the save always refuses it.
+  it("says, for a name held by another workspace, whether that claim can be taken over", async () => {
+    enforce();
+    for (const [status, transferable] of [
+      ["verified", true],
+      ["grandfathered", false],
+    ] as const) {
+      const n = `${status}-held-${id()}.example.com`;
+      const holder = await seedWorkspace();
+      await claim(holder.workspace.id, n, status);
+      const w = await workspaceWith(`mine-${id()}.example.com`);
+      const r = await call(w.key, { workspaceId: w.workspace.id, domain: n });
+      expect(r.body).toMatchObject({ ok: false, reason: "used_by_other_workspace", transferable });
+      expect(ingress.calls).toEqual([]);
+    }
+  });
+
+  it("does not say it while the mode is observe", async () => {
+    vi.stubEnv("DOMAIN_VERIFICATION", "observe");
+    vi.stubEnv("DOMAIN_VERIFICATION_KEYS", "ingress-key");
+    const n = `observe-held-${id()}.example.com`;
+    const holder = await seedWorkspace();
+    await prisma().configurationObject.create({
+      data: { workspaceId: holder.workspace.id, type: "stream", config: { name: "site", domains: [n] } },
+    });
+    const w = await workspaceWith(`mine-${id()}.example.com`);
+    const r = await call(w.key, { workspaceId: w.workspace.id, domain: n });
+    expect(r.body).toMatchObject({ ok: false, reason: "used_by_other_workspace" });
+    expect(r.body).not.toHaveProperty("transferable");
+  });
+
   it("is unchanged while the mode is observe: the ingress manager is called for a pending name", async () => {
     vi.stubEnv("DOMAIN_VERIFICATION", "observe");
     vi.stubEnv("DOMAIN_VERIFICATION_KEYS", "ingress-key");

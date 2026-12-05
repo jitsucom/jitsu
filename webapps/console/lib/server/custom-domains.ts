@@ -8,15 +8,20 @@ import { Prisma, PrismaClient } from "@prisma/client";
 import { ApiError } from "../shared/errors";
 import { getServerEnv } from "./serverEnv";
 import {
+  allowVerifyAttempt,
   assertPendingLimit,
   deletedWorkspaces,
   normalizeName,
   recordPendingClaims,
   verificationActive,
   verificationEnforced,
+  verifyClaim,
 } from "./domain-verification";
 
-type DomainAvailability = { available: true; usedInWorkspaces?: never } | { available: false; usedInWorkspace: string };
+type DomainAvailability =
+  | { available: true; usedInWorkspaces?: never }
+  // claimStatus: under enforce, what kind of claim holds the name (a verified one can lapse and be taken over, a grandfathered one cannot)
+  | { available: false; usedInWorkspace: string; claimStatus?: "verified" | "grandfathered" };
 
 export const customDomainCnames = getServerEnv().CUSTOM_DOMAIN_CNAMES?.split(",");
 
@@ -45,14 +50,20 @@ export async function isDomainAvailable(
     const name = normalizeName(domain);
     const holders = await client.domainClaim.findMany({
       where: { domain: name, status: { in: ["verified", "grandfathered"] }, workspaceId: { notIn: siblings } },
-      select: { workspaceId: true },
+      select: { workspaceId: true, status: true },
     });
     const gone = await deletedWorkspaces(
       client as PrismaClient,
       holders.map(h => h.workspaceId)
     );
     const holder = holders.find(h => !gone.has(h.workspaceId));
-    return holder ? { available: false, usedInWorkspace: holder.workspaceId } : { available: true };
+    return holder
+      ? {
+          available: false,
+          usedInWorkspace: holder.workspaceId,
+          claimStatus: holder.status as "verified" | "grandfathered",
+        }
+      : { available: true };
   }
 
   const domainSuffix = domain.replace(/^[*]/, "");
@@ -97,6 +108,27 @@ export async function isDomainAvailable(
   } else {
     return { available: true };
   }
+}
+
+/**
+ * isDomainAvailable() for a SAVE. Under enforce a name held by another workspace's VERIFIED claim is taken over right here if this workspace proves it in
+ * DNS and the holder's proof is gone (the takeover rule of verifyClaim): it happens with the save, never before it, so cancelling a form or a failed
+ * save in the editor leaves the old holder where it was, and the API and the CLI behave like the editor. A grandfathered holder has no proof to lapse
+ * and is never looked up. The attempts are limited like the verify route.
+ */
+export async function claimOrTakeOver(
+  domain: string,
+  workspace: z.infer<typeof WorkspaceDbModel>
+): Promise<DomainAvailability> {
+  const first = await isDomainAvailable(domain, workspace);
+  if (first.available || !verificationEnforced() || first.claimStatus !== "verified") {
+    return first;
+  }
+  if (!allowVerifyAttempt(workspace.id)) {
+    throw new ApiError("Too many verification attempts, try again in a minute", { status: 429 });
+  }
+  const result = await verifyClaim(db.prisma(), workspace.id, normalizeName(domain));
+  return result.outcome === "verified" ? isDomainAvailable(domain, workspace) : first;
 }
 
 /** Domains an object of this type claims: stream `domains`, domain `name`. */

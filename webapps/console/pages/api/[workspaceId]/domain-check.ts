@@ -59,7 +59,11 @@ export default createRoute()
         .log(
           `Domain '${domainToCheck}' can't be added to workspace ${workspace.id}. It is used by ${domainAvailability.usedInWorkspace}`
         );
-      return done({ ok: false, reason: "used_by_other_workspace" });
+      return done({
+        ok: false,
+        reason: "used_by_other_workspace",
+        ...(domainAvailability.claimStatus ? { transferable: domainAvailability.claimStatus === "verified" } : {}),
+      });
     }
     // under enforce the ingress manager gets the name that was proven, never a wildcard that covers it: a wildcard would create a DNS authorization
     if (!domainToCheck.startsWith("*") && !verificationEnforced()) {

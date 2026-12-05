@@ -35,7 +35,12 @@ describe("isDomainAvailable under enforce", () => {
       const [a, b] = [await seedWorkspace(), await seedWorkspace()];
       await stream(b.workspace.id, [n]);
       await hold(b.workspace.id, n, status);
-      expect(await available(a.workspace.id, n)).toEqual({ available: false, usedInWorkspace: b.workspace.id });
+      // the answer also says what kind of claim holds the name: a verified one can lapse and be taken over, a grandfathered one cannot
+      expect(await available(a.workspace.id, n)).toEqual({
+        available: false,
+        usedInWorkspace: b.workspace.id,
+        claimStatus: status,
+      });
     }
   });
 

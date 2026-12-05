@@ -144,7 +144,7 @@ describe("POST /api/admin/domain-claims", () => {
 
   // Deleting a row can only leave the newest update time of the claims unchanged or move it back, so ingest would keep its cached export (304) and keep
   // routing the name to the revoked workspace. A served claim is therefore demoted to pending, which is an update.
-  it("removes a served claim by demoting it to pending, which moves the export, and audits it; a pending claim is deleted; nothing is answered as none", async () => {
+  it("removes a served claim by demoting it to pending, which moves the export, and audits it; a retry leaves it as it is, and nothing is answered as none", async () => {
     vi.stubEnv("DOMAIN_VERIFICATION", "enforce");
     vi.stubEnv("DOMAIN_VERIFICATION_KEYS", "admin-key");
     const [a, target] = [await admin(), await seedWorkspace()];
@@ -180,25 +180,30 @@ describe("POST /api/admin/domain-claims", () => {
     });
     expect((await exp.lastModified())!.getTime()).toBeGreaterThan(before.getTime());
 
+    // a retry before ingest has polled must NOT delete the pending row: if it carried the newest update time, the export's last-modified would go
+    // backward and ingest would get a 304 against its old cache, still routing the name to the revoked workspace
+    const afterFirst = (await exp.lastModified())!;
     const again = await post(a.key, {
       action: "remove",
       workspaceId: target.workspace.id,
       domain: n,
       reason: "customer left",
     });
-    expect(again).toMatchObject({ status: 200, body: { before: "pending", after: "none" } });
-    expect(await rowOf(target.workspace.id, n)).toBeNull();
+    expect(again).toMatchObject({ status: 200, body: { before: "pending", after: "pending" } });
+    expect(await rowOf(target.workspace.id, n)).toMatchObject({ status: "pending" });
+    expect((await exp.lastModified())!.getTime()).toBeGreaterThanOrEqual(afterFirst.getTime());
+
+    const none = `none-${id()}.example.com`;
     const nothing = await post(a.key, {
       action: "remove",
       workspaceId: target.workspace.id,
-      domain: n,
+      domain: none,
       reason: "customer left",
     });
     expect(nothing).toMatchObject({ status: 200, body: { before: "none", after: "none" } });
     expect((await auditOf(target.workspace.id, n)).map(e => (e.changes as any).before)).toEqual([
       "verified",
       "pending",
-      "none",
     ]);
   });
 

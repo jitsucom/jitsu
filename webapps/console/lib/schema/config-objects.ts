@@ -15,7 +15,7 @@ import {
   WorkspaceDomain,
 } from "./index";
 import { assertDefined, createHash, deepCopy, deepMerge, requireDefined } from "juava";
-import { checkDomain, checkOrAddToIngress, isDomainAvailable } from "../server/custom-domains";
+import { checkDomain, checkOrAddToIngress, claimOrTakeOver } from "../server/custom-domains";
 import { isServedClaim, verificationEnforced } from "../server/domain-verification";
 import { ZodType, ZodTypeDef } from "zod";
 import { getServerLog } from "../server/log";
@@ -257,7 +257,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
           log.atWarn().log(`Domain '${domainToCheck}' is not a valid domain name`);
           throw new ApiError(`Domain ${domainToCheck} is not a valid domain name`);
         }
-        const domainAvailability = await isDomainAvailable(domainToCheck, workspace);
+        const domainAvailability = await claimOrTakeOver(domainToCheck, workspace);
         if (!domainAvailability.available) {
           log
             .atWarn()
@@ -412,7 +412,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       }
       // Same rule as for stream domains: export merges domain objects into every stream,
       // so a name claimed by another workspace would route that workspace's events here
-      const domainAvailability = await isDomainAvailable(domainToCheck, workspace);
+      const domainAvailability = await claimOrTakeOver(domainToCheck, workspace);
       if (!domainAvailability.available) {
         log
           .atWarn()
