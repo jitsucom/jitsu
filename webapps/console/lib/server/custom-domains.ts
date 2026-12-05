@@ -147,7 +147,8 @@ export async function writeClaimingDomains<T>(
   type: string,
   object: unknown,
   write: (db: Prisma.TransactionClient) => Promise<T>,
-  opts: { clientIp?: string | null } = {}
+  // takenOver: filled, after the commit, with the names this save took over from another workspace, so the caller can provision them
+  opts: { clientIp?: string | null; takenOver?: string[] } = {}
 ): Promise<T> {
   const domains = claimedDomains(type, object);
   if (domains.length === 0) return write(prisma);
@@ -156,17 +157,22 @@ export async function writeClaimingDomains<T>(
   // save that fails anywhere takes the takeover with it. The attempts count against the workspace and the client address, like the verify route.
   const plans: TakeoverPlan[] = [];
   if (verificationEnforced()) {
-    for (const domain of domains) {
+    // each hostname once (a stream may list one twice), and the first one that cannot be taken over refuses the save: it would be refused anyway, and
+    // the checks of the others would only use up the allowance of the workspace
+    for (const domain of new Set(domains)) {
       const availability = await isDomainAvailable(domain, workspace);
       if (availability.available || availability.claimStatus !== "verified") continue;
       if (!allowVerifyAttempt(workspace.id, Date.now(), opts.clientIp)) {
         throw new ApiError("Too many verification attempts, try again in a minute", { status: 429 });
       }
       const plan = await planTakeover(prisma, workspace.id, domain);
-      if (plan) plans.push(plan);
+      if (!plan) {
+        throw new ApiError(`Domain ${domain} is already in use by other workspace`);
+      }
+      plans.push(plan);
     }
   }
-  return prisma.$transaction(async tx => {
+  const written = await prisma.$transaction(async tx => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('domain-claim', 0))`;
     for (const plan of plans) {
       try {
@@ -184,7 +190,7 @@ export async function writeClaimingDomains<T>(
         throw new ApiError(`Domain ${domain} is already in use by other workspace`);
       }
     }
-    const written = await write(tx);
+    const result = await write(tx);
     // JITSU-304: remember that this workspace claims the names, to show and later check their proof of ownership.
     // Nothing is withheld because of it while DOMAIN_VERIFICATION is observe, and nothing at all while it is off.
     if (verificationActive()) {
@@ -194,8 +200,10 @@ export async function writeClaimingDomains<T>(
     if (verificationEnforced()) {
       await assertPendingLimit(tx, workspace.id);
     }
-    return written;
+    return result;
   });
+  opts.takenOver?.push(...plans.map(p => p.domain));
+  return written;
 }
 
 export async function resolveCname(domain: string): Promise<string | undefined> {

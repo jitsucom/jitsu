@@ -49,6 +49,8 @@ const rowOf = (workspaceId: string, domain: string) =>
   prisma().domainClaim.findUnique({ where: { workspaceId_domain: { workspaceId, domain } } });
 const save = (w: Awaited<ReturnType<typeof seedWorkspace>>, domain: string) =>
   svc().create(w.user, w.workspace.id, "stream", { name: `site-${id()}`, domains: [domain] }, { generateId: true });
+const save2 = (w: Awaited<ReturnType<typeof seedWorkspace>>, domains: string[]) =>
+  svc().create(w.user, w.workspace.id, "stream", { name: `site-${id()}`, domains }, { generateId: true });
 const streamsOf = (workspaceId: string) =>
   prisma().configurationObject.count({ where: { workspaceId, type: "stream", deleted: false } });
 
@@ -82,9 +84,8 @@ describe("saving a stream with a name that another workspace has verified (enfor
     expect(await streamsOf(b.workspace.id)).toBe(1);
     expect(await rowOf(b.workspace.id, n)).toMatchObject({ status: "verified" });
     expect(await rowOf(a.workspace.id, n)).toMatchObject({ status: "pending", verifiedValue: null });
-    // The ingress entry is made by the next domain-check (the editor makes one when the row appears), as for any name that is verified after it was saved:
-    // the save validates before it writes, and the claim is only served once the write has committed.
-    expect(ingress.calls).not.toContain(n);
+    // after the save has committed the name is provisioned (certificate), so a REST or CLI takeover does not wait for someone to call domain-check
+    expect(ingress.calls).toContain(n);
   });
 
   it("keeps the save refused, and the holder's claim, when the holder still proves the name", async () => {
@@ -260,6 +261,25 @@ describe("POST domain-verify under enforce", () => {
     expect(await rowOf(a.workspace.id, n)).toMatchObject({ status: "verified" });
   });
 
+  it("recognises a saved name that an older console stored in the spelling it was typed in", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const n = `legacy-${id()}.example.com`;
+    const a = await holderOf(n);
+    const b = await seedWorkspace();
+    await prisma().configurationObject.create({
+      data: {
+        workspaceId: b.workspace.id,
+        type: "stream",
+        config: { name: "site", domains: [n.replace("legacy", "LEGACY")] },
+      },
+    });
+    dns.records.set(host(n), [[challengeValue(KEY, b.workspace.id, n)]]);
+    const r = await verify(b, n);
+    expect(r.body).toMatchObject({ outcome: "verified" });
+    expect(await rowOf(a.workspace.id, n)).toMatchObject({ status: "pending" });
+  });
+
   it("takes the name over for a name this workspace has saved", async () => {
     enforce();
     await oneOwnerIndex();
@@ -274,5 +294,51 @@ describe("POST domain-verify under enforce", () => {
     expect(r.body).toMatchObject({ outcome: "verified" });
     expect(await rowOf(a.workspace.id, n)).toMatchObject({ status: "pending" });
     expect(await rowOf(b.workspace.id, n)).toMatchObject({ status: "verified" });
+  });
+});
+
+describe("a save that takes names over (enforce)", () => {
+  it("provisions the names it took over after the commit, and not the ones it refused", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const [n1, n2] = [`prov-${id()}.example.com`, `prov2-${id()}.example.com`];
+    await holderOf(n1);
+    await holderOf(n2);
+    const b = await seedWorkspace();
+    dns.records.set(host(n1), [[challengeValue(KEY, b.workspace.id, n1)]]);
+    // n2 is not proven: the whole save is refused and nothing is provisioned
+    await expect(save2(b, [n1, n2])).rejects.toThrow(/already in use/);
+    expect(ingress.calls).toEqual([]);
+    await expect(save2(b, [n1])).resolves.toBeTruthy();
+    expect(ingress.calls).toEqual([n1]);
+  });
+
+  it("saves a stream that lists the same name twice, taking it over once", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const n = `twice-${id()}.example.com`;
+    const a = await holderOf(n);
+    const b = await seedWorkspace();
+    dns.records.set(host(n), [[challengeValue(KEY, b.workspace.id, n)]]);
+    await expect(save2(b, [n, n, n.toUpperCase()])).resolves.toBeTruthy();
+    expect(await rowOf(b.workspace.id, n)).toMatchObject({ status: "verified" });
+    expect(await rowOf(a.workspace.id, n)).toMatchObject({ status: "pending" });
+  });
+
+  it("refuses at the first name that cannot be taken over: 21 held names cost one check, not the whole allowance", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const b = await seedWorkspace();
+    const held: string[] = [];
+    for (let i = 0; i < 21; i++) {
+      const n = `held-${i}-${id()}.example.com`;
+      const holder = await holderOf(n);
+      dns.records.set(host(n), [[challengeValue(KEY, holder.workspace.id, n)]]); // the holder still proves it
+      held.push(n);
+    }
+    await expect(save2(b, held)).rejects.toThrow(/already in use/); // not "Too many"
+    // one check was used, so 19 are left of the 20 a minute
+    const left = Array.from({ length: 22 }, () => allowVerifyAttempt(b.workspace.id)).filter(Boolean).length;
+    expect(left).toBe(19);
   });
 });

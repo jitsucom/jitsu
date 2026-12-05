@@ -490,17 +490,16 @@ export async function isSavedName(
   name: string
 ): Promise<boolean> {
   const n = normalizeName(name);
-  const count = await client.configurationObject.count({
-    where: {
-      workspaceId,
-      deleted: false,
-      OR: [
-        { type: "stream", config: { path: ["domains"], array_contains: [n] } },
-        { type: "domain", config: { path: ["name"], equals: n } },
-      ],
-    },
+  // compared in code, on both sides: older consoles stored a name in the spelling it was typed in, and a JSON filter compares text as it is
+  const objects = await client.configurationObject.findMany({
+    where: { workspaceId, deleted: false, type: { in: ["stream", "domain"] } },
+    select: { type: true, config: true },
   });
-  return count > 0;
+  return objects.some(o => {
+    const c = (o.config ?? {}) as { domains?: unknown; name?: unknown };
+    const names = o.type === "stream" ? (Array.isArray(c.domains) ? c.domains : []) : [c.name];
+    return names.some(x => typeof x === "string" && normalizeName(x) === n);
+  });
 }
 
 /**
