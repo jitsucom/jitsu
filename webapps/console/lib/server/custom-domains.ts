@@ -167,7 +167,12 @@ export async function writeClaimingDomains<T>(
       }
       const plan = await planTakeover(prisma, workspace.id, domain);
       if (!plan) {
-        throw new ApiError(`Domain ${domain} is already in use by other workspace`);
+        // no plan can also mean the claim that made the name unavailable is gone since it was read (an admin removed it): then there is nothing to take over
+        // and the save goes on. It is refused only if the name is still held.
+        if (!(await isDomainAvailable(domain, workspace)).available) {
+          throw new ApiError(`Domain ${domain} is already in use by other workspace`);
+        }
+        continue;
       }
       plans.push(plan);
     }

@@ -19,6 +19,7 @@ import { productTelemetryEnabled, trackTelemetryEvent, withProductAnalytics } fr
 import { scheduleSync, validateSyncSchedule } from "./sync";
 import { getEeServerConnection, isEEAvailable, serviceTokenHeaders } from "./ee";
 import { checkOrAddToIngress, writeClaimingDomains } from "./custom-domains";
+import { isServedClaim, verificationEnforced } from "./domain-verification";
 import { authClientIp } from "./rate-limit/auth";
 
 /**
@@ -26,16 +27,39 @@ import { authClientIp } from "./rate-limit/auth";
  * here, after the commit, as the save of a name that was verified before would have made them: a REST or CLI takeover has no editor that calls domain-check
  * afterwards. A failure is logged and does not undo the save; the next domain-check makes the entry.
  */
-async function provisionTakenOver(domains: string[]): Promise<void> {
+export async function provisionTakenOver(
+  prisma: PrismaClient,
+  workspaceId: string,
+  domains: string[],
+  deadlineMs = PROVISION_DEADLINE_MS
+): Promise<void> {
   for (const domain of domains) {
     try {
-      const status = await checkOrAddToIngress(domain);
-      log.atInfo().log(`Ingress status for taken over domain ${domain}: ${JSON.stringify(status)}`);
+      // the claim may have been revoked since the save committed (an admin, or a takeover by another workspace): enforce would refuse the entry then
+      if (verificationEnforced() && !(await isServedClaim(prisma, workspaceId, domain))) {
+        log.atInfo().log(`Not provisioning ${domain}: workspace ${workspaceId} no longer holds a served claim on it`);
+        continue;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<"timeout">(resolve => {
+        timer = setTimeout(() => resolve("timeout"), deadlineMs);
+      });
+      const status = await Promise.race([checkOrAddToIngress(domain), deadline]).finally(() => clearTimeout(timer));
+      if (status === "timeout") {
+        log
+          .atWarn()
+          .log(`Provisioning of taken over domain ${domain} did not finish in ${deadlineMs} ms, left to domain-check`);
+      } else {
+        log.atInfo().log(`Ingress status for taken over domain ${domain}: ${JSON.stringify(status)}`);
+      }
     } catch (e) {
       log.atError().withCause(e).log(`Error provisioning taken over domain ${domain}`);
     }
   }
 }
+
+/** How long a save waits for the ingress entry of one name it took over, after it has committed: the save is already done, the rest is left to domain-check. */
+const PROVISION_DEADLINE_MS = 10_000;
 
 /** The address of the connection of a request (never a caller-chosen X-Forwarded-For), for the limit of the checks a save may trigger; none for MCP. */
 const clientIpOf = (req?: NextApiRequest) => (req ? authClientIp(req) : undefined);
@@ -314,7 +338,7 @@ export class ConfigObjectsService {
           takenOver,
         })
       : modelMutation(this.prisma, workspaceId, type, createRow));
-    await provisionTakenOver(takenOver);
+    await provisionTakenOver(this.prisma, workspaceId, takenOver);
 
     if (["destination", "service"].includes(type)) {
       const count = await this.prisma.configurationObject.count({
@@ -456,7 +480,7 @@ export class ConfigObjectsService {
           takenOver,
         })
       : modelMutation(this.prisma, workspaceId, type, updateRow));
-    await provisionTakenOver(takenOver);
+    await provisionTakenOver(this.prisma, workspaceId, takenOver);
     await trackTelemetryEvent("config-object-update", { objectType: type });
     // Emit for HTTP and MCP callers alike; origin (ui/api/cli/mcp) is stamped by withProductAnalytics.
     await withProductAnalytics(p => p.track("update_object", objectAnalyticsProps(type, id, filtered)), {

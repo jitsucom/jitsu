@@ -5,18 +5,25 @@ import { randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
 import { startDnsServer } from "./support/dns-server";
 import { ConfigObjectsService } from "../../lib/server/config-objects-service";
+import { provisionTakenOver } from "../../lib/server/config-objects-service";
 import { allowVerifyAttempt, challengeValue } from "../../lib/server/domain-verification";
 import domainVerifyRoute from "../../pages/api/[workspaceId]/domain-verify";
 
 // JITSU-304 phase 2: a name held (verified) by another workspace is taken over WHEN THE STREAM IS SAVED, if the new workspace proves it in DNS and the
 // holder's proof is gone. Nothing happens before the save, so cancelling the form changes nothing, and the API and the CLI get the same behaviour.
 // A holder that still proves its name, a grandfathered holder, and a workspace that does not prove the name all keep the save refused.
-const ingress = vi.hoisted(() => ({ calls: [] as string[] }));
+const ingress = vi.hoisted(() => ({
+  calls: [] as string[],
+  hang: new Set<string>(),
+  onCall: undefined as undefined | ((domain: string) => Promise<void>),
+}));
 vi.mock("../../lib/server/custom-domains", async importOriginal => ({
   ...(await importOriginal<typeof import("../../lib/server/custom-domains")>()),
   customDomainCnames: ["cname.jitsu.test"],
   checkOrAddToIngress: async (domain: string) => {
     ingress.calls.push(domain);
+    await ingress.onCall?.(domain);
+    if (ingress.hang.has(domain)) await new Promise(() => {}); // a certificate operation that never answers
     return { status: "ok" };
   },
 }));
@@ -29,6 +36,8 @@ beforeAll(async () => {
 afterAll(async () => dns.close());
 beforeEach(() => {
   ingress.calls.length = 0;
+  ingress.hang.clear();
+  ingress.onCall = undefined;
   dns.records.clear();
 });
 afterEach(() => vi.unstubAllEnvs());
@@ -340,5 +349,63 @@ describe("a save that takes names over (enforce)", () => {
     // one check was used, so 19 are left of the 20 a minute
     const left = Array.from({ length: 22 }, () => allowVerifyAttempt(b.workspace.id)).filter(Boolean).length;
     expect(left).toBe(19);
+  });
+});
+
+describe("provisioning after a takeover commits", () => {
+  it("is bounded: a name whose ingress call never answers does not hold up the save or the other names", async () => {
+    const w = await seedWorkspace();
+    const [slow, fast] = [`slow-${id()}.example.com`, `fast-${id()}.example.com`];
+    for (const n of [slow, fast]) {
+      await prisma().domainClaim.create({
+        data: { workspaceId: w.workspace.id, domain: n, status: "verified", verifiedAt: new Date() },
+      });
+    }
+    ingress.hang.add(slow);
+    const started = Date.now();
+    await provisionTakenOver(prisma(), w.workspace.id, [slow, fast], 100);
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(ingress.calls).toEqual([slow, fast]);
+  });
+
+  it("asks for the entry of a name only while this workspace still holds a served claim on it", async () => {
+    enforce();
+    const w = await seedWorkspace();
+    const [first, second] = [`one-${id()}.example.com`, `two-${id()}.example.com`];
+    for (const n of [first, second]) {
+      await prisma().domainClaim.create({
+        data: { workspaceId: w.workspace.id, domain: n, status: "verified", verifiedAt: new Date() },
+      });
+    }
+    // an admin removes the second claim while the first is being provisioned
+    ingress.onCall = async d => {
+      if (d === first) {
+        await prisma().domainClaim.update({
+          where: { workspaceId_domain: { workspaceId: w.workspace.id, domain: second } },
+          data: { status: "pending", verifiedAt: null },
+        });
+      }
+    };
+    await provisionTakenOver(prisma(), w.workspace.id, [first, second]);
+    expect(ingress.calls).toEqual([first]);
+  });
+});
+
+describe("a save whose holder disappears while it is being checked (enforce)", () => {
+  it("goes on without a takeover when the claim that made the name unavailable is gone by the time of the plan", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const n = `vanish-${id()}.example.com`;
+    const a = await holderOf(n);
+    const b = await seedWorkspace();
+    // an admin removes the holder's claim between the availability check and the plan
+    const original = prisma().domainClaim.findFirst.bind(prisma().domainClaim);
+    const spy = vi.spyOn(prisma().domainClaim, "findFirst").mockImplementationOnce(((args: any) =>
+      prisma()
+        .domainClaim.deleteMany({ where: { workspaceId: a.workspace.id, domain: n } })
+        .then(() => original(args))) as any);
+    await expect(save2(b, [n])).resolves.toBeTruthy();
+    spy.mockRestore();
+    expect(await streamsOf(b.workspace.id)).toBe(1);
   });
 });

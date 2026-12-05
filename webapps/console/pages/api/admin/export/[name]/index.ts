@@ -17,7 +17,12 @@ import hash from "object-hash";
 import { default as stableHash } from "stable-hash";
 import { FunctionsServerDbModel } from "../../../../../prisma/schema";
 import { getServerEnv } from "../../../../../lib/server/serverEnv";
-import { servedClaims, servedKey, verificationEnforced } from "../../../../../lib/server/domain-verification";
+import {
+  normalizeName,
+  servedClaims,
+  servedKey,
+  verificationEnforced,
+} from "../../../../../lib/server/domain-verification";
 import { Prisma } from "@prisma/client";
 import { isBackupEnabled } from "../../../../../lib/shared/data-retention";
 import {
@@ -890,12 +895,16 @@ async function exportStreamsWithDestinations(writer: Writer) {
   // JITSU-304: under enforce only the names a workspace has proven (or that were grandfathered) are served; otherwise everything, as before
   const served = verificationEnforced() ? await servedClaims(db.prisma()) : undefined;
   const isServed = (workspaceId: string, name: string) => !served || served.has(servedKey(workspaceId, name));
+  // Ingest indexes hosts by the exact string and a request's host is lower case, while an older console stored a name in the spelling it was typed in.
+  // Under enforce the claim is kept in the canonical spelling, so the name is exported in it too: otherwise a served name could be indexed under a key
+  // that no request matches. Outside enforce the export is exactly as before.
+  const canonical = (name: string) => (served ? normalizeName(name) : name);
   const domainsMap = new Map<string, string[]>();
   for (const domain of domains) {
     const name = ObjectConfig.parse(domain.config).name;
     if (name && !name.includes("*") && isServed(domain.workspaceId, name)) {
       const d = domainsMap.get(domain.workspaceId) || [];
-      domainsMap.set(domain.workspaceId, [...d, name]);
+      domainsMap.set(domain.workspaceId, [...d, canonical(name)]);
     }
   }
   const classicMappings = await db.prisma().configurationObject.findMany({
@@ -992,7 +1001,7 @@ async function exportStreamsWithDestinations(writer: Writer) {
               domains: [
                 ...new Set([
                   ...(domainsMap.get(obj.workspace.id) ?? []),
-                  ...(streamConfig.domains ?? []).filter(d => isServed(obj.workspace.id, d)),
+                  ...(streamConfig.domains ?? []).filter(d => isServed(obj.workspace.id, d)).map(canonical),
                 ]),
               ],
             },

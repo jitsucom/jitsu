@@ -41,6 +41,21 @@ async function workspaceWith(streamDomains: string[], domainObjects: string[] = 
 }
 
 describe("streams-with-destinations under DOMAIN_VERIFICATION=enforce", () => {
+  // Ingest indexes and looks up hosts by the exact string, and a request's host is lower case. An older console stored a name in the spelling it was typed in,
+  // so under enforce (where the claim is kept in the canonical spelling) the export says the canonical one, or the name would be served under a key that no request matches.
+  it("exports a served name in its canonical spelling, whatever spelling the configuration stored", async () => {
+    enforce();
+    const [s, o] = [name("legacy-s"), name("legacy-o")];
+    const { workspace, stream } = await workspaceWith(
+      [s.replace("legacy", "LEGACY") + "."],
+      [o.replace("legacy", "LEGACY")]
+    );
+    await claim(workspace.id, s, "verified");
+    await claim(workspace.id, o, "verified");
+    expect(await exported(stream.id)).toEqual(expect.arrayContaining([s, o]));
+    expect(await exported(stream.id)).toHaveLength(2);
+  });
+
   it("carries the verified and the grandfathered names, from the stream and from domain objects, and withholds the rest", async () => {
     enforce();
     const [verified, grandfathered, pending, noRow, objVerified, objPending] = ["v", "g", "p", "n", "ov", "op"].map(l =>
