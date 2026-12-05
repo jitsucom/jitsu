@@ -366,7 +366,7 @@ export type VerifyOutcome = "verified" | "not_found" | "held_by_other_workspace"
 
 const HELD = "held by another workspace";
 /** The holder's claim changed between the check of its proof and the write: the check no longer says anything about it. */
-class HolderChanged extends Error {}
+export class HolderChanged extends Error {}
 const LAPSED = "the proof is no longer in DNS: the name was taken over by a workspace that proves it";
 
 /**
@@ -402,6 +402,108 @@ async function holderProof(
 }
 
 /**
+ * Drops a verified holder to pending, only while its row still holds the status and the proof that were checked: an admin who granted the holder the
+ * name while its proof was being looked up must not be undone. Throws HolderChanged when it changed.
+ */
+async function demoteHolder(
+  client: Pick<PrismaClient, "domainClaim">,
+  holder: { id: string; verifiedVia: string | null; verifiedValue: string | null }
+): Promise<void> {
+  const demoted = await client.domainClaim.updateMany({
+    where: { id: holder.id, status: "verified", verifiedVia: holder.verifiedVia, verifiedValue: holder.verifiedValue },
+    data: { status: "pending", verifiedAt: null, verifiedVia: null, verifiedValue: null, lastError: LAPSED },
+  });
+  if (demoted.count !== 1) {
+    throw new HolderChanged();
+  }
+}
+
+/** What a save needs to take a name over: the holder as it was checked, and the proof this workspace has just shown in DNS. */
+export type TakeoverPlan = {
+  domain: string;
+  holder: { id: string; verifiedVia: string | null; verifiedValue: string | null };
+  proof: { via: string; value: string };
+};
+
+/**
+ * Decides, OUTSIDE any transaction (it looks in DNS), whether this workspace may take `name` over from a verified holder: it proves the name now, and
+ * the holder's proof is gone. Nothing is written. A grandfathered holder has no proof to lapse, and a lookup that fails is not a lapse: no plan then.
+ * The caller applies the plan with applyTakeover inside the transaction of the save, so a save that fails takes nothing with it.
+ */
+export async function planTakeover(
+  prisma: PrismaClient,
+  workspaceId: string,
+  name: string,
+  opts: { resolver?: TxtResolver; keys?: string[] } = {}
+): Promise<TakeoverPlan | undefined> {
+  const domain = normalizeName(name);
+  if (!verificationEnforced() || candidateNames(domain).length === 0) {
+    return undefined;
+  }
+  const holder = await prisma.domainClaim.findFirst({
+    where: { domain, workspaceId: { not: workspaceId }, status: "verified" },
+  });
+  if (!holder) {
+    return undefined;
+  }
+  const check = await checkOwnership(workspaceId, domain, opts);
+  if (!check.verified) {
+    return undefined;
+  }
+  if ((await holderProof(holder, opts.resolver ?? defaultResolver())) !== "gone") {
+    return undefined;
+  }
+  return {
+    domain,
+    holder: { id: holder.id, verifiedVia: holder.verifiedVia, verifiedValue: holder.verifiedValue },
+    proof: { via: check.via, value: check.value },
+  };
+}
+
+/** Applies a plan inside the caller's transaction: the holder drops to pending and this workspace is recorded as the verified owner. */
+export async function applyTakeover(
+  tx: Pick<PrismaClient, "domainClaim">,
+  workspaceId: string,
+  plan: TakeoverPlan,
+  now = new Date()
+): Promise<void> {
+  await demoteHolder(tx, plan.holder);
+  const verified = {
+    status: "verified",
+    verifiedAt: now,
+    verifiedVia: plan.proof.via,
+    verifiedValue: plan.proof.value,
+    lastCheckedAt: now,
+    lastError: null,
+  };
+  await tx.domainClaim.upsert({
+    where: { workspaceId_domain: { workspaceId, domain: plan.domain } },
+    create: { workspaceId, domain: plan.domain, ...verified },
+    update: verified,
+  });
+}
+
+/** True when a live stream or domain object of this workspace already lists the name: it is saved, not only in an open form. */
+export async function isSavedName(
+  client: Pick<PrismaClient, "configurationObject">,
+  workspaceId: string,
+  name: string
+): Promise<boolean> {
+  const n = normalizeName(name);
+  const count = await client.configurationObject.count({
+    where: {
+      workspaceId,
+      deleted: false,
+      OR: [
+        { type: "stream", config: { path: ["domains"], array_contains: [n] } },
+        { type: "domain", config: { path: ["name"], equals: n } },
+      ],
+    },
+  });
+  return count > 0;
+}
+
+/**
  * Looks for the proof and records the result. A name already verified or grandfathered for ANOTHER workspace is not taken over
  * here (that is a later phase): the claim stays pending and says why.
  */
@@ -409,7 +511,9 @@ export async function verifyClaim(
   prisma: PrismaClient,
   workspaceId: string,
   name: string,
-  opts: { resolver?: TxtResolver; keys?: string[]; now?: Date } = {}
+  // takeover: false makes a verified holder keep the name even when its proof is gone. The verify route passes it for a name this workspace has not saved:
+  // the takeover is made by the save of the stream (with it, in one transaction), never by a Verify button on a name that is only in an open form.
+  opts: { resolver?: TxtResolver; keys?: string[]; now?: Date; takeover?: boolean } = {}
 ): Promise<{ outcome: VerifyOutcome; error?: string }> {
   const domain = normalizeName(name);
   if (candidateNames(domain).length === 0) {
@@ -434,7 +538,7 @@ export async function verifyClaim(
   // Rule 2 (enforce only): a VERIFIED holder is re-checked first, and loses the name only if the proof it was verified with is gone from DNS.
   // A grandfathered holder has no stored proof, and a lookup that fails is not a lapse: both keep the name.
   let lapsed: typeof holder = null;
-  if (holder && verificationEnforced() && holder.status === "verified") {
+  if (holder && verificationEnforced() && holder.status === "verified" && opts.takeover !== false) {
     if ((await holderProof(holder, opts.resolver ?? defaultResolver())) === "gone") {
       lapsed = holder;
       holder = null;
@@ -458,20 +562,7 @@ export async function verifyClaim(
   };
   const record = async (client: Pick<PrismaClient, "domainClaim">) => {
     if (lapsed) {
-      // only while the row still holds the status and the proof that were checked: an admin who granted the holder the name while its proof was
-      // being looked up must not be undone
-      const demoted = await client.domainClaim.updateMany({
-        where: {
-          id: lapsed.id,
-          status: "verified",
-          verifiedVia: lapsed.verifiedVia,
-          verifiedValue: lapsed.verifiedValue,
-        },
-        data: { status: "pending", verifiedAt: null, verifiedVia: null, verifiedValue: null, lastError: LAPSED },
-      });
-      if (demoted.count !== 1) {
-        throw new HolderChanged();
-      }
+      await demoteHolder(client, lapsed);
     }
     await client.domainClaim.upsert({ where, create: { workspaceId, domain, ...verified }, update: verified });
   };

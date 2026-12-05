@@ -451,10 +451,21 @@ export const DomainsEditor: React.FC<
       content: (
         <div>
           <p>
-            If you control this domain, add the TXT record below on your DNS provider, then add the domain here and
-            save. When you save, the domain moves to this workspace if the proof of the other workspace is no longer in
-            DNS; otherwise saving is refused and the domain stays where it is. Nothing changes before you save. Contact{" "}
-            <code>support@jitsu.com</code> if you think this is a mistake.
+            If you control this domain, add the TXT record below on your DNS provider first.{" "}
+            {context === "workspace" ? (
+              <>
+                Adding the domain here is saved <b>immediately</b>: it moves to this workspace at once if the proof of
+                the other workspace is no longer in DNS; otherwise adding it is refused and the domain stays where it
+                is.
+              </>
+            ) : (
+              <>
+                Add the domain here and save. When you save, the domain moves to this workspace if the proof of the
+                other workspace is no longer in DNS; otherwise saving is refused and the domain stays where it is.
+                Nothing changes before you save.
+              </>
+            )}{" "}
+            Contact <code>support@jitsu.com</code> if you think this is a mistake.
           </p>
           <p className="bg-bgLight mt-2">
             <DNSRecordTable records={rows.own} />

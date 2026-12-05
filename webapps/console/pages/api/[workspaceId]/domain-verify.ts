@@ -8,6 +8,7 @@ import {
   allowVerifyAttempt,
   normalizeName,
   verificationActive,
+  isSavedName,
   verificationInfo,
   verifyClaim,
 } from "../../../lib/server/domain-verification";
@@ -52,7 +53,10 @@ export default createRoute()
     if (!allowVerifyAttempt(workspaceId, Date.now(), authClientIp(req))) {
       throw new ApiError("Too many verification attempts, try again in a minute", { status: 429 });
     }
-    const result = await verifyClaim(db.prisma(), workspaceId, domain);
+    // a name that is only in an open form is verified (the proof is recorded) but never taken over from a holder: the save does that, in its own transaction
+    const result = await verifyClaim(db.prisma(), workspaceId, domain, {
+      takeover: await isSavedName(db.prisma(), workspaceId, domain),
+    });
     return { ...result, verification: await verificationInfo(db.prisma(), workspaceId, domain) };
   })
   .toNextApiHandler();

@@ -19,6 +19,10 @@ import { productTelemetryEnabled, trackTelemetryEvent, withProductAnalytics } fr
 import { scheduleSync, validateSyncSchedule } from "./sync";
 import { getEeServerConnection, isEEAvailable, serviceTokenHeaders } from "./ee";
 import { writeClaimingDomains } from "./custom-domains";
+import { authClientIp } from "./rate-limit/auth";
+
+/** The address of the connection of a request (never a caller-chosen X-Forwarded-For), for the limit of the checks a save may trigger; none for MCP. */
+const clientIpOf = (req?: NextApiRequest) => (req ? authClientIp(req) : undefined);
 import { omitDeletedList } from "./omit-deleted";
 import { getServerLog } from "./log";
 import {
@@ -288,7 +292,7 @@ export class ConfigObjectsService {
       return tx.configurationObject.create({ data: { id, workspaceId, config: object, type } });
     };
     const created = await (["stream", "domain"].includes(type)
-      ? writeClaimingDomains(this.prisma, workspace, type, object, createRow)
+      ? writeClaimingDomains(this.prisma, workspace, type, object, createRow, { clientIp: clientIpOf(opts.req) })
       : modelMutation(this.prisma, workspaceId, type, createRow));
 
     if (["destination", "service"].includes(type)) {
@@ -425,7 +429,7 @@ export class ConfigObjectsService {
       });
     };
     await (["stream", "domain"].includes(type)
-      ? writeClaimingDomains(this.prisma, workspace, type, filtered, updateRow)
+      ? writeClaimingDomains(this.prisma, workspace, type, filtered, updateRow, { clientIp: clientIpOf(opts.req) })
       : modelMutation(this.prisma, workspaceId, type, updateRow));
     await trackTelemetryEvent("config-object-update", { objectType: type });
     // Emit for HTTP and MCP callers alike; origin (ui/api/cli/mcp) is stamped by withProductAnalytics.

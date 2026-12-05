@@ -9,13 +9,16 @@ import { ApiError } from "../shared/errors";
 import { getServerEnv } from "./serverEnv";
 import {
   allowVerifyAttempt,
+  applyTakeover,
   assertPendingLimit,
   deletedWorkspaces,
+  HolderChanged,
   normalizeName,
+  planTakeover,
   recordPendingClaims,
+  type TakeoverPlan,
   verificationActive,
   verificationEnforced,
-  verifyClaim,
 } from "./domain-verification";
 
 type DomainAvailability =
@@ -111,24 +114,19 @@ export async function isDomainAvailable(
 }
 
 /**
- * isDomainAvailable() for a SAVE. Under enforce a name held by another workspace's VERIFIED claim is taken over right here if this workspace proves it in
- * DNS and the holder's proof is gone (the takeover rule of verifyClaim): it happens with the save, never before it, so cancelling a form or a failed
- * save in the editor leaves the old holder where it was, and the API and the CLI behave like the editor. A grandfathered holder has no proof to lapse
- * and is never looked up. The attempts are limited like the verify route.
+ * isDomainAvailable() for the VALIDATION of a save. Under enforce a name held by another workspace's VERIFIED claim is not refused here: it may be taken
+ * over by the write itself (writeClaimingDomains), which decides in its own transaction and refuses it there if the takeover does not hold. A
+ * grandfathered holder, and every holder outside enforce, is refused here as before.
  */
-export async function claimOrTakeOver(
+export async function isDomainAvailableForSave(
   domain: string,
   workspace: z.infer<typeof WorkspaceDbModel>
 ): Promise<DomainAvailability> {
   const first = await isDomainAvailable(domain, workspace);
-  if (first.available || !verificationEnforced() || first.claimStatus !== "verified") {
-    return first;
+  if (!first.available && verificationEnforced() && first.claimStatus === "verified") {
+    return { available: true };
   }
-  if (!allowVerifyAttempt(workspace.id)) {
-    throw new ApiError("Too many verification attempts, try again in a minute", { status: 429 });
-  }
-  const result = await verifyClaim(db.prisma(), workspace.id, normalizeName(domain));
-  return result.outcome === "verified" ? isDomainAvailable(domain, workspace) : first;
+  return first;
 }
 
 /** Domains an object of this type claims: stream `domains`, domain `name`. */
@@ -148,12 +146,39 @@ export async function writeClaimingDomains<T>(
   workspace: z.infer<typeof WorkspaceDbModel>,
   type: string,
   object: unknown,
-  write: (db: Prisma.TransactionClient) => Promise<T>
+  write: (db: Prisma.TransactionClient) => Promise<T>,
+  opts: { clientIp?: string | null } = {}
 ): Promise<T> {
   const domains = claimedDomains(type, object);
   if (domains.length === 0) return write(prisma);
+  // JITSU-304 phase 2: a name held by another workspace's verified claim is taken over by this save if the new workspace proves it in DNS and the holder's
+  // proof is gone. DNS is looked at HERE, before the transaction (it must not run while the global lock is held); the changes are made INSIDE it, so a
+  // save that fails anywhere takes the takeover with it. The attempts count against the workspace and the client address, like the verify route.
+  const plans: TakeoverPlan[] = [];
+  if (verificationEnforced()) {
+    for (const domain of domains) {
+      const availability = await isDomainAvailable(domain, workspace);
+      if (availability.available || availability.claimStatus !== "verified") continue;
+      if (!allowVerifyAttempt(workspace.id, Date.now(), opts.clientIp)) {
+        throw new ApiError("Too many verification attempts, try again in a minute", { status: 429 });
+      }
+      const plan = await planTakeover(prisma, workspace.id, domain);
+      if (plan) plans.push(plan);
+    }
+  }
   return prisma.$transaction(async tx => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('domain-claim', 0))`;
+    for (const plan of plans) {
+      try {
+        await applyTakeover(tx, workspace.id, plan);
+      } catch (e: any) {
+        // the holder changed since it was checked, or another workspace was recorded as the owner: the name is held after all
+        if (e instanceof HolderChanged || e?.code === "P2002") {
+          throw new ApiError(`Domain ${plan.domain} is already in use by other workspace`);
+        }
+        throw e;
+      }
+    }
     for (const domain of domains) {
       if (!(await isDomainAvailable(domain, workspace, tx)).available) {
         throw new ApiError(`Domain ${domain} is already in use by other workspace`);

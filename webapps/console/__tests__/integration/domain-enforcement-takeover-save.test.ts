@@ -5,7 +5,8 @@ import { randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
 import { startDnsServer } from "./support/dns-server";
 import { ConfigObjectsService } from "../../lib/server/config-objects-service";
-import { challengeValue } from "../../lib/server/domain-verification";
+import { allowVerifyAttempt, challengeValue } from "../../lib/server/domain-verification";
+import domainVerifyRoute from "../../pages/api/[workspaceId]/domain-verify";
 
 // JITSU-304 phase 2: a name held (verified) by another workspace is taken over WHEN THE STREAM IS SAVED, if the new workspace proves it in DNS and the
 // holder's proof is gone. Nothing happens before the save, so cancelling the form changes nothing, and the API and the CLI get the same behaviour.
@@ -81,7 +82,9 @@ describe("saving a stream with a name that another workspace has verified (enfor
     expect(await streamsOf(b.workspace.id)).toBe(1);
     expect(await rowOf(b.workspace.id, n)).toMatchObject({ status: "verified" });
     expect(await rowOf(a.workspace.id, n)).toMatchObject({ status: "pending", verifiedValue: null });
-    expect(ingress.calls).toContain(n); // and it is provisioned, as it is verified now
+    // The ingress entry is made by the next domain-check (the editor makes one when the row appears), as for any name that is verified after it was saved:
+    // the save validates before it writes, and the claim is only served once the write has committed.
+    expect(ingress.calls).not.toContain(n);
   });
 
   it("keeps the save refused, and the holder's claim, when the holder still proves the name", async () => {
@@ -150,5 +153,126 @@ describe("saving a stream with a name that another workspace has verified (enfor
     expect(messages).toHaveLength(22);
     expect(messages.slice(0, 20).every(m => /already in use/.test(m))).toBe(true);
     expect(messages[21]).toMatch(/Too many/);
+  });
+});
+
+// The takeover is applied in the SAME transaction as the write. Checking DNS is outside it, but a failure anywhere in the save undoes the takeover too.
+describe("a save that fails does not leave a takeover behind (enforce)", () => {
+  it("rolls the first name's takeover back when a second name of the same save is refused", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const [n1, n2] = [`first-${id()}.example.com`, `second-${id()}.example.com`];
+    const a = await holderOf(n1); // lapsed: no proof in DNS
+    const c = await holderOf(n2); // still proves its name
+    const b = await seedWorkspace();
+    dns.records.set(host(n1), [[challengeValue(KEY, b.workspace.id, n1)]]);
+    dns.records.set(host(n2), [[challengeValue(KEY, c.workspace.id, n2)], [challengeValue(KEY, b.workspace.id, n2)]]);
+    await expect(
+      svc().create(b.user, b.workspace.id, "stream", { name: `site-${id()}`, domains: [n1, n2] }, { generateId: true })
+    ).rejects.toThrow(/already in use/);
+    expect(await streamsOf(b.workspace.id)).toBe(0);
+    expect(await rowOf(a.workspace.id, n1)).toMatchObject({ status: "verified" }); // the holder of the first name is where it was
+    expect(await rowOf(b.workspace.id, n1)).not.toMatchObject({ status: "verified" });
+    expect(await rowOf(c.workspace.id, n2)).toMatchObject({ status: "verified" });
+  });
+});
+
+describe("the takeover attempt of a save counts against the address (enforce)", () => {
+  it("refuses a save from an address that has used up its verification checks, though the workspace itself has not", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const ip = `192.0.2.${Math.floor(Math.random() * 200) + 1}`;
+    for (let i = 0; i < 60; i++) {
+      expect(allowVerifyAttempt(`someone-${i}-${id()}`, Date.now(), ip)).toBe(true);
+    }
+    const n = `address-${id()}.example.com`;
+    await holderOf(n);
+    const b = await seedWorkspace();
+    const req: any = { headers: {}, socket: { remoteAddress: ip } };
+    await expect(
+      svc().create(b.user, b.workspace.id, "stream", { name: `site-${id()}`, domains: [n] }, { generateId: true, req })
+    ).rejects.toThrow(/Too many/);
+    // the same save from another address is only refused because the name is held
+    const other: any = { headers: {}, socket: { remoteAddress: "198.51.100.200" } };
+    await expect(
+      svc().create(
+        b.user,
+        b.workspace.id,
+        "stream",
+        { name: `site-${id()}`, domains: [n] },
+        { generateId: true, req: other }
+      )
+    ).rejects.toThrow(/already in use/);
+  });
+});
+
+// The Verify button of a row cannot tell a saved name from one that is only in an open form. The server can: the verify route takes a name over only
+// when this workspace has already saved it, so a form that is cancelled never costs the old holder its route.
+describe("POST domain-verify under enforce", () => {
+  async function verify(w: Awaited<ReturnType<typeof seedWorkspace>>, domain: string) {
+    const { createHash } = await import("juava");
+    const secret = randomId(24);
+    const token = await prisma().userApiToken.create({
+      data: { hint: "x***", hash: createHash(secret), userId: w.user.internalId },
+    });
+    const out = { status: 200, body: undefined as any };
+    const res: any = {
+      status(code: number) {
+        out.status = code;
+        return this;
+      },
+      json(b: any) {
+        out.body = b;
+        return this;
+      },
+      send(b: any) {
+        out.body = b;
+        return this;
+      },
+      setHeader() {},
+      getHeader() {},
+      end() {},
+    };
+    await domainVerifyRoute(
+      {
+        method: "POST",
+        headers: { host: "localhost", authorization: `Bearer ${token.id}:${secret}` },
+        query: { workspaceId: w.workspace.id },
+        body: { domain },
+        cookies: {},
+        url: "/",
+        socket: { remoteAddress: `10.20.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}` },
+      } as any,
+      res
+    );
+    return out;
+  }
+
+  it("does not take a name over for a name that is not saved in this workspace", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const n = `unsaved-${id()}.example.com`;
+    const a = await holderOf(n);
+    const b = await seedWorkspace();
+    dns.records.set(host(n), [[challengeValue(KEY, b.workspace.id, n)]]);
+    const r = await verify(b, n);
+    expect(r.body).toMatchObject({ outcome: "held_by_other_workspace" });
+    expect(await rowOf(a.workspace.id, n)).toMatchObject({ status: "verified" });
+  });
+
+  it("takes the name over for a name this workspace has saved", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const n = `saved-${id()}.example.com`;
+    const a = await holderOf(n);
+    const b = await seedWorkspace();
+    await prisma().configurationObject.create({
+      data: { workspaceId: b.workspace.id, type: "stream", config: { name: "site", domains: [n] } },
+    });
+    dns.records.set(host(n), [[challengeValue(KEY, b.workspace.id, n)]]);
+    const r = await verify(b, n);
+    expect(r.body).toMatchObject({ outcome: "verified" });
+    expect(await rowOf(a.workspace.id, n)).toMatchObject({ status: "pending" });
+    expect(await rowOf(b.workspace.id, n)).toMatchObject({ status: "verified" });
   });
 });

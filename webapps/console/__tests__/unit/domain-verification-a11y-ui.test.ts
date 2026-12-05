@@ -64,13 +64,13 @@ vi.mock("../../components/JitsuButton/JitsuButton", () => ({
 
 const { DomainsEditor } = await import("../../components/DomainsEditor/DomainsEditor");
 
-const renderEditor = () =>
+const renderEditor = (context: "site" | "workspace" = "site") =>
   render(
     React.createElement(
       QueryClientProvider,
       { client: new QueryClient({ defaultOptions: { queries: { retry: false } } }) },
       React.createElement(DomainsEditor as any, {
-        context: "site",
+        context,
         value: ["data.example.com"],
         workspaceDomains: [],
         onChange: state.onChange,
@@ -127,8 +127,8 @@ describe("adding a name that another workspace has verified, under enforce", () 
     txt: { host: "_jitsu-challenge.taken.example.com", value: "jitsu-domain-verification=zzz" },
     ancestors: [],
   };
-  const addName = async (name: string) => {
-    renderEditor();
+  const addName = async (name: string, context: "site" | "workspace" = "site") => {
+    renderEditor(context);
     const input = screen.getByPlaceholderText("subdomain.mywebsite.com") as HTMLInputElement;
     fireEvent.change(input, { target: { value: name } });
     fireEvent.click(screen.getByRole("button", { name: "Add" }));
@@ -148,6 +148,16 @@ describe("adding a name that another workspace has verified, under enforce", () 
     await dialog.onOk();
     expect(state.onChange).toHaveBeenCalledWith(["data.example.com", "taken.example.com"]);
     expect(state.gets.some(g => g.url.includes("/domain-verify"))).toBe(false); // no takeover from the editor
+  });
+
+  // Workspace Domains has no Save button: its Add creates the domain object at once, so the takeover happens with that click. The text says so.
+  it("in Workspace Domains the dialog says that Add commits at once, and does not promise a separate save", async () => {
+    state.response = { ok: false, reason: "used_by_other_workspace", transferable: true, verification };
+    await addName("taken.example.com", "workspace");
+    await waitFor(() => expect(state.confirm).toHaveBeenCalledTimes(1));
+    const text = JSON.stringify(state.confirm.mock.calls[0][0].content);
+    expect(text).toMatch(/immediately|at once/i);
+    expect(text).not.toMatch(/when you save/i);
   });
 
   it("for a claim that cannot be taken over (a grandfathered one): shows the usual error, no dialog", async () => {
