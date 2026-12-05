@@ -48,8 +48,9 @@ export function describeVerification(v: DomainVerificationInfo | undefined): Ver
       return {
         tone: "warning",
         label: "Ownership not verified",
-        description:
-          "Add a TXT record to prove you control this domain. This is informational for now: your traffic is not affected.",
+        description: v.enforced
+          ? "This domain is not served until its ownership is verified: events sent to it by hostname are not routed to this workspace. Add a TXT record to prove you control it."
+          : "Add a TXT record to prove you control this domain. This is informational for now: your traffic is not affected.",
         canVerify: true,
       };
   }

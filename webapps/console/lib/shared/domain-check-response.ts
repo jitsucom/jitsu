@@ -8,6 +8,8 @@ export const DomainVerificationInfo = z.object({
   txt: z.object({ host: z.string(), value: z.string() }).optional(),
   ancestors: z.array(z.object({ scope: z.string(), host: z.string(), value: z.string() })).optional(),
   verifiedVia: z.string().optional(),
+  // present (true) only when the server enforces: a name that is not verified is then not served, and the text says so
+  enforced: z.boolean().optional(),
   lastCheckedAt: z.string().optional(),
   lastError: z.string().optional(),
 });
@@ -25,9 +27,12 @@ export const DomainCheckResponse = z.union([
       z.literal("used_by_other_workspace"),
       z.literal("invalid_domain_name"),
       z.literal("pending_ssl"),
+      z.literal("requires_verification"),
       z.literal("internal_error"),
     ]),
     cnames: z.never().optional(),
+    // under enforce, for used_by_other_workspace: the claim that holds the name is verified, so it can lapse and be taken over by proving the name
+    transferable: z.boolean().optional(),
     verification: DomainVerificationInfo.optional(),
   }),
   z.object({

@@ -3,6 +3,7 @@ import dns from "node:dns";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { getServerEnv } from "./serverEnv";
 import { getServerLog } from "./log";
+import { ApiError } from "../shared/errors";
 import type { DomainVerificationInfo } from "../shared/domain-check-response";
 
 /**
@@ -21,11 +22,15 @@ export const CHALLENGE_LABEL = "_jitsu-challenge";
 const MAX_CANDIDATES = 6;
 const MAX_DNS_NAME = 253;
 
-export type VerificationMode = "off" | "observe";
+export type VerificationMode = "off" | "observe" | "enforce";
 
-let warnedEnforce = false;
+let warnedNoKey = false;
 
-/** `off` (default) | `observe`. `enforce` is not implemented in phase 0 and behaves as `observe`; any other value is `off`. */
+/**
+ * `off` (default) | `observe` (record and show, withhold nothing) | `enforce` (only verified and grandfathered claims are served); any
+ * other value is `off`. `enforce` needs a key to issue the values: without one nobody can prove a name, and an error thrown here would
+ * reach the export that ingest reads, so it degrades to `observe` and logs an error instead.
+ */
 export function verificationMode(): VerificationMode {
   const raw = getServerEnv().DOMAIN_VERIFICATION?.trim().toLowerCase();
   if (!raw || raw === "off") {
@@ -35,17 +40,22 @@ export function verificationMode(): VerificationMode {
     return "observe";
   }
   if (raw === "enforce") {
-    if (!warnedEnforce) {
-      warnedEnforce = true;
-      log.atWarn().log("DOMAIN_VERIFICATION=enforce is not implemented yet: behaving as observe");
+    if (verificationKeys().length === 0) {
+      if (!warnedNoKey) {
+        warnedNoKey = true;
+        log.atError().log("DOMAIN_VERIFICATION=enforce needs DOMAIN_VERIFICATION_KEYS: behaving as observe");
+      }
+      return "observe";
     }
-    return "observe";
+    return "enforce";
   }
   log.atWarn().log(`DOMAIN_VERIFICATION=${raw} is not off, observe or enforce: treated as off`);
   return "off";
 }
 
 export const verificationActive = () => verificationMode() !== "off";
+/** True only in `enforce` with a key: the one mode in which a name that is not verified or grandfathered is withheld. */
+export const verificationEnforced = () => verificationMode() === "enforce";
 
 /** The first key issues values, all of them are accepted when checking (a rotation adds a new first key). */
 export function verificationKeys(): string[] {
@@ -239,6 +249,65 @@ export async function recordPendingClaims(client: Client, workspaceId: string, n
   });
 }
 
+/**
+ * The names that may be served, as `<workspaceId>|<name>`: the claims that are verified or grandfathered. Read only in `enforce` mode by the
+ * export that ingest consumes; a name with no claim, or a pending one, is not in it.
+ */
+export async function servedClaims(client: Pick<PrismaClient, "domainClaim">): Promise<Set<string>> {
+  const rows = await client.domainClaim.findMany({
+    where: { status: { in: ["verified", "grandfathered"] } },
+    select: { workspaceId: true, domain: true },
+  });
+  return new Set(rows.map(r => servedKey(r.workspaceId, r.domain)));
+}
+
+/** True when this workspace has proven the name (verified) or had it grandfathered: the only claims that may be served or provisioned. */
+export async function isServedClaim(
+  client: Pick<PrismaClient, "domainClaim">,
+  workspaceId: string,
+  name: string
+): Promise<boolean> {
+  const row = await client.domainClaim.findUnique({
+    where: { workspaceId_domain: { workspaceId, domain: normalizeName(name) } },
+    select: { status: true },
+  });
+  return row?.status === "verified" || row?.status === "grandfathered";
+}
+
+export const servedKey = (workspaceId: string, name: string) => `${workspaceId}|${normalizeName(name)}`;
+
+/**
+ * Refuses a write (by throwing, inside its transaction) that leaves the workspace with more than MAX_PENDING_CLAIMS names waiting for their
+ * proof. Only names its live stream and domain objects still list count, and only those that are not served: a verified or grandfathered name, a
+ * name of a deleted object, and a row of a name that was dropped do not. A name with no claim row counts, since it is withheld all the same.
+ */
+export async function assertPendingLimit(client: Prisma.TransactionClient, workspaceId: string): Promise<void> {
+  const objects = await client.configurationObject.findMany({
+    where: { workspaceId, deleted: false, type: { in: ["stream", "domain"] } },
+    select: { type: true, config: true },
+  });
+  const listed = new Set<string>();
+  for (const o of objects) {
+    const c = (o.config ?? {}) as { domains?: unknown; name?: unknown };
+    const names = o.type === "stream" ? (Array.isArray(c.domains) ? c.domains : []) : [c.name];
+    for (const n of names) {
+      if (typeof n === "string") listed.add(normalizeName(n));
+    }
+  }
+  // a configured name is waiting when it is not served: pending, or with no claim at all (a backfill conflict leaves such names)
+  const supported = [...listed].filter(n => candidateNames(n).length > 0);
+  const served = await client.domainClaim.count({
+    where: { workspaceId, status: { in: ["verified", "grandfathered"] }, domain: { in: supported } },
+  });
+  const waiting = supported.length - served;
+  if (waiting > MAX_PENDING_CLAIMS) {
+    throw new ApiError(
+      `At most ${MAX_PENDING_CLAIMS} domain names can wait for ownership verification at once: verify or remove some of them first`,
+      { status: 400 }
+    );
+  }
+}
+
 export type ClaimState = {
   status: "none" | "pending" | "verified" | "grandfathered";
   verifiedVia?: string;
@@ -270,17 +339,20 @@ export async function verificationInfo(
   if (!verificationActive()) {
     return undefined;
   }
+  // said only when it is so, so the answers of observe and off do not change
+  const enforced = verificationEnforced() ? ({ enforced: true } as const) : {};
   if (candidateNames(name).length === 0) {
-    return { status: "unsupported" };
+    return { status: "unsupported", ...enforced };
   }
   const records = challengeRecords(workspaceId, name);
   if (records.length === 0) {
-    return { status: "unconfigured" };
+    return { status: "unconfigured", ...enforced };
   }
   const state = await claimState(client, workspaceId, name);
   // the record of the name itself is offered when it fits in a DNS name; a very long name gets its ancestors only
   const own = records.find(r => r.scope === normalizeName(name));
   return {
+    ...enforced,
     status: state.status,
     txt: own ? { host: own.host, value: own.value } : undefined,
     ancestors: records.filter(r => r !== own).map(r => ({ scope: r.scope, host: r.host, value: r.value })),
@@ -293,6 +365,142 @@ export async function verificationInfo(
 export type VerifyOutcome = "verified" | "not_found" | "held_by_other_workspace" | "error" | "unsupported";
 
 const HELD = "held by another workspace";
+/** The holder's claim changed between the check of its proof and the write: the check no longer says anything about it. */
+export class HolderChanged extends Error {}
+const LAPSED = "the proof is no longer in DNS: the name was taken over by a workspace that proves it";
+
+/**
+ * Does a verified holder still prove its name? Looks for the exact TXT value it was verified with, at the name it was verified through. `gone` is
+ * the answer "there is no such record, or the value is not there"; a lookup that fails or runs out of time is `unknown` and is NOT a lapse: a DNS
+ * blip must not cost a customer its name.
+ */
+async function holderProof(
+  holder: { verifiedVia: string | null; verifiedValue: string | null },
+  resolver: TxtResolver,
+  deadlineMs = LOOKUP_DEADLINE_MS
+): Promise<"present" | "gone" | "unknown"> {
+  if (!holder.verifiedVia || !holder.verifiedValue) {
+    return "unknown";
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const records = await Promise.race([
+      resolver(challengeHost(holder.verifiedVia)),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(Object.assign(new Error("the DNS lookup timed out"), { code: "ETIMEOUT" })),
+          deadlineMs
+        );
+      }),
+    ]);
+    return records.some(chunks => chunks.join("").trim() === holder.verifiedValue) ? "present" : "gone";
+  } catch (e: any) {
+    return NO_RECORD.has(e?.code) ? "gone" : "unknown";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Drops a verified holder to pending, only while its row still holds the status and the proof that were checked: an admin who granted the holder the
+ * name while its proof was being looked up must not be undone. Throws HolderChanged when it changed.
+ */
+async function demoteHolder(
+  client: Pick<PrismaClient, "domainClaim">,
+  holder: { id: string; verifiedVia: string | null; verifiedValue: string | null }
+): Promise<void> {
+  const demoted = await client.domainClaim.updateMany({
+    where: { id: holder.id, status: "verified", verifiedVia: holder.verifiedVia, verifiedValue: holder.verifiedValue },
+    data: { status: "pending", verifiedAt: null, verifiedVia: null, verifiedValue: null, lastError: LAPSED },
+  });
+  if (demoted.count !== 1) {
+    throw new HolderChanged();
+  }
+}
+
+/** What a save needs to take a name over: the holder as it was checked, and the proof this workspace has just shown in DNS. */
+export type TakeoverPlan = {
+  domain: string;
+  holder: { id: string; verifiedVia: string | null; verifiedValue: string | null };
+  proof: { via: string; value: string };
+};
+
+/**
+ * Decides, OUTSIDE any transaction (it looks in DNS), whether this workspace may take `name` over from a verified holder: it proves the name now, and
+ * the holder's proof is gone. Nothing is written. A grandfathered holder has no proof to lapse, and a lookup that fails is not a lapse: no plan then.
+ * The caller applies the plan with applyTakeover inside the transaction of the save, so a save that fails takes nothing with it.
+ */
+export async function planTakeover(
+  prisma: PrismaClient,
+  workspaceId: string,
+  name: string,
+  opts: { resolver?: TxtResolver; keys?: string[] } = {}
+): Promise<TakeoverPlan | undefined> {
+  const domain = normalizeName(name);
+  if (!verificationEnforced() || candidateNames(domain).length === 0) {
+    return undefined;
+  }
+  const holder = await prisma.domainClaim.findFirst({
+    where: { domain, workspaceId: { not: workspaceId }, status: "verified" },
+  });
+  if (!holder) {
+    return undefined;
+  }
+  const check = await checkOwnership(workspaceId, domain, opts);
+  if (!check.verified) {
+    return undefined;
+  }
+  if ((await holderProof(holder, opts.resolver ?? defaultResolver())) !== "gone") {
+    return undefined;
+  }
+  return {
+    domain,
+    holder: { id: holder.id, verifiedVia: holder.verifiedVia, verifiedValue: holder.verifiedValue },
+    proof: { via: check.via, value: check.value },
+  };
+}
+
+/** Applies a plan inside the caller's transaction: the holder drops to pending and this workspace is recorded as the verified owner. */
+export async function applyTakeover(
+  tx: Pick<PrismaClient, "domainClaim">,
+  workspaceId: string,
+  plan: TakeoverPlan,
+  now = new Date()
+): Promise<void> {
+  await demoteHolder(tx, plan.holder);
+  const verified = {
+    status: "verified",
+    verifiedAt: now,
+    verifiedVia: plan.proof.via,
+    verifiedValue: plan.proof.value,
+    lastCheckedAt: now,
+    lastError: null,
+  };
+  await tx.domainClaim.upsert({
+    where: { workspaceId_domain: { workspaceId, domain: plan.domain } },
+    create: { workspaceId, domain: plan.domain, ...verified },
+    update: verified,
+  });
+}
+
+/** True when a live stream or domain object of this workspace already lists the name: it is saved, not only in an open form. */
+export async function isSavedName(
+  client: Pick<PrismaClient, "configurationObject">,
+  workspaceId: string,
+  name: string
+): Promise<boolean> {
+  const n = normalizeName(name);
+  // compared in code, on both sides: older consoles stored a name in the spelling it was typed in, and a JSON filter compares text as it is
+  const objects = await client.configurationObject.findMany({
+    where: { workspaceId, deleted: false, type: { in: ["stream", "domain"] } },
+    select: { type: true, config: true },
+  });
+  return objects.some(o => {
+    const c = (o.config ?? {}) as { domains?: unknown; name?: unknown };
+    const names = o.type === "stream" ? (Array.isArray(c.domains) ? c.domains : []) : [c.name];
+    return names.some(x => typeof x === "string" && normalizeName(x) === n);
+  });
+}
 
 /**
  * Looks for the proof and records the result. A name already verified or grandfathered for ANOTHER workspace is not taken over
@@ -302,7 +510,9 @@ export async function verifyClaim(
   prisma: PrismaClient,
   workspaceId: string,
   name: string,
-  opts: { resolver?: TxtResolver; keys?: string[]; now?: Date } = {}
+  // takeover: false makes a verified holder keep the name even when its proof is gone. The verify route passes it for a name this workspace has not saved:
+  // the takeover is made by the save of the stream (with it, in one transaction), never by a Verify button on a name that is only in an open form.
+  opts: { resolver?: TxtResolver; keys?: string[]; now?: Date; takeover?: boolean } = {}
 ): Promise<{ outcome: VerifyOutcome; error?: string }> {
   const domain = normalizeName(name);
   if (candidateNames(domain).length === 0) {
@@ -321,9 +531,18 @@ export async function verifyClaim(
   }
   // a workspace that was deleted since no longer holds the name
   await releaseDeletedHolders(prisma, [domain]);
-  const holder = await prisma.domainClaim.findFirst({
+  let holder = await prisma.domainClaim.findFirst({
     where: { domain, workspaceId: { not: workspaceId }, status: { in: ["verified", "grandfathered"] } },
   });
+  // Rule 2 (enforce only): a VERIFIED holder is re-checked first, and loses the name only if the proof it was verified with is gone from DNS.
+  // A grandfathered holder has no stored proof, and a lookup that fails is not a lapse: both keep the name.
+  let lapsed: typeof holder = null;
+  if (holder && verificationEnforced() && holder.status === "verified" && opts.takeover !== false) {
+    if ((await holderProof(holder, opts.resolver ?? defaultResolver())) === "gone") {
+      lapsed = holder;
+      holder = null;
+    }
+  }
   if (holder) {
     await prisma.domainClaim.upsert({
       where,
@@ -340,11 +559,22 @@ export async function verifyClaim(
     lastCheckedAt: now,
     lastError: null,
   };
+  const record = async (client: Pick<PrismaClient, "domainClaim">) => {
+    if (lapsed) {
+      await demoteHolder(client, lapsed);
+    }
+    await client.domainClaim.upsert({ where, create: { workspaceId, domain, ...verified }, update: verified });
+  };
   try {
-    await prisma.domainClaim.upsert({ where, create: { workspaceId, domain, ...verified }, update: verified });
+    // together, so that the name is never without an owner in between and the old holder is not demoted if the new one cannot be recorded
+    if (lapsed) {
+      await prisma.$transaction(tx => record(tx));
+    } else {
+      await record(prisma);
+    }
   } catch (e: any) {
-    // the partial unique index (prisma/domain-claim.sql): another workspace was recorded between the check and the write
-    if (e?.code === "P2002") {
+    // the partial unique index (prisma/domain-claim.sql): another workspace was recorded between the check and the write, or the holder changed
+    if (e?.code === "P2002" || e instanceof HolderChanged) {
       await prisma.domainClaim.upsert({
         where,
         create: { workspaceId, domain, lastCheckedAt: now, lastError: HELD },
@@ -357,18 +587,30 @@ export async function verifyClaim(
   return { outcome: "verified" };
 }
 
+/** At most this many names of one workspace may wait for their proof at once (enforce only): a claim costs the others nothing until it is proven, so it is capped. */
+export const MAX_PENDING_CLAIMS = 50;
+
 const VERIFY_WINDOW_MS = 60_000;
 const VERIFY_MAX_PER_WINDOW = 20;
+// the same checks from one address, across workspaces: a script that signs up many workspaces gets no more than this
+const VERIFY_MAX_PER_IP_WINDOW = 60;
 const verifyAttempts = new Map<string, number[]>();
 
 /** A DNS check per call is cheap but not free: at most 20 a minute per workspace and process. Approximate across replicas. */
-export function allowVerifyAttempt(workspaceId: string, now = Date.now()): boolean {
-  const recent = (verifyAttempts.get(workspaceId) ?? []).filter(t => now - t < VERIFY_WINDOW_MS);
-  if (recent.length >= VERIFY_MAX_PER_WINDOW) {
-    verifyAttempts.set(workspaceId, recent);
+export function allowVerifyAttempt(workspaceId: string, now = Date.now(), ip?: string | null): boolean {
+  const take = (key: string, max: number) => {
+    const recent = (verifyAttempts.get(key) ?? []).filter(t => now - t < VERIFY_WINDOW_MS);
+    verifyAttempts.set(key, recent);
+    return recent.length < max;
+  };
+  const keys: [string, number][] = [[workspaceId, VERIFY_MAX_PER_WINDOW]];
+  if (ip) keys.push([`ip:${ip}`, VERIFY_MAX_PER_IP_WINDOW]);
+  // both limits are checked before either is spent, so a refused call costs nothing
+  if (!keys.every(([key, max]) => take(key, max))) {
     return false;
   }
-  recent.push(now);
-  verifyAttempts.set(workspaceId, recent);
+  for (const [key] of keys) {
+    verifyAttempts.get(key)!.push(now);
+  }
   return true;
 }

@@ -40,6 +40,10 @@ async function keyString(userId: string, role?: string) {
   return `${token.id}:${secret}`;
 }
 
+// every call comes from its own address: the verify route limits the checks of one address, and the tests of this file share a process
+let callNumber = 0;
+const nextAddress = () => `10.${(callNumber >> 16) & 255}.${(callNumber >> 8) & 255}.${callNumber++ & 255}`;
+
 async function call(handler: any, method: string, key: string, opts: { body?: any; query?: any } = {}) {
   const out = { status: 200, body: undefined as any };
   const res: any = {
@@ -67,6 +71,7 @@ async function call(handler: any, method: string, key: string, opts: { body?: an
       body: opts.body,
       cookies: {},
       url: "/",
+      socket: { remoteAddress: nextAddress() },
     },
     res
   );

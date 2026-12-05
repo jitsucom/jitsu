@@ -7,9 +7,24 @@ import { WorkspaceDbModel } from "../../prisma/schema";
 import { Prisma, PrismaClient } from "@prisma/client";
 import { ApiError } from "../shared/errors";
 import { getServerEnv } from "./serverEnv";
-import { recordPendingClaims, verificationActive } from "./domain-verification";
+import {
+  allowVerifyAttempt,
+  applyTakeover,
+  assertPendingLimit,
+  deletedWorkspaces,
+  HolderChanged,
+  normalizeName,
+  planTakeover,
+  recordPendingClaims,
+  type TakeoverPlan,
+  verificationActive,
+  verificationEnforced,
+} from "./domain-verification";
 
-type DomainAvailability = { available: true; usedInWorkspaces?: never } | { available: false; usedInWorkspace: string };
+type DomainAvailability =
+  | { available: true; usedInWorkspaces?: never }
+  // claimStatus: under enforce, what kind of claim holds the name (a verified one can lapse and be taken over, a grandfathered one cannot)
+  | { available: false; usedInWorkspace: string; claimStatus?: "verified" | "grandfathered" };
 
 export const customDomainCnames = getServerEnv().CUSTOM_DOMAIN_CNAMES?.split(",");
 
@@ -22,13 +37,37 @@ export function checkDomain(domain: string): boolean {
 export async function isDomainAvailable(
   domain: string,
   workspace: z.infer<typeof WorkspaceDbModel>,
-  client: Pick<PrismaClient, "$queryRaw"> = db.prisma()
+  client: Pick<PrismaClient, "$queryRaw" | "domainClaim" | "workspace"> = db.prisma()
 ): Promise<DomainAvailability> {
   const workspaceId = workspace.id;
   const siblings = (workspace.featuresEnabled ?? [])
     .filter(f => f.startsWith("sibling="))
     .flatMap(f => f.replace("sibling=", "").split(","));
   siblings.push(workspaceId);
+
+  // JITSU-304 phase 2. Under enforce a name conflicts only with the SAME name held (verified or grandfathered) by another live workspace: a
+  // pending claim holds nothing, and a parent and a child held by different workspaces do not conflict, because each has to be proven on its
+  // own (the TXT record is at the name or at an ancestor, which only the zone's owner can edit). Wildcards are not proven in this version, so a
+  // wildcard name keeps the rule below.
+  if (verificationEnforced() && !domain.trim().startsWith("*")) {
+    const name = normalizeName(domain);
+    const holders = await client.domainClaim.findMany({
+      where: { domain: name, status: { in: ["verified", "grandfathered"] }, workspaceId: { notIn: siblings } },
+      select: { workspaceId: true, status: true },
+    });
+    const gone = await deletedWorkspaces(
+      client as PrismaClient,
+      holders.map(h => h.workspaceId)
+    );
+    const holder = holders.find(h => !gone.has(h.workspaceId));
+    return holder
+      ? {
+          available: false,
+          usedInWorkspace: holder.workspaceId,
+          claimStatus: holder.status as "verified" | "grandfathered",
+        }
+      : { available: true };
+  }
 
   const domainSuffix = domain.replace(/^[*]/, "");
   const fullTextPattern = `%${domainSuffix.toLowerCase()}%`;
@@ -74,6 +113,22 @@ export async function isDomainAvailable(
   }
 }
 
+/**
+ * isDomainAvailable() for the VALIDATION of a save. Under enforce a name held by another workspace's VERIFIED claim is not refused here: it may be taken
+ * over by the write itself (writeClaimingDomains), which decides in its own transaction and refuses it there if the takeover does not hold. A
+ * grandfathered holder, and every holder outside enforce, is refused here as before.
+ */
+export async function isDomainAvailableForSave(
+  domain: string,
+  workspace: z.infer<typeof WorkspaceDbModel>
+): Promise<DomainAvailability> {
+  const first = await isDomainAvailable(domain, workspace);
+  if (!first.available && verificationEnforced() && first.claimStatus === "verified") {
+    return { available: true };
+  }
+  return first;
+}
+
 /** Domains an object of this type claims: stream `domains`, domain `name`. */
 function claimedDomains(type: string, object: any): string[] {
   const names = type === "stream" ? object?.domains : type === "domain" ? [object?.name] : [];
@@ -91,25 +146,69 @@ export async function writeClaimingDomains<T>(
   workspace: z.infer<typeof WorkspaceDbModel>,
   type: string,
   object: unknown,
-  write: (db: Prisma.TransactionClient) => Promise<T>
+  write: (db: Prisma.TransactionClient) => Promise<T>,
+  // takenOver: filled, after the commit, with the names this save took over from another workspace, so the caller can provision them
+  opts: { clientIp?: string | null; takenOver?: string[] } = {}
 ): Promise<T> {
   const domains = claimedDomains(type, object);
   if (domains.length === 0) return write(prisma);
-  return prisma.$transaction(async tx => {
+  // JITSU-304 phase 2: a name held by another workspace's verified claim is taken over by this save if the new workspace proves it in DNS and the holder's
+  // proof is gone. DNS is looked at HERE, before the transaction (it must not run while the global lock is held); the changes are made INSIDE it, so a
+  // save that fails anywhere takes the takeover with it. The attempts count against the workspace and the client address, like the verify route.
+  const plans: TakeoverPlan[] = [];
+  if (verificationEnforced()) {
+    // each hostname once (a stream may list one twice), and the first one that cannot be taken over refuses the save: it would be refused anyway, and
+    // the checks of the others would only use up the allowance of the workspace
+    for (const domain of new Set(domains)) {
+      const availability = await isDomainAvailable(domain, workspace);
+      if (availability.available || availability.claimStatus !== "verified") continue;
+      if (!allowVerifyAttempt(workspace.id, Date.now(), opts.clientIp)) {
+        throw new ApiError("Too many verification attempts, try again in a minute", { status: 429 });
+      }
+      const plan = await planTakeover(prisma, workspace.id, domain);
+      if (!plan) {
+        // no plan can also mean the claim that made the name unavailable is gone since it was read (an admin removed it): then there is nothing to take over
+        // and the save goes on. It is refused only if the name is still held.
+        if (!(await isDomainAvailable(domain, workspace)).available) {
+          throw new ApiError(`Domain ${domain} is already in use by other workspace`);
+        }
+        continue;
+      }
+      plans.push(plan);
+    }
+  }
+  const written = await prisma.$transaction(async tx => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('domain-claim', 0))`;
+    for (const plan of plans) {
+      try {
+        await applyTakeover(tx, workspace.id, plan);
+      } catch (e: any) {
+        // the holder changed since it was checked, or another workspace was recorded as the owner: the name is held after all
+        if (e instanceof HolderChanged || e?.code === "P2002") {
+          throw new ApiError(`Domain ${plan.domain} is already in use by other workspace`);
+        }
+        throw e;
+      }
+    }
     for (const domain of domains) {
       if (!(await isDomainAvailable(domain, workspace, tx)).available) {
         throw new ApiError(`Domain ${domain} is already in use by other workspace`);
       }
     }
-    const written = await write(tx);
+    const result = await write(tx);
     // JITSU-304: remember that this workspace claims the names, to show and later check their proof of ownership.
     // Nothing is withheld because of it while DOMAIN_VERIFICATION is observe, and nothing at all while it is off.
     if (verificationActive()) {
       await recordPendingClaims(tx, workspace.id, domains);
     }
-    return written;
+    // under enforce a workspace may not pile up claims that nobody has proven: past the limit the whole write is undone
+    if (verificationEnforced()) {
+      await assertPendingLimit(tx, workspace.id);
+    }
+    return result;
   });
+  opts.takenOver?.push(...plans.map(p => p.domain));
+  return written;
 }
 
 export async function resolveCname(domain: string): Promise<string | undefined> {
@@ -156,14 +255,15 @@ export async function checkCname(cname?: string): Promise<boolean> {
   return !!(cname && customDomainCnames.includes(cname.toLowerCase()));
 }
 
-export async function checkOrAddToIngress(domain: string): Promise<any> {
+export async function checkOrAddToIngress(domain: string, signal?: AbortSignal): Promise<any> {
   const serverEnv = getServerEnv();
   const ingmgrURLEnv = requireDefined(serverEnv.INGMGR_URL, "env INGMGR_URL is not defined");
   const ingmgrAuthKey = serverEnv.INGMGR_AUTH_KEY ?? "";
   const isHttps = ingmgrURLEnv.startsWith("https://");
-  const options = {
+  const options: any = {
     agent: (isHttps ? httpsAgent : httpAgent)(),
     headers: {},
+    signal,
   };
   if (ingmgrAuthKey) {
     options.headers["Authorization"] = `Bearer ${ingmgrAuthKey}`;

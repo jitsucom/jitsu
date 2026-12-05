@@ -42,6 +42,32 @@ describe("describeVerification", () => {
   });
 });
 
+describe("describeVerification under enforce", () => {
+  // Under enforce the export withholds an unverified name, so the text must not say that traffic is not affected.
+  it("an unverified domain says it is not served until it is verified, and never that traffic is unaffected", () => {
+    for (const status of ["none", "pending"] as const) {
+      const b = describeVerification({ status, txt, enforced: true })!;
+      expect(b).toMatchObject({ tone: "warning", canVerify: true });
+      expect(b.description).toMatch(/not served/i);
+      expect(b.description).not.toMatch(/not affected/i);
+    }
+  });
+
+  it("is the same as before when the server does not say it enforces", () => {
+    expect(describeVerification({ status: "pending", txt })!.description).toMatch(/not affected/i);
+    expect(describeVerification({ status: "pending", txt, enforced: false })!.description).toMatch(/not affected/i);
+  });
+
+  it("does not change the text of a verified or an existing domain", () => {
+    expect(describeVerification({ status: "grandfathered", txt, enforced: true })!.description).toContain(
+      "keeps working"
+    );
+    expect(
+      describeVerification({ status: "verified", txt, enforced: true, verifiedVia: "a.com" })!.description
+    ).toContain("a.com");
+  });
+});
+
 describe("describeVerifyOutcome", () => {
   it("has one clear message and tone per outcome", () => {
     expect(describeVerifyOutcome("verified").kind).toBe("success");

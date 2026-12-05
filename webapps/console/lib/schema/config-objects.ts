@@ -15,7 +15,8 @@ import {
   WorkspaceDomain,
 } from "./index";
 import { assertDefined, createHash, deepCopy, deepMerge, requireDefined } from "juava";
-import { checkDomain, checkOrAddToIngress, isDomainAvailable } from "../server/custom-domains";
+import { checkDomain, checkOrAddToIngress, isDomainAvailableForSave } from "../server/custom-domains";
+import { isServedClaim, verificationEnforced } from "../server/domain-verification";
 import { ZodType, ZodTypeDef } from "zod";
 import { getServerLog } from "../server/log";
 import { getWildcardDomains } from "../../pages/api/[workspaceId]/domain-check";
@@ -256,7 +257,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
           log.atWarn().log(`Domain '${domainToCheck}' is not a valid domain name`);
           throw new ApiError(`Domain ${domainToCheck} is not a valid domain name`);
         }
-        const domainAvailability = await isDomainAvailable(domainToCheck, workspace);
+        const domainAvailability = await isDomainAvailableForSave(domainToCheck, workspace);
         if (!domainAvailability.available) {
           log
             .atWarn()
@@ -275,6 +276,16 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
               );
             continue outer;
           }
+        }
+        // JITSU-304 phase 2: under enforce a name this workspace has not proven (or had grandfathered) gets no ingress entry and no certificate.
+        // A new name has no claim yet when it is saved, so it waits for its proof; the editor provisions it after Verify.
+        if (verificationEnforced() && !(await isServedClaim(db.prisma(), workspaceId, domainToCheck))) {
+          log
+            .atInfo()
+            .log(
+              `Domain ${domainToCheck} of workspace ${workspaceId} is not verified: no ingress entry is made for it`
+            );
+          continue;
         }
         try {
           const ingressStatus = await checkOrAddToIngress(domainToCheck);
@@ -401,7 +412,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       }
       // Same rule as for stream domains: export merges domain objects into every stream,
       // so a name claimed by another workspace would route that workspace's events here
-      const domainAvailability = await isDomainAvailable(domainToCheck, workspace);
+      const domainAvailability = await isDomainAvailableForSave(domainToCheck, workspace);
       if (!domainAvailability.available) {
         log
           .atWarn()
