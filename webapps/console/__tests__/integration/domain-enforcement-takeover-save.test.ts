@@ -356,7 +356,7 @@ describe("a save that takes names over (enforce)", () => {
 });
 
 describe("provisioning after a takeover commits", () => {
-  it("is bounded: a call that never answers is aborted at the deadline, and the names after it are left to domain-check instead of piling up requests", async () => {
+  it("aborts a call that never answers at the deadline and goes on to the next name, one request at a time", async () => {
     const w = await seedWorkspace();
     const [slow, fast] = [`slow-${id()}.example.com`, `fast-${id()}.example.com`];
     for (const n of [slow, fast]) {
@@ -365,11 +365,33 @@ describe("provisioning after a takeover commits", () => {
       });
     }
     ingress.hang.add(slow);
+    let slowWasAbortedBeforeNext = false;
+    ingress.onCall = async d => {
+      if (d === fast) slowWasAbortedBeforeNext = ingress.signals.get(slow)?.aborted === true;
+    };
     const started = Date.now();
-    await provisionTakenOver(prisma(), w.workspace.id, [slow, fast], 100);
+    await provisionTakenOver(prisma(), w.workspace.id, [slow, fast], 100, 5000);
     expect(Date.now() - started).toBeLessThan(3000);
     expect(ingress.signals.get(slow)?.aborted).toBe(true); // the request is cancelled, not only no longer waited for
-    expect(ingress.calls).toEqual([slow]); // no second request while the manager is not answering
+    expect(slowWasAbortedBeforeNext).toBe(true); // never two requests at once
+    expect(ingress.calls).toEqual([slow, fast]); // a name after a timeout is still provisioned
+    expect(ingress.signals.get(fast)?.aborted).toBe(false);
+  });
+
+  it("stops starting requests once the total time of the provisioning is used up, so a save cannot wait N times the deadline", async () => {
+    const w = await seedWorkspace();
+    const names = [1, 2, 3, 4].map(i => `cap${i}-${id()}.example.com`);
+    for (const n of names) {
+      await prisma().domainClaim.create({
+        data: { workspaceId: w.workspace.id, domain: n, status: "verified", verifiedAt: new Date() },
+      });
+      ingress.hang.add(n);
+    }
+    const started = Date.now();
+    await provisionTakenOver(prisma(), w.workspace.id, names, 100, 250);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(ingress.calls.length).toBeLessThan(4);
+    expect(ingress.calls.length).toBeGreaterThanOrEqual(2);
   });
 
   it("asks for the entry of a name only while this workspace still holds a served claim on it", async () => {

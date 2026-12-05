@@ -31,9 +31,21 @@ export async function provisionTakenOver(
   prisma: PrismaClient,
   workspaceId: string,
   domains: string[],
-  deadlineMs = PROVISION_DEADLINE_MS
+  deadlineMs = PROVISION_DEADLINE_MS,
+  totalMs = PROVISION_TOTAL_MS
 ): Promise<void> {
+  const started = Date.now();
   for (const domain of domains) {
+    // the whole provisioning is bounded too, so a save cannot wait N times the deadline; the names it did not reach are left to domain-check
+    const remaining = totalMs - (Date.now() - started);
+    if (remaining <= 0) {
+      log
+        .atWarn()
+        .log(
+          `Provisioning of taken over domains stopped after ${totalMs} ms, ${domain} and the rest are left to domain-check`
+        );
+      return;
+    }
     try {
       // the claim may have been revoked since the save committed (an admin, or a takeover by another workspace): enforce would refuse the entry then
       if (verificationEnforced() && !(await isServedClaim(prisma, workspaceId, domain))) {
@@ -46,19 +58,15 @@ export async function provisionTakenOver(
         timer = setTimeout(() => {
           controller.abort(); // cancel the request itself, not only the wait for it
           resolve("timeout");
-        }, deadlineMs);
+        }, Math.min(deadlineMs, remaining));
       });
       const status = await Promise.race([checkOrAddToIngress(domain, controller.signal), deadline]).finally(() =>
         clearTimeout(timer)
       );
       if (status === "timeout") {
-        // the manager is not answering: no further request is started for the names after this one, they are left to domain-check
-        log
-          .atWarn()
-          .log(
-            `Provisioning of taken over domain ${domain} did not finish in ${deadlineMs} ms, the rest is left to domain-check`
-          );
-        return;
+        // the request was aborted above, so the next name starts only when this one is no longer outstanding: one request at a time
+        log.atWarn().log(`Provisioning of taken over domain ${domain} did not finish in time, left to domain-check`);
+        continue;
       }
       log.atInfo().log(`Ingress status for taken over domain ${domain}: ${JSON.stringify(status)}`);
     } catch (e) {
@@ -69,6 +77,8 @@ export async function provisionTakenOver(
 
 /** How long a save waits for the ingress entry of one name it took over, after it has committed: the save is already done, the rest is left to domain-check. */
 const PROVISION_DEADLINE_MS = 10_000;
+/** The most a save waits in all for the ingress entries of the names it took over. */
+const PROVISION_TOTAL_MS = 30_000;
 
 /** The address of the connection of a request (never a caller-chosen X-Forwarded-For), for the limit of the checks a save may trigger; none for MCP. */
 const clientIpOf = (req?: NextApiRequest) => (req ? authClientIp(req) : undefined);

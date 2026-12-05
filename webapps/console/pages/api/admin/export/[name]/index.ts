@@ -909,6 +909,9 @@ async function exportStreamsWithDestinations(writer: Writer) {
     }
   }
   const writtenAs = new Map<string, Set<string>>(); // workspace id -> the served names exactly as they are stored
+  // The decision about the aliases and the names that are exported must come from the SAME read of the streams: a stream edited between two reads could
+  // otherwise leave a name with no exact entry at all. So the names of a stream are taken from this read, and only a stream created after it uses its own row.
+  const streamNames = new Map<string, string[]>(); // stream id -> its served names as they were read here
   if (served) {
     const add = (workspaceId: string, name: string) => {
       if (!writtenAs.has(workspaceId)) writtenAs.set(workspaceId, new Set());
@@ -917,12 +920,12 @@ async function exportStreamsWithDestinations(writer: Writer) {
     for (const [workspaceId, names] of domainsMap) names.forEach(n => add(workspaceId, n));
     const streamRows = await db.prisma().configurationObject.findMany({
       where: { deleted: false, type: "stream", workspace: { deleted: false } },
-      select: { workspaceId: true, config: true },
+      select: { id: true, workspaceId: true, config: true },
     });
     for (const row of streamRows) {
-      for (const d of StreamConfig.parse(row.config).domains ?? []) {
-        if (isServed(row.workspaceId, d)) add(row.workspaceId, d);
-      }
+      const names = (StreamConfig.parse(row.config).domains ?? []).filter(d => isServed(row.workspaceId, d));
+      streamNames.set(row.id, names);
+      names.forEach(d => add(row.workspaceId, d));
     }
   }
   const withAlias = (workspaceId: string, names: string[]) =>
@@ -1027,7 +1030,8 @@ async function exportStreamsWithDestinations(writer: Writer) {
                 ...new Set(
                   withAlias(obj.workspace.id, [
                     ...(domainsMap.get(obj.workspace.id) ?? []),
-                    ...(streamConfig.domains ?? []).filter(d => isServed(obj.workspace.id, d)),
+                    ...(streamNames.get(obj.id) ??
+                      (streamConfig.domains ?? []).filter(d => isServed(obj.workspace.id, d))),
                   ])
                 ),
               ],
