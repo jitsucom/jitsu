@@ -1,6 +1,7 @@
 import { db } from "./db";
 import { getServerLog } from "./log";
-import { createHash, hash, randomId } from "juava";
+import { hash, randomId } from "juava";
+import { hashPassword } from "./password";
 import { pickSlug, pickWorkspaceName } from "../shared/name-utils";
 import { getServerEnv } from "./serverEnv";
 
@@ -101,7 +102,7 @@ export async function seedUserAndWorkspace(): Promise<void> {
         admin: true,
         password: {
           create: {
-            hash: createHash(password),
+            hash: await hashPassword(password),
             changeAtNextLogin: true,
           },
         },
