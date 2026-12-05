@@ -878,24 +878,10 @@ async function exportFunctions(writer: Writer) {
   writer.write("]");
 }
 
-/** The longest the streams export may hold its snapshot open (only under enforce, see exportStreamsWithDestinations). */
+/** The longest the streams export may hold its snapshot open (only under enforce, see the end of exportStreamsWithDestinations). */
 const STREAMS_SNAPSHOT_TIMEOUT_MS = 5 * 60 * 1000;
 
 async function exportStreamsWithDestinations(writer: Writer) {
-  if (!verificationEnforced()) {
-    return exportStreams(writer, db.prisma());
-  }
-  // JITSU-304: the aliases of a name are decided from one read of the streams and the streams are exported from another. Both reads run on ONE snapshot of the
-  // database, or a stream edited or soft-deleted in between could take the exact entry of a name with it while the alias stays suppressed. Only the two reads of
-  // the streams use the transaction; it holds one connection and one snapshot for the length of the export, and only while the mode is enforce.
-  return db.prisma().$transaction(tx => exportStreams(writer, tx), {
-    isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
-    timeout: STREAMS_SNAPSHOT_TIMEOUT_MS,
-    maxWait: 10_000,
-  });
-}
-
-async function exportStreams(writer: Writer, streamsDb: Pick<Prisma.TransactionClient, "configurationObject">) {
   const workspacesWithClasses = await functionsClassByWorkspace();
   const functionsClassFunc = (workspace: { id: string; featuresEnabled?: string[] | null }) =>
     extractFunctionsClasses(workspace.featuresEnabled ?? [])[0] ||
@@ -929,22 +915,6 @@ async function exportStreams(writer: Writer, streamsDb: Pick<Prisma.TransactionC
   // The decision about the aliases and the names that are exported must come from the SAME read of the streams: a stream edited between two reads could
   // otherwise leave a name with no exact entry at all. So the names of a stream are taken from this read, and only a stream created after it uses its own row.
   const streamNames = new Map<string, string[]>(); // stream id -> its served names as they were read here
-  if (served) {
-    const add = (workspaceId: string, name: string) => {
-      if (!writtenAs.has(workspaceId)) writtenAs.set(workspaceId, new Set());
-      writtenAs.get(workspaceId)!.add(name);
-    };
-    for (const [workspaceId, names] of domainsMap) names.forEach(n => add(workspaceId, n));
-    const streamRows = await streamsDb.configurationObject.findMany({
-      where: { deleted: false, type: "stream", workspace: { deleted: false } },
-      select: { id: true, workspaceId: true, config: true },
-    });
-    for (const row of streamRows) {
-      const names = (StreamConfig.parse(row.config).domains ?? []).filter(d => isServed(row.workspaceId, d));
-      streamNames.set(row.id, names);
-      names.forEach(d => add(row.workspaceId, d));
-    }
-  }
   const withAlias = (workspaceId: string, names: string[]) =>
     !served
       ? names
@@ -1006,142 +976,182 @@ async function exportStreams(writer: Writer, streamsDb: Pick<Prisma.TransactionC
   );
   const observabilityExports = await getEnabledObservabilityExports();
 
-  writer.write("[");
-  let lastId: string | undefined = undefined;
-  let needComma = false;
-  while (true) {
-    const objects: StreamRow[] = await streamsDb.configurationObject.findMany({
-      where: { deleted: false, type: "stream", workspace: { deleted: false } },
-      include: { toLinks: { include: { to: true } }, workspace: true },
-      take: batchSize,
-      cursor: lastId ? { id: lastId } : undefined,
-      orderBy: { id: "asc" },
-    });
-    if (objects.length == 0) {
-      break;
+  // Everything above has been read. What follows is the only part that reads the streams. Under enforce it runs in one repeatable-read transaction, so the
+  // decision about the aliases and the export of the streams see the same snapshot (a stream edited or soft-deleted in between could otherwise take the exact
+  // entry of a name with it while the alias stays suppressed). NOTHING ELSE may be read while the transaction is open: it holds a connection, and a second
+  // read needs another one, which a pool of one (or a pool used up by concurrent exports) would never give. Outside enforce there is no transaction.
+  const streamPhase = async (streamsDb: Pick<Prisma.TransactionClient, "configurationObject">) => {
+    if (served) {
+      const add = (workspaceId: string, name: string) => {
+        if (!writtenAs.has(workspaceId)) writtenAs.set(workspaceId, new Set());
+        writtenAs.get(workspaceId)!.add(name);
+      };
+      for (const [workspaceId, names] of domainsMap) names.forEach(n => add(workspaceId, n));
+      const streamRows = await streamsDb.configurationObject.findMany({
+        where: { deleted: false, type: "stream", workspace: { deleted: false } },
+        select: { id: true, workspaceId: true, config: true },
+      });
+      for (const row of streamRows) {
+        const names = (StreamConfig.parse(row.config).domains ?? []).filter(d => isServed(row.workspaceId, d));
+        streamNames.set(row.id, names);
+        names.forEach(d => add(row.workspaceId, d));
+      }
     }
-    getLog().atDebug().log(`Got batch of ${objects.length} objects for streams-with-destinations export`);
-    lastId = objects[objects.length - 1].id;
-    for (const obj of objects) {
-      let payload: string | undefined;
-      try {
-        const streamConfig = StreamConfig.parse(obj.config);
-        const throttlePercent =
-          workspacesWithClasses.get(obj.workspace.id)?.status !== "active"
-            ? getNumericOption("throttle", obj.workspace)
-            : undefined;
-        const shardNumber = streamConfig.shard || getNumericOption("shard", obj.workspace);
-        const classicKeys = classicKeysMap[obj.id] || ({} as ClassicKeys);
-        payload = JSON.stringify({
-          __debug: {
-            workspace: { id: obj.workspace.id, name: obj.workspace.slug },
-          },
-          id: obj.id,
-          stream: {
-            ...omit(obj, "type", "workspaceId", "config", "toLinks", "deleted", "createdAt", "updatedAt", "workspace"),
-            ...{
-              ...omit(streamConfig, "shard"),
-              publicKeys: [classicKeys.publicKeys ?? [], streamConfig.publicKeys ?? []].flat(),
-              privateKeys: [classicKeys.privateKeys ?? [], streamConfig.privateKeys ?? []].flat(),
-              domains: [
-                ...new Set(
-                  withAlias(obj.workspace.id, [
-                    ...(domainsMap.get(obj.workspace.id) ?? []),
-                    ...(streamNames.get(obj.id) ??
-                      (streamConfig.domains ?? []).filter(d => isServed(obj.workspace.id, d))),
-                  ])
-                ),
-              ],
+    writer.write("[");
+    let lastId: string | undefined = undefined;
+    let needComma = false;
+    while (true) {
+      const objects: StreamRow[] = await streamsDb.configurationObject.findMany({
+        where: { deleted: false, type: "stream", workspace: { deleted: false } },
+        include: { toLinks: { include: { to: true } }, workspace: true },
+        take: batchSize,
+        cursor: lastId ? { id: lastId } : undefined,
+        orderBy: { id: "asc" },
+      });
+      if (objects.length == 0) {
+        break;
+      }
+      getLog().atDebug().log(`Got batch of ${objects.length} objects for streams-with-destinations export`);
+      lastId = objects[objects.length - 1].id;
+      for (const obj of objects) {
+        let payload: string | undefined;
+        try {
+          const streamConfig = StreamConfig.parse(obj.config);
+          const throttlePercent =
+            workspacesWithClasses.get(obj.workspace.id)?.status !== "active"
+              ? getNumericOption("throttle", obj.workspace)
+              : undefined;
+          const shardNumber = streamConfig.shard || getNumericOption("shard", obj.workspace);
+          const classicKeys = classicKeysMap[obj.id] || ({} as ClassicKeys);
+          payload = JSON.stringify({
+            __debug: {
+              workspace: { id: obj.workspace.id, name: obj.workspace.slug },
             },
-            workspaceId: obj.workspace.id,
-          },
-          backupEnabled:
-            isEEAvailable() && isBackupEnabled(obj.workspace.featuresEnabled, dataRetentionMap.get(obj.workspace.id)),
-          throttle: throttlePercent,
-          shard: shardNumber,
-          // opt-in per workspace (Settings → Capture HTTP headers): ingest stores
-          // request headers in event context.headers (AI agent / bot detection)
-          captureHeaders: (obj.workspace.featuresEnabled || []).includes("captureHeaders"),
-          // Explicit compatibility exception for clients relying on S2S slug routing.
-          s2sSlugAuth: (obj.workspace.featuresEnabled || []).includes("s2s-slug-auth"),
-          // Live Events observability export (JITSU-138): ingest fans function
-          // events out to the workspace's otlp topic when enabled
-          otlpExportEnabled: observabilityExports.has(obj.workspace.id),
-          destinations: [
-            ...obj.toLinks
-              .filter(l => !l.deleted && l.type === "push" && !l.to.deleted)
-              .flatMap(l => {
-                // per-link guard: one corrupt link must drop only itself, not
-                // the whole stream row (ingest routes events by stream — a
-                // missing stream row would reject the site's traffic)
-                try {
-                  const toConfig = ObjectConfig.parse(l.to.config);
-                  return [{ l, toConfig, data: parseLinkData(toConfig.destinationType, l.data) }];
-                } catch (e) {
-                  logExportEntityError("streams-with-destinations", l.id, e);
-                  return [];
-                }
-              })
-              .filter(({ data }) => !data.disabled)
-              .map(({ l, toConfig, data }) => ({
-                id: l.to.id,
-                connectionId: l.id,
-                destinationType: toConfig.destinationType,
-                name: toConfig.name,
-                credentials: omit(toConfig, "destinationType", "type", "name"),
-                options: {
-                  ...data,
-                  functionsServer: selectFunctionsServer(
-                    functionsServers,
-                    obj.workspace.id,
-                    l.id,
-                    functionsClassFunc(obj.workspace)
+            id: obj.id,
+            stream: {
+              ...omit(
+                obj,
+                "type",
+                "workspaceId",
+                "config",
+                "toLinks",
+                "deleted",
+                "createdAt",
+                "updatedAt",
+                "workspace"
+              ),
+              ...{
+                ...omit(streamConfig, "shard"),
+                publicKeys: [classicKeys.publicKeys ?? [], streamConfig.publicKeys ?? []].flat(),
+                privateKeys: [classicKeys.privateKeys ?? [], streamConfig.privateKeys ?? []].flat(),
+                domains: [
+                  ...new Set(
+                    withAlias(obj.workspace.id, [
+                      ...(domainsMap.get(obj.workspace.id) ?? []),
+                      ...(streamNames.get(obj.id) ??
+                        (streamConfig.domains ?? []).filter(d => isServed(obj.workspace.id, d))),
+                    ])
                   ),
-                },
-              })),
-            ...(pbMap.get(obj.workspace.id) ?? []).map(pb => {
-              const connectionOptions = PbConnectionOptions.parse(pb.connectionOptions);
-              return {
-                id: pb.id,
-                connectionId: pb.id,
-                destinationType: "profiles",
-                name: "profiles",
-                credentials: {
-                  ...asRecord(pb.intermediateStorageCredentials),
-                  profileWindowDays: connectionOptions.profileWindow,
-                  profileBuilderId: pb.id,
-                  eventsCollectionName: `profiles-raw-${obj.workspace.id}-${pb.id}`,
-                  traitsCollectionName: `profiles-traits-${obj.workspace.id}-${pb.id}`,
-                },
-                options: {
-                  functionsEnv: connectionOptions.variables,
-                  functions: connectionOptions.functions,
-                },
-              };
-            }),
-          ],
-        });
-      } catch (e) {
-        // Only entity materialization/serialization is guarded: one malformed row
-        // must not take down the whole export. Writes happen OUTSIDE the try so a
-        // failing stream aborts the export instead of silently scanning on.
-        logExportEntityError("streams-with-destinations", obj.id, e);
-        continue;
+                ],
+              },
+              workspaceId: obj.workspace.id,
+            },
+            backupEnabled:
+              isEEAvailable() && isBackupEnabled(obj.workspace.featuresEnabled, dataRetentionMap.get(obj.workspace.id)),
+            throttle: throttlePercent,
+            shard: shardNumber,
+            // opt-in per workspace (Settings → Capture HTTP headers): ingest stores
+            // request headers in event context.headers (AI agent / bot detection)
+            captureHeaders: (obj.workspace.featuresEnabled || []).includes("captureHeaders"),
+            // Explicit compatibility exception for clients relying on S2S slug routing.
+            s2sSlugAuth: (obj.workspace.featuresEnabled || []).includes("s2s-slug-auth"),
+            // Live Events observability export (JITSU-138): ingest fans function
+            // events out to the workspace's otlp topic when enabled
+            otlpExportEnabled: observabilityExports.has(obj.workspace.id),
+            destinations: [
+              ...obj.toLinks
+                .filter(l => !l.deleted && l.type === "push" && !l.to.deleted)
+                .flatMap(l => {
+                  // per-link guard: one corrupt link must drop only itself, not
+                  // the whole stream row (ingest routes events by stream — a
+                  // missing stream row would reject the site's traffic)
+                  try {
+                    const toConfig = ObjectConfig.parse(l.to.config);
+                    return [{ l, toConfig, data: parseLinkData(toConfig.destinationType, l.data) }];
+                  } catch (e) {
+                    logExportEntityError("streams-with-destinations", l.id, e);
+                    return [];
+                  }
+                })
+                .filter(({ data }) => !data.disabled)
+                .map(({ l, toConfig, data }) => ({
+                  id: l.to.id,
+                  connectionId: l.id,
+                  destinationType: toConfig.destinationType,
+                  name: toConfig.name,
+                  credentials: omit(toConfig, "destinationType", "type", "name"),
+                  options: {
+                    ...data,
+                    functionsServer: selectFunctionsServer(
+                      functionsServers,
+                      obj.workspace.id,
+                      l.id,
+                      functionsClassFunc(obj.workspace)
+                    ),
+                  },
+                })),
+              ...(pbMap.get(obj.workspace.id) ?? []).map(pb => {
+                const connectionOptions = PbConnectionOptions.parse(pb.connectionOptions);
+                return {
+                  id: pb.id,
+                  connectionId: pb.id,
+                  destinationType: "profiles",
+                  name: "profiles",
+                  credentials: {
+                    ...asRecord(pb.intermediateStorageCredentials),
+                    profileWindowDays: connectionOptions.profileWindow,
+                    profileBuilderId: pb.id,
+                    eventsCollectionName: `profiles-raw-${obj.workspace.id}-${pb.id}`,
+                    traitsCollectionName: `profiles-traits-${obj.workspace.id}-${pb.id}`,
+                  },
+                  options: {
+                    functionsEnv: connectionOptions.variables,
+                    functions: connectionOptions.functions,
+                  },
+                };
+              }),
+            ],
+          });
+        } catch (e) {
+          // Only entity materialization/serialization is guarded: one malformed row
+          // must not take down the whole export. Writes happen OUTSIDE the try so a
+          // failing stream aborts the export instead of silently scanning on.
+          logExportEntityError("streams-with-destinations", obj.id, e);
+          continue;
+        }
+        if (payload === undefined) {
+          continue;
+        }
+        if (needComma) {
+          writer.write(",");
+        }
+        writer.write(payload);
+        needComma = true;
       }
-      if (payload === undefined) {
-        continue;
+      if (objects.length < batchSize) {
+        break;
       }
-      if (needComma) {
-        writer.write(",");
-      }
-      writer.write(payload);
-      needComma = true;
     }
-    if (objects.length < batchSize) {
-      break;
-    }
+    writer.write("]");
+  };
+  if (!served) {
+    return streamPhase(db.prisma());
   }
-  writer.write("]");
+  return db.prisma().$transaction(tx => streamPhase(tx), {
+    isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+    timeout: STREAMS_SNAPSHOT_TIMEOUT_MS,
+    maxWait: 10_000,
+  });
 }
 
 async function exportWorkspacesLastModified(): Promise<Date | undefined> {

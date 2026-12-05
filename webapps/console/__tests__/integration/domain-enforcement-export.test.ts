@@ -113,6 +113,27 @@ describe("streams-with-destinations under DOMAIN_VERIFICATION=enforce", () => {
     }
   );
 
+  // The export holds a transaction for its snapshot. Anything else it reads while the transaction is open needs a SECOND connection, and with a pool of one
+  // (connection_limit=1) or a pool that concurrent exports have used up, the export would wait for itself and fail: ingest could not refresh its routing.
+  it("exports with a pool of ONE connection: nothing else is read while the snapshot is open", async () => {
+    enforce();
+    const n = name("pool");
+    const { workspace, stream } = await workspaceWith([n]);
+    await claim(workspace.id, n, "verified");
+    const { PrismaClient } = await import("@prisma/client");
+    const { getApplicationDatabaseUrl, db } = await import("../../lib/server/db");
+    const limited = new PrismaClient({
+      datasources: { db: { url: `${getApplicationDatabaseUrl()}&connection_limit=1&pool_timeout=3` } },
+    });
+    const spy = vi.spyOn(db, "prisma").mockReturnValue(limited as any);
+    try {
+      expect(await exported(stream.id)).toEqual([n]);
+    } finally {
+      spy.mockRestore();
+      await limited.$disconnect();
+    }
+  });
+
   it("carries the verified and the grandfathered names, from the stream and from domain objects, and withholds the rest", async () => {
     enforce();
     const [verified, grandfathered, pending, noRow, objVerified, objPending] = ["v", "g", "p", "n", "ov", "op"].map(l =>
