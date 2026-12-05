@@ -37,8 +37,8 @@ export async function provisionTakenOver(
   const started = Date.now();
   for (const domain of domains) {
     // the whole provisioning is bounded too, so a save cannot wait N times the deadline; the names it did not reach are left to domain-check
-    const remaining = totalMs - (Date.now() - started);
-    if (remaining <= 0) {
+    const remainingAt = () => totalMs - (Date.now() - started);
+    if (remainingAt() <= 0) {
       log
         .atWarn()
         .log(
@@ -51,6 +51,16 @@ export async function provisionTakenOver(
       if (verificationEnforced() && !(await isServedClaim(prisma, workspaceId, domain))) {
         log.atInfo().log(`Not provisioning ${domain}: workspace ${workspaceId} no longer holds a served claim on it`);
         continue;
+      }
+      // the lookup above is part of the budget: the time left is measured after it, not before
+      const remaining = remainingAt();
+      if (remaining <= 0) {
+        log
+          .atWarn()
+          .log(
+            `Provisioning of taken over domains stopped after ${totalMs} ms, ${domain} and the rest are left to domain-check`
+          );
+        return;
       }
       const controller = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;

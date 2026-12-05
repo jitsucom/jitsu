@@ -394,6 +394,24 @@ describe("provisioning after a takeover commits", () => {
     expect(ingress.calls.length).toBeGreaterThanOrEqual(2);
   });
 
+  it("counts the time of the claim lookup in the budget: no request is started once the lookup has used it up", async () => {
+    enforce();
+    const w = await seedWorkspace();
+    const n = `late-${id()}.example.com`;
+    await prisma().domainClaim.create({
+      data: { workspaceId: w.workspace.id, domain: n, status: "verified", verifiedAt: new Date() },
+    });
+    const original = prisma().domainClaim.findUnique.bind(prisma().domainClaim);
+    const spy = vi
+      .spyOn(prisma().domainClaim, "findUnique")
+      .mockImplementation(((args: any) => new Promise(r => setTimeout(r, 300)).then(() => original(args))) as any);
+    const started = Date.now();
+    await provisionTakenOver(prisma(), w.workspace.id, [n], 10_000, 200);
+    spy.mockRestore();
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(ingress.calls).toEqual([]);
+  });
+
   it("asks for the entry of a name only while this workspace still holds a served claim on it", async () => {
     enforce();
     const w = await seedWorkspace();

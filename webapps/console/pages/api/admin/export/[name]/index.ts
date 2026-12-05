@@ -878,7 +878,24 @@ async function exportFunctions(writer: Writer) {
   writer.write("]");
 }
 
+/** The longest the streams export may hold its snapshot open (only under enforce, see exportStreamsWithDestinations). */
+const STREAMS_SNAPSHOT_TIMEOUT_MS = 5 * 60 * 1000;
+
 async function exportStreamsWithDestinations(writer: Writer) {
+  if (!verificationEnforced()) {
+    return exportStreams(writer, db.prisma());
+  }
+  // JITSU-304: the aliases of a name are decided from one read of the streams and the streams are exported from another. Both reads run on ONE snapshot of the
+  // database, or a stream edited or soft-deleted in between could take the exact entry of a name with it while the alias stays suppressed. Only the two reads of
+  // the streams use the transaction; it holds one connection and one snapshot for the length of the export, and only while the mode is enforce.
+  return db.prisma().$transaction(tx => exportStreams(writer, tx), {
+    isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+    timeout: STREAMS_SNAPSHOT_TIMEOUT_MS,
+    maxWait: 10_000,
+  });
+}
+
+async function exportStreams(writer: Writer, streamsDb: Pick<Prisma.TransactionClient, "configurationObject">) {
   const workspacesWithClasses = await functionsClassByWorkspace();
   const functionsClassFunc = (workspace: { id: string; featuresEnabled?: string[] | null }) =>
     extractFunctionsClasses(workspace.featuresEnabled ?? [])[0] ||
@@ -918,7 +935,7 @@ async function exportStreamsWithDestinations(writer: Writer) {
       writtenAs.get(workspaceId)!.add(name);
     };
     for (const [workspaceId, names] of domainsMap) names.forEach(n => add(workspaceId, n));
-    const streamRows = await db.prisma().configurationObject.findMany({
+    const streamRows = await streamsDb.configurationObject.findMany({
       where: { deleted: false, type: "stream", workspace: { deleted: false } },
       select: { id: true, workspaceId: true, config: true },
     });
@@ -993,7 +1010,7 @@ async function exportStreamsWithDestinations(writer: Writer) {
   let lastId: string | undefined = undefined;
   let needComma = false;
   while (true) {
-    const objects: StreamRow[] = await db.prisma().configurationObject.findMany({
+    const objects: StreamRow[] = await streamsDb.configurationObject.findMany({
       where: { deleted: false, type: "stream", workspace: { deleted: false } },
       include: { toLinks: { include: { to: true } }, workspace: true },
       take: batchSize,

@@ -69,43 +69,49 @@ describe("streams-with-destinations under DOMAIN_VERIFICATION=enforce", () => {
     expect(await exported(canonicalStream.id)).toEqual([n]);
   });
 
-  // The alias is decided from the streams as they were read for the export, and those same rows are what is exported. If the decision came from one read and the
-  // output from another, a stream edited in between could leave a name with no exact entry at all.
-  it("decides the alias and exports the names from the same read of the streams", async () => {
-    enforce();
-    const n = name("snap");
-    const legacy = n.replace("snap", "SNAP");
-    const { workspace, stream: legacyStream } = await workspaceWith([legacy]);
-    const other = await prisma().configurationObject.create({
-      data: { workspaceId: workspace.id, type: "stream", config: { name: "other", domains: [n] } },
-    });
-    await claim(workspace.id, n, "verified");
-    // the other stream drops the canonical name right after the streams were read to decide the aliases
-    const original = prisma().configurationObject.findMany.bind(prisma().configurationObject);
-    const spy = vi.spyOn(prisma().configurationObject, "findMany").mockImplementation(((args: any) => {
-      const result = original(args);
-      if (args?.where?.type === "stream" && args?.select) {
-        return result.then(async rows => {
-          await prisma().configurationObject.update({
-            where: { id: other.id },
-            data: { config: { name: "other", domains: [] } },
+  // The aliases are decided from the streams as they were read, and the same snapshot is what is exported. A stream that another request edits or soft-deletes
+  // between the two reads must not take the exact entry of a name with it while its alias stays suppressed: lowercase requests would have no route at all.
+  it.each([
+    ["edited", (id: string) => ({ where: { id }, data: { config: { name: "other", domains: [] } } })],
+    ["soft-deleted", (id: string) => ({ where: { id }, data: { deleted: true } })],
+  ])(
+    "exports a consistent set of names when the other stream is %s between the reads of the streams",
+    async (_label, change) => {
+      enforce();
+      const n = name("snap");
+      const legacy = n.replace("snap", "SNAP");
+      const { workspace, stream: legacyStream } = await workspaceWith([legacy]);
+      const other = await prisma().configurationObject.create({
+        data: { workspaceId: workspace.id, type: "stream", config: { name: "other", domains: [n] } },
+      });
+      await claim(workspace.id, n, "verified");
+      // the first query after the streams were read for the aliases (the classic mappings) is the point where the other stream changes
+      const original = prisma().configurationObject.findMany.bind(prisma().configurationObject);
+      let changed = false;
+      const spy = vi.spyOn(prisma().configurationObject, "findMany").mockImplementation(((args: any) => {
+        const result = original(args);
+        if (!changed && args?.where?.type === "misc") {
+          changed = true;
+          return result.then(async rows => {
+            await prisma().configurationObject.update(change(other.id) as any);
+            return rows;
           });
-          return rows;
-        });
-      }
-      return result;
-    }) as any);
-    const chunks: string[] = [];
-    await getExport("streams-with-destinations").data({ write: s => void chunks.push(s) });
-    spy.mockRestore();
-    const rows: any[] = JSON.parse(chunks.join(""));
-    const names = rows
-      .filter(r => [legacyStream.id, other.id].includes(r.id))
-      .flatMap(r => r.stream.domains as string[]);
-    // whatever the streams listed when they were read, the canonical name has an exact entry somewhere in the export of this workspace
-    expect(names).toContain(n);
-    expect(names).toContain(legacy);
-  });
+        }
+        return result;
+      }) as any);
+      const chunks: string[] = [];
+      await getExport("streams-with-destinations").data({ write: s => void chunks.push(s) });
+      spy.mockRestore();
+      expect(changed).toBe(true);
+      const rows: any[] = JSON.parse(chunks.join(""));
+      const names = rows
+        .filter(r => [legacyStream.id, other.id].includes(r.id))
+        .flatMap(r => r.stream.domains as string[]);
+      // the canonical name is either exported exactly or the legacy spelling carries it as an alias: never neither
+      expect(names).toContain(n);
+      expect(names).toContain(legacy);
+    }
+  );
 
   it("carries the verified and the grandfathered names, from the stream and from domain objects, and withholds the rest", async () => {
     enforce();
