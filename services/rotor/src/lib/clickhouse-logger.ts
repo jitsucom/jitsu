@@ -15,10 +15,11 @@ const serverEnv = getServerEnv();
 /**
  * Timestamps are sent as UTC strings rather than epoch milliseconds: ClickHouse
  * 26.x parses bare integers in DateTime/DateTime64 columns as Unix seconds, so a
- * millisecond value lands in year 9999.
+ * millisecond value lands in year 9999. The trailing "Z" is kept on purpose —
+ * without it the value is read in the server's timezone and shifts the row.
  */
 function clickhouseTimestamp(): string {
-  return new Date().toISOString().replace("T", " ").replace("Z", "");
+  return new Date().toISOString();
 }
 
 export function createClickhouseLogger(): EventsStore {

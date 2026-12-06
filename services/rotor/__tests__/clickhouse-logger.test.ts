@@ -39,8 +39,8 @@ vi.mock("../src/serverEnv", () => ({
   resetServerEnvCache: () => {},
 }));
 
-// YYYY-MM-DD HH:MM:SS.sss, UTC
-const TIMESTAMP = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/;
+// UTC ISO string with millisecond precision, e.g. 2026-12-06T12:34:56.789Z
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 async function flushPendingInserts(store: ReturnType<typeof createClickhouseLogger>) {
   await vi.advanceTimersByTimeAsync(5000);
@@ -66,7 +66,7 @@ describe("createClickhouseLogger", () => {
     expect(ch.inserts).toHaveLength(1);
     expect(ch.inserts[0].table).toBe("events_log");
     const [timestamp, ...rest] = ch.inserts[0].rows[0];
-    expect(timestamp).toBe("2026-12-06 12:34:56.789");
+    expect(timestamp).toBe("2026-12-06T12:34:56.789Z");
     expect(timestamp).toMatch(TIMESTAMP);
     expect(rest).toEqual(["connection-id", "function", "info", { message: "hello" }]);
   });
@@ -79,7 +79,7 @@ describe("createClickhouseLogger", () => {
     expect(ch.inserts).toHaveLength(1);
     expect(ch.inserts[0].table).toBe("dead_letter");
     const [timestamp, ...rest] = ch.inserts[0].rows[0];
-    expect(timestamp).toBe("2026-12-06 12:34:56.789");
+    expect(timestamp).toBe("2026-12-06T12:34:56.789Z");
     expect(timestamp).toMatch(TIMESTAMP);
     expect(rest).toEqual(["workspace-id", "connection-id", "type", { payload: 1 }, { reason: "failed" }]);
   });
