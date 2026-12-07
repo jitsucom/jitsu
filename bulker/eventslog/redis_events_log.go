@@ -8,6 +8,7 @@ import (
 	"github.com/jitsucom/bulker/jitsubase/appbase"
 	"github.com/jitsucom/bulker/jitsubase/jsoniter"
 	"github.com/jitsucom/bulker/jitsubase/safego"
+	"github.com/jitsucom/bulker/jitsubase/utils"
 	"regexp"
 	"strings"
 	"sync"
@@ -36,7 +37,7 @@ func (r *RedisEventsLog) Id() string {
 
 func NewRedisEventsLog(redisUrl, redisTLSCA string, maxLogSize int) (EventsLogService, error) {
 	base := appbase.NewServiceBase(redisEventsLogServiceName)
-	base.Debugf("Creating RedisEventsLog with redisURL: %s", redisUrl)
+	base.Debugf("Creating RedisEventsLog with redisURL: %s", utils.RedactedURL(redisUrl))
 	redisPool := newPool(redisUrl, redisTLSCA)
 	r := RedisEventsLog{
 		Service:               base,

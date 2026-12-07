@@ -36,7 +36,7 @@ type RedisConfigurationSource struct {
 
 func NewRedisConfigurationSource(appconfig *Config) (*RedisConfigurationSource, error) {
 	base := appbase.NewServiceBase(redisConfigurationSourceServiceName)
-	base.Debugf("Creating RedisConfigurationSource with redisURL: %s", appconfig.ConfigSource)
+	base.Debugf("Creating RedisConfigurationSource with redisURL: %s", utils.RedactedURL(appconfig.ConfigSource))
 	redisDbStr := redisDatabaseNumberRegexp.FindStringSubmatch(appconfig.ConfigSource)
 	redisDbNumber := 0
 	if len(redisDbStr) == 2 {

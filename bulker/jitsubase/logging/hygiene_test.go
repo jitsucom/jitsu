@@ -42,6 +42,8 @@ var deniedNames = map[string]bool{
 	"streamconfig": true, "creds": true, "credentials": true, "password": true, "passwd": true, "secret": true,
 	"secretkey": true, "token": true, "accesstoken": true, "refreshtoken": true, "apikey": true, "privatekey": true,
 	"authorization": true, "authtoken": true, "sasl": true,
+	// a connection URL can carry a password or a token: redis://:password@host. What a log may say about one is utils.RedactedURL(url).
+	"configsource": true, "redisurl": true, "dburl": true, "databaseurl": true, "connectionstring": true, "dsn": true,
 }
 
 // where a call deliberately names one of the above, with the reason. `verb` is the format verb the argument must have:
@@ -50,9 +52,10 @@ var deniedNames = map[string]bool{
 type allowance struct{ reason, verb string }
 
 var allowed = map[string]allowance{
-	"jitsubase/utils/objects.go:cfg":       {"%T prints the type of the value, not the value", "T"},
-	"operator/operator.go:tscConfig":       {"pod topology spread constraints: scheduling settings, no credentials", ""},
-	"operator/operator.go:resourcesConfig": {"pod resource requests and limits: no credentials", ""},
+	"jitsubase/utils/objects.go:cfg":                                                {"%T prints the type of the value, not the value", "T"},
+	"operator/operator.go:tscConfig":                                                {"pod topology spread constraints: scheduling settings, no credentials", ""},
+	"operator/operator.go:resourcesConfig":                                          {"pod resource requests and limits: no credentials", ""},
+	"bulkerlib/implementations/sql/testcontainers/pg_container.go:connectionString": {"a throwaway test container: its password is the constant \"test\"", ""},
 }
 
 func isAllowed(rel string, f finding) bool {
@@ -91,7 +94,7 @@ func formatVerbs(format string) []string {
 // isDeniedName: the exact names above, and any name that ends in config or cfg (connectionConfig, serviceCfg, rawConfig)
 func isDeniedName(name string) bool {
 	lower := strings.ToLower(name)
-	return deniedNames[lower] || strings.HasSuffix(lower, "config") || strings.HasSuffix(lower, "cfg")
+	return deniedNames[lower] || strings.HasSuffix(lower, "config") || strings.HasSuffix(lower, "cfg") || strings.HasSuffix(lower, "redisurl")
 }
 
 type finding struct {
@@ -111,8 +114,11 @@ func inspectArgs(e ast.Expr, names *[]string) {
 		// the value is the last name: `cfg.Port` is a port, `r.cfg` is a configuration
 		*names = append(*names, v.Sel.Name)
 	case *ast.CallExpr:
-		if id, ok := v.Fun.(*ast.Ident); ok && (id.Name == "len" || id.Name == "cap") {
-			return // a size cannot leak the value
+		if id, ok := v.Fun.(*ast.Ident); ok && (id.Name == "len" || id.Name == "cap" || id.Name == "RedactedURL") {
+			return // a size cannot leak the value, and RedactedURL keeps only where a URL points
+		}
+		if sel, ok := v.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "RedactedURL" {
+			return // utils.RedactedURL(url): the host and the path, no user info, no query
 		}
 		if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
 			if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "maps" && sel.Sel.Name == "Keys" {
@@ -237,6 +243,12 @@ func TestCheckerFindsAConfigInALogCall(t *testing.T) {
 		{`func f(){ log.Infof("x %v", []any{cfg}) }`, "cfg"},
 		{`func f(){ log.Infof("x %v", map[string]any{"c": cfg}) }`, "cfg"},
 		{`func f(){ log.Infof("x %v", struct{ C any }{C: cfg}) }`, "cfg"},
+		// a connection URL can carry a password: redis://:password@host (found 7 Dec 2026 in three "Creating ... with redisURL" debug lines)
+		{`func f(){ base.Debugf("Creating X with redisURL: %s", redisURL) }`, "redisURL"},
+		{`func f(){ base.Debugf("Creating X: %s", config.RedisURL) }`, "RedisURL"},
+		{`func f(){ base.Debugf("Creating X: %s", appconfig.ConfigSource) }`, "ConfigSource"},
+		{`func f(){ base.Debugf("Creating X: %s", redisUrl) }`, "redisUrl"},
+		{`func f(){ base.Debugf("Creating X: %s", utils.RedactedURL(redisURL), password) }`, "password"},
 		// Go prints the keys of a map along with its values (review of 7 Dec 2026)
 		{`func f(){ log.Infof("%v", map[string]bool{token: true}) }`, "token"},
 		{`func f(){ log.Infof("%v", map[any]string{cfg: "x"}) }`, "cfg"},
@@ -272,6 +284,9 @@ func TestCheckerLeavesAloneWhatCannotLeak(t *testing.T) {
 		`func f(){ log.Infof("%s %v", utils.MapNVL(destinationConfig, "id", ""), utils.MapNVL(destinationConfig, "destinationType", "")) }`,
 		`func f(){ log.Infof("keys: %v", slices.Sorted(maps.Keys(cfg))) }`,
 		`func f(){ log.Infof("name %s", id) }`,
+		// what a log may say about a connection URL: where it points
+		`func f(){ base.Debugf("Creating X with redisURL: %s", utils.RedactedURL(redisURL)) }`,
+		`func f(){ base.Debugf("Creating X: %s", RedactedURL(appconfig.ConfigSource)) }`,
 		// the label of a struct literal is a field name, not a value
 		`func f(){ log.Infof("x %v", struct{ Password string }{Password: "x"}) }`,
 		`func f(){ log.Infof("x %v", map[string]string{"password": "x"}) }`,
