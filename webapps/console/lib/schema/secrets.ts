@@ -50,12 +50,21 @@ export function getDestinationTargetKeys(destinationType: string): string[] {
  * the specs in use carry `format: uri` or `hostname` (read-only query of the connectors in use on 7 Dec 2026: `format` is only ever `date` or `date-time`).
  * What a spec can say is that a field CANNOT move the connection:
  * - `secret`: `airbyte_secret`, handled as a secret
- * - `harmless`: a date or date-time, an `enum` or `const` (a closed list), or anything that is not a string (number, boolean)
+ * - `harmless`: a date or date-time, an `enum` or `const` (a closed list) whose values are not hosts, or anything that is not a string (number, boolean)
+ * - `selector`: a closed list whose values are hosts or URLs. It cannot point at an attacker's host, but it chooses between hosts, and each gets the saved
+ *   credentials (Airbyte's Qonto connector: its host or a Stoplight mock). A changed choice is a target
  * - `container`: an object, looked into field by field
  * - `free`: any other string (and a list of strings): free text that may be a host, a URL or a domain
  */
-export type FieldKind = "secret" | "harmless" | "container" | "free";
-export type ServiceFieldKinds = Map<string, FieldKind>;
+export type FieldKind = "secret" | "harmless" | "selector" | "container" | "free";
+
+/**
+ * The kinds of the fields of a connector spec by path (`credentials.<path>`), and their `default`s. The editor adds the default of a field to the submission of
+ * a stored config that omits it, which is not a change of the field (an omitted field has no value to differ from).
+ */
+export class ServiceFieldKinds extends Map<string, FieldKind> {
+  readonly defaults = new Map<string, unknown>();
+}
 
 // A free-form string that is on this list is an identifier or a setting that cannot move the connection, so a changed one does not make the user enter the
 // secrets again. Reviewed against the 378 fields of the connector specs in use on 7 Dec 2026 (200 of them free-form strings). A name that is NOT here
@@ -91,6 +100,8 @@ const HARMLESS_FIELD_NAMES = new Set([
   "start_date",
   "end_date",
   "start_datetime",
+  "replication_start_date",
+  "begin_time",
   "timezone",
   "project_timezone",
   "server_time_zone",
@@ -118,7 +129,14 @@ const HARMLESS_FIELD_NAMES = new Set([
   "custom_reports",
 ]);
 
-const KIND_RANK: Record<FieldKind, number> = { free: 3, container: 2, secret: 1, harmless: 0 };
+const KIND_RANK: Record<FieldKind, number> = { selector: 4, free: 3, container: 2, secret: 1, harmless: 0 };
+
+/** A value that names a host or an address: a URL with a scheme, or a host name with a top level domain and an optional port and path. "1.2" and "v3.1.4" are not. */
+const HOST_LIKE = /^[a-z][a-z0-9+.-]*:\/\/|^([a-z0-9-]+\.)+[a-z]{2,}(:\d+)?(\/.*)?$/i;
+
+/** A closed list is harmless, unless one of its values is a host: then the choice decides where the credentials are sent. */
+const closedListKind = (values: unknown[]): FieldKind =>
+  values.some(v => typeof v === "string" && HOST_LIKE.test(v.trim())) ? "selector" : "harmless";
 
 function kindOfSpecField(schema: any): FieldKind {
   if (schema.airbyte_secret === true) {
@@ -129,13 +147,19 @@ function kindOfSpecField(schema: any): FieldKind {
     return "container";
   }
   if ("const" in schema || Array.isArray(schema.enum)) {
-    return "harmless";
+    return closedListKind([
+      ...(Array.isArray(schema.enum) ? schema.enum : []),
+      ...("const" in schema ? [schema.const] : []),
+    ]);
   }
   const types: string[] = Array.isArray(schema.type) ? schema.type : schema.type ? [schema.type] : [];
   if (types.includes("array")) {
     const items = schema.items;
     if (isPlainObject(items) && ("const" in items || Array.isArray(items.enum))) {
-      return "harmless";
+      return closedListKind([
+        ...(Array.isArray(items.enum) ? items.enum : []),
+        ...("const" in items ? [items.const] : []),
+      ]);
     }
     return isPlainObject(items) && items.type === "object" ? "container" : "free";
   }
@@ -159,7 +183,7 @@ export function fieldKindsFromSpec(specs: any): ServiceFieldKinds | undefined {
   if (!isPlainObject(properties)) {
     return undefined;
   }
-  const kinds: ServiceFieldKinds = new Map();
+  const kinds = new ServiceFieldKinds();
   const set = (path: string, kind: FieldKind) => {
     const known = kinds.get(path);
     if (known === undefined || KIND_RANK[kind] > KIND_RANK[known]) {
@@ -172,7 +196,16 @@ export function fieldKindsFromSpec(specs: any): ServiceFieldKinds | undefined {
         continue;
       }
       const path = `${basePath}.${key}`;
-      set(path, kindOfSpecField(schema));
+      const kind = kindOfSpecField(schema);
+      set(path, kind);
+      if (
+        (schema as any).default !== undefined &&
+        kind !== "container" &&
+        kind !== "secret" &&
+        !kinds.defaults.has(path)
+      ) {
+        kinds.defaults.set(path, (schema as any).default);
+      }
       for (const option of [...((schema as any).oneOf ?? []), ...((schema as any).anyOf ?? [])]) {
         if (isPlainObject(option?.properties)) {
           walk(option.properties, path);
@@ -388,6 +421,8 @@ const isValueList = (v: any) => Array.isArray(v) && v.every(item => item === nul
 
 type TargetMatcher = {
   isTarget: (key: string, path: (string | number)[]) => boolean;
+  /** the value is the default of the spec for this field: for a field that is omitted in the other object it is not a change */
+  isSpecDefault?: (key: string, path: (string | number)[], value: unknown) => boolean;
   /** a target is compared as one value (a list of hosts, a parameters object), not looked into */
   isOneValue: (value: any) => boolean;
 };
@@ -410,8 +445,16 @@ const specMatcher = (kinds: ServiceFieldKinds): TargetMatcher => ({
     if (kind === undefined) {
       return nameMatcher.isTarget(key, path);
     }
+    // a choice between hosts is a target by what it is, whatever its name
+    if (kind === "selector") {
+      return true;
+    }
     // TLS material says how to trust the target, not where it is (as in the name rule)
     return kind === "free" && !TLS_KEY.test(key) && !HARMLESS_FIELD_NAMES.has(key.toLowerCase());
+  },
+  isSpecDefault: (key, path, value) => {
+    const fallback = kinds.defaults.get(specPath([...path, key]));
+    return fallback !== undefined && isEqual(fallback, value);
   },
   isOneValue: isValueList,
 });
@@ -495,6 +538,10 @@ function findChangedTargets(node: any, original: any, path: (string | number)[],
     const before = get(original, currentPath);
     // an empty optional target is the same as an omitted one (S3 `endpoint: ""` is the default AWS endpoint)
     if (isEmptyValue(value) && isEmptyValue(before)) {
+      return [];
+    }
+    // the editor fills in the default of a connector field that the stored config omits
+    if (before === undefined && matcher.isSpecDefault?.(key, path, value)) {
       return [];
     }
     return isEqual(value, before) ? [] : [currentPath.join(".")];
@@ -617,6 +664,9 @@ function targetFieldsBetween(updated: any, original: any, path: (string | number
     }
     const before = get(original, currentPath);
     if (isEmptyValue(value) && isEmptyValue(before)) {
+      return [];
+    }
+    if (before === undefined && matcher.isSpecDefault?.(key, path, value)) {
       return [];
     }
     return isEqual(value, before) ? [] : [currentPath.join(".")];

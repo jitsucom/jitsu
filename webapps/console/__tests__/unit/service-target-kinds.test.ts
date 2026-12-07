@@ -81,7 +81,7 @@ describe("fieldKindsFromSpec", () => {
       "credentials.store_front": "free",
       "credentials.shop": "free",
       "credentials.hosts": "free", // a list of plain strings
-      "credentials.host_choice": "harmless", // a closed list
+      "credentials.host_choice": "selector", // a closed list, but of hosts: the choice decides where the credentials go
       "credentials.security_protocol": "harmless",
       "credentials.start_date": "harmless",
       "credentials.updated_since": "harmless",
@@ -145,11 +145,123 @@ describe("changedConnectionTargets with the kinds of a spec", () => {
       { start_date: "2025-01-01" },
       { updated_since: "2025-01-01T00:00:00Z" },
       { security_protocol: "SSL" }, // "security" contains "uri"
-      { host_choice: "us.example.com" }, // a host-like name, but a closed list
       { port: 6543 },
       { use_ssl: true },
     ]) {
       expect(changedConnectionTargets(submit(change), stored, kinds), JSON.stringify(change)).toEqual([]);
+    }
+  });
+
+  // A closed list cannot point at an attacker's host, but it can choose between hosts, and each of them gets the saved credentials. Airbyte's Qonto connector
+  // has an `endpoint` enum with its production host and a Stoplight mock; the old name rule asked for the key again when it changed (review of 7 Dec 2026).
+  it("treats a choice between hosts as a target, and a closed list of anything else as harmless", () => {
+    const k = fieldKindsFromSpec(
+      spec({
+        endpoint: { type: "string", enum: ["https://thirdparty.qonto.com", "https://stoplight.io/mocks/qonto/api"] },
+        region: { type: "string", enum: ["eu1.example.com", "us1.example.com"] },
+        base: { type: "string", enum: ["api.example.com:8443"] },
+        versions: { type: "string", enum: ["1.2", "2.0", "v3.1.4"] },
+        protocol: { type: "string", enum: ["PLAINTEXT", "SSL", "SASL_SSL"] },
+        format: { type: "string", enum: ["json", "csv", "a.b"] },
+        mode: { type: "string", const: "fast" },
+        hosts: { type: "array", items: { type: "string", enum: ["a.example.com", "b.example.com"] } },
+        flags: { type: "array", items: { type: "string", enum: ["x", "y"] } },
+        api_key: { type: "string", airbyte_secret: true },
+      })
+    )!;
+    for (const field of ["endpoint", "region", "base", "hosts"]) {
+      expect(k.get(`credentials.${field}`), field).toBe("selector");
+    }
+    for (const field of ["versions", "protocol", "format", "mode", "flags"]) {
+      expect(k.get(`credentials.${field}`), field).toBe("harmless");
+    }
+    const stored = {
+      package: "airbyte/source-qonto",
+      version: "1",
+      credentials: { endpoint: "https://thirdparty.qonto.com", api_key: "real-key" },
+    };
+    const moved = {
+      ...stored,
+      credentials: { endpoint: "https://stoplight.io/mocks/qonto/api", api_key: MASKED_SECRET },
+    };
+    expect(changedConnectionTargets(moved, stored, k)).toEqual(["credentials.endpoint"]);
+    // the same value is not a change
+    expect(
+      changedConnectionTargets({ ...stored, credentials: { ...stored.credentials, api_key: MASKED_SECRET } }, stored, k)
+    ).toEqual([]);
+  });
+
+  // A stored config omits a field the connector gives a default, and the editor adds that default to the submission of any edit (a rename): the value did not
+  // change, so it must not ask for the secrets again (review of 7 Dec 2026, Pipedrive).
+  it("does not treat the default of the spec, filled in for an omitted field, as a change", () => {
+    const k = fieldKindsFromSpec(
+      spec({
+        shop_domain: { type: "string", default: "shop.default.com" },
+        replication_start_date: { type: "string", default: "2017-01-25 00:00:00Z" },
+        retries: { type: "integer", default: 3 },
+        api_key: { type: "string", airbyte_secret: true },
+      })
+    )!;
+    const stored = service({ api_key: "real-key" });
+    const submitted = (credentials: Record<string, any>) => ({
+      ...stored,
+      name: "renamed",
+      credentials: { api_key: MASKED_SECRET, ...credentials },
+    });
+    // the default, added by the editor to a stored config that omits it
+    expect(changedConnectionTargets(submitted({ shop_domain: "shop.default.com" }), stored, k)).toEqual([]);
+    expect(
+      changedTargetFieldsBetween(
+        { ...stored, credentials: { api_key: "real-key", shop_domain: "shop.default.com" } },
+        stored,
+        k
+      )
+    ).toEqual([]);
+    // another value is a change, and so is a stored value that differs from the default
+    expect(changedConnectionTargets(submitted({ shop_domain: "attacker.example" }), stored, k)).toEqual([
+      "credentials.shop_domain",
+    ]);
+    const storedWithValue = service({ api_key: "real-key", shop_domain: "shop.customer.com" });
+    expect(
+      changedConnectionTargets(
+        { ...storedWithValue, credentials: { api_key: MASKED_SECRET, shop_domain: "shop.default.com" } },
+        storedWithValue,
+        k
+      )
+    ).toEqual(["credentials.shop_domain"]);
+    // a default is for an OMITTED field: an empty string stored on purpose is not the default
+    const storedEmpty = service({ api_key: "real-key", shop_domain: "" });
+    expect(
+      changedConnectionTargets(
+        { ...storedEmpty, credentials: { api_key: MASKED_SECRET, shop_domain: "shop.default.com" } },
+        storedEmpty,
+        k
+      )
+    ).toEqual(["credentials.shop_domain"]);
+  });
+
+  it("does not treat a date as a target by its name, so changing one does not ask for the secrets again", () => {
+    const k = fieldKindsFromSpec(
+      spec({
+        replication_start_date: { type: "string" },
+        begin_time: { type: "string" },
+        api_key: { type: "string", airbyte_secret: true },
+      })
+    )!;
+    const stored = service({
+      replication_start_date: "2020-01-01",
+      begin_time: "2020-01-01T00:00:00",
+      api_key: "real-key",
+    });
+    for (const change of [{ replication_start_date: "2021-01-01" }, { begin_time: "2021-01-01T00:00:00" }]) {
+      expect(
+        changedConnectionTargets(
+          { ...stored, credentials: { ...stored.credentials, ...change, api_key: MASKED_SECRET } },
+          stored,
+          k
+        ),
+        JSON.stringify(change)
+      ).toEqual([]);
     }
   });
 
