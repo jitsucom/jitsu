@@ -3,6 +3,7 @@ package utils
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"testing"
@@ -26,6 +27,7 @@ func TestRedactedURLKeepsOnlyWhereItPoints(t *testing.T) {
 		"redis://cache.internal/namespace/1": "redis://cache.internal/1",
 		"valkeys://h:1/2":                    "valkeys://h:1/2",
 		"redis://h/ns/":                      "redis://h",
+		"redis://h:6379/15":                  "redis://h:6379/15",
 		"redis:///:s3cr3t@host/1":            "redis:///1",
 		"redis://host/:s3cr3t@x/1":           "redis://host/1",
 	} {
@@ -39,7 +41,8 @@ func TestRedactedURLKeepsOnlyWhereItPoints(t *testing.T) {
 func TestRedactedURLSaysNothingAboutWhatItCannotParse(t *testing.T) {
 	for _, in := range []string{"host:6379", "://s3cr3t@x", "redis://:s3cr3t@[::1", "%zz s3cr3t", "", "s3cr3t:password@x", "s3cr3t", "jdbc:s3cr3t",
 		// credentials that sit in the PATH, with an empty host or with a host (review of 7 Dec 2026): the path is printed, so it must not carry any
-		"redis:////s3cr3t", "redis:///s3cr3t", "redis://host/s3cr3t", "valkey://host/s3cr3t/x"} {
+		"redis:////s3cr3t", "redis:///s3cr3t", "redis://host/s3cr3t", "valkey://host/s3cr3t/x",
+	} {
 		got := RedactedURL(in)
 		if strings.Contains(got, "s3cr3t") || strings.Contains(got, "@") {
 			t.Errorf("RedactedURL(%q) = %q: part of the input came back", in, got)
@@ -72,16 +75,41 @@ func TestErrorWithoutURLDropsTheURLAndKeepsTheReason(t *testing.T) {
 			t.Errorf("%s: expected the fixed phrase: %v", name, got)
 		}
 	}
-	// an error of a request that was made (not of parsing its URL) keeps its reason: a refused connection holds no credential
-	refused := &url.Error{Op: "Get", URL: "https://:s3cr3t@host/x", Err: errors.New("connection refused")}
-	if got := ErrorWithoutURL(refused); got == nil || strings.Contains(got.Error(), "s3cr3t") || !strings.Contains(got.Error(), "connection refused") {
+	// What may pass is decided by what an error IS, not by what it says: a typed network failure (refused, timed out, no such host) holds no credential. An
+	// error of a request that was made keeps its operation and that reason, and loses its URL.
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	if got := ErrorWithoutURL(&url.Error{Op: "Get", URL: "https://:s3cr3t@host/x", Err: refused}); got == nil || strings.Contains(got.Error(), "s3cr3t") || !strings.Contains(got.Error(), "connection refused") {
 		t.Errorf("a failed request keeps its reason and loses its URL: %v", got)
+	}
+	if got := ErrorWithoutURL(refused); got != error(refused) {
+		t.Errorf("a typed network error is returned as it is: %v", got)
 	}
 	if ErrorWithoutURL(nil) != nil {
 		t.Errorf("no error stays no error")
 	}
-	plain := errors.New("connection refused")
-	if ErrorWithoutURL(plain) != plain {
-		t.Errorf("an error that is not a url error is returned as it is")
+	// anything else is unknown: a reply of the server can quote the arguments it was sent (unknown command 'AUTH', with args beginning with: '<password>'),
+	// and redigo quotes a URL it calls opaque. They become a fixed phrase, whatever they say.
+	for name, err := range map[string]error{
+		"a reply of the server":  errors.New("ERR unknown command 'AUTH', with args beginning with: 's3cr3t'"),
+		"an opaque URL":          errors.New("invalid redis URL, url is opaque: redis:s3cr3t"),
+		"an error nobody listed": fmt.Errorf("something new: %s", "s3cr3t"),
+	} {
+		got := ErrorWithoutURL(err)
+		if got == nil || strings.Contains(got.Error(), "s3cr3t") || !strings.Contains(got.Error(), "details withheld") {
+			t.Errorf("%s: expected the fixed phrase: %v", name, got)
+		}
+	}
+}
+
+// redigo runs Atoi on the database: digits that do not fit an int are rejected by it ("invalid database: <the path>"), and a regex that only checks "digits"
+// would print an all-digit credential pasted into the path (review of 7 Dec 2026).
+func TestRedactedURLWithholdsADatabaseThatDoesNotFitAnInt(t *testing.T) {
+	for _, in := range []string{"redis:///1234567890123456789012345", "redis://host/99999999999999999999999", "rediss://h:1/18446744073709551616"} {
+		if got := RedactedURL(in); got != urlWithheld {
+			t.Errorf("RedactedURL(%q) = %q, want it withheld", in, got)
+		}
+	}
+	if got := RedactedURL("redis://h:1/2147483647"); got != "redis://h:1/2147483647" {
+		t.Errorf("the largest database that fits is shown, got %q", got)
 	}
 }

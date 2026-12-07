@@ -1,6 +1,8 @@
 package pg
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -40,6 +42,27 @@ func TestPoolConfigErrorDoesNotRepeatTheConnectionString(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), "POOL-CERT-SECRET") || strings.Contains(err.Error(), "cannot parse the connection string") {
 			t.Errorf("the credential came back, or a file error was called a parse failure: %v", err)
+		}
+	})
+	// A file that can be read but holds no certificate: pgx says "unable to add CA to cert pool", which is not a file error and is not a parse failure either.
+	// The category is what the operator needs: check the mounted certificate (review of 7 Dec 2026).
+	t.Run("a root certificate file that is not a certificate", func(t *testing.T) {
+		bad := filepath.Join(t.TempDir(), "ca.pem")
+		if err := os.WriteFile(bad, []byte("this is not a PEM certificate"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PGSSLROOTCERT", bad)
+		_, err := poolConfig("postgres://user:POOL-PEM-SECRET@db.internal/jitsu?sslmode=verify-full")
+		if err == nil {
+			t.Fatalf("expected the certificate to be rejected")
+		}
+		for _, want := range []string{"TLS", "certificate", "db.internal"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the error should say %q: %v", want, err)
+			}
+		}
+		if strings.Contains(err.Error(), "POOL-PEM-SECRET") || strings.Contains(err.Error(), "cannot parse the connection string") {
+			t.Errorf("the credential came back, or a TLS failure was called a parse failure: %v", err)
 		}
 	})
 	// where it points stays visible, so the operator knows which database it was about

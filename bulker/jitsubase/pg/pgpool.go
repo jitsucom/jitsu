@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -57,6 +58,11 @@ func poolConfig(url string, opts ...PoolOption) (*pgxpool.Config, error) {
 		var pathErr *fs.PathError
 		if errors.As(err, &pathErr) {
 			return nil, fmt.Errorf("Unable to create postgres connection pool: cannot read a file named by the connection string %s: %s %s: %v\n", utils.RedactedURL(url), pathErr.Op, pathErr.Path, pathErr.Err)
+		}
+		// A certificate file that exists and does not load (invalid PEM, a key that does not match): pgx reports it as a TLS configuration failure, and the
+		// category is what the operator needs, to replace what is mounted. The text itself is not repeated.
+		if strings.Contains(err.Error(), "failed to configure TLS") {
+			return nil, fmt.Errorf("Unable to create postgres connection pool: cannot configure TLS from the connection string %s (check the certificate files it names)\n", utils.RedactedURL(url))
 		}
 		return nil, fmt.Errorf("Unable to create postgres connection pool: cannot parse the connection string %s (details withheld)\n", utils.RedactedURL(url))
 	}

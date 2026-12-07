@@ -1,10 +1,14 @@
 package utils
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -36,6 +40,10 @@ func RedactedURL(raw string) string {
 		match := redisDatabaseSuffix.FindStringSubmatch(path)
 		switch {
 		case match != nil && match[1] != "":
+			// redigo runs Atoi on it and rejects what does not fit an int (invalid database: <the path>)
+			if _, err := strconv.Atoi(match[1]); err != nil {
+				return urlWithheld
+			}
 			path = "/" + match[1]
 		case match != nil || path == "":
 			path = ""
@@ -48,14 +56,22 @@ func RedactedURL(raw string) string {
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: path}).String()
 }
 
-// the validation errors that redigo returns as plain text, before it opens a connection: they quote the part of the URL it rejected
-var redisURLValidation = []string{"invalid database: ", "invalid redis URL scheme: "}
+// networkFailure reports an error that is a failure of the network or of the TLS handshake, decided by what it IS: a refused or timed out connection, a name that
+// does not resolve, a certificate that does not verify. None of them quotes anything that was sent.
+func networkFailure(err error) bool {
+	var netErr net.Error
+	var verify *tls.CertificateVerificationError
+	var unknownAuthority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	return errors.As(err, &netErr) || errors.As(err, &verify) || errors.As(err, &unknownAuthority) || errors.As(err, &hostname) || errors.As(err, &invalid)
+}
 
-// ErrorWithoutURL returns the error without the part of a URL that its text quotes. net/url puts the whole URL and the rejected part into its error (`parse
-// "redis://:password@host:x": invalid port ":x" after host`), and redigo quotes the path or the scheme it rejected (`invalid database: <path>`), so whoever logs
-// them repeats a password that was typed in the wrong place. A failure to PARSE a URL, or one of those validation errors, becomes a fixed phrase. An error of a
-// request that was made (a *url.Error of a refused connection) keeps its operation and reason and loses its URL. Anything else (also nil) is returned as it is:
-// a refused connection or a reply of the server holds no credential.
+// ErrorWithoutURL returns what an error of dialling a URL may say. The default is to say nothing: only a typed network failure (refused, timed out, no such host,
+// a certificate that does not verify) passes as it is, and an error of a request that was made keeps its operation and that reason and loses its URL. Anything else
+// becomes a fixed phrase, because it can quote what was sent: net/url quotes the URL and the rejected port (`parse "redis://:password@host:x": invalid port ":x"`),
+// redigo quotes the path, the scheme or the whole input of a URL it rejects (`invalid database: <path>`, `url is opaque: <input>`), and a Redis without AUTH answers
+// `unknown command 'AUTH', with args beginning with: '<password>'`. Which text an error has is not a safe way to tell them apart; what it is, is.
 func ErrorWithoutURL(err error) error {
 	if err == nil {
 		return nil
@@ -65,12 +81,13 @@ func ErrorWithoutURL(err error) error {
 		if urlErr.Op == "parse" {
 			return errors.New("cannot parse the URL (details withheld)")
 		}
-		return fmt.Errorf("%s: %w", urlErr.Op, urlErr.Err)
-	}
-	for _, validation := range redisURLValidation {
-		if strings.Contains(err.Error(), validation) {
-			return errors.New("the URL is not valid (details withheld)")
+		if networkFailure(urlErr.Err) {
+			return fmt.Errorf("%s: %w", urlErr.Op, urlErr.Err)
 		}
+		return errors.New("the request failed (details withheld)")
 	}
-	return err
+	if networkFailure(err) {
+		return err
+	}
+	return errors.New("the connection failed or the URL is not valid (details withheld)")
 }

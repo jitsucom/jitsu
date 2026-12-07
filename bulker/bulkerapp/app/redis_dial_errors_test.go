@@ -1,6 +1,7 @@
 package app
 
 import (
+	"net"
 	"strings"
 	"testing"
 
@@ -13,11 +14,13 @@ import (
 // place came back in the error that a startup prints in its panic. If redigo changes the wording, these turn red instead of leaking quietly.
 func TestRedisDialErrorsDoNotRepeatTheURL(t *testing.T) {
 	for name, tc := range map[string]struct{ url, secret string }{
-		"a credential in the path":   {"redis:///:DIAL-PATH-SECRET@cache.internal", "DIAL-PATH-SECRET"},
-		"a credential as the port":   {"redis://host:DIAL-PORT-SECRET/1", "DIAL-PORT-SECRET"},
-		"a credential as the scheme": {"dial-scheme-secret://host/1", "dial-scheme-secret"},
-		"a secret as the database":   {"redis://host/DIAL-DB-SECRET", "DIAL-DB-SECRET"},
-		"a password and a bad port":  {"redis://:DIAL-INFO-SECRET@127.0.0.1:notaport/1", "DIAL-INFO-SECRET"},
+		"a credential in the path":    {"redis:///:DIAL-PATH-SECRET@cache.internal", "DIAL-PATH-SECRET"},
+		"a credential as the port":    {"redis://host:DIAL-PORT-SECRET/1", "DIAL-PORT-SECRET"},
+		"a credential as the scheme":  {"dial-scheme-secret://host/1", "dial-scheme-secret"},
+		"a secret as the database":    {"redis://host/DIAL-DB-SECRET", "DIAL-DB-SECRET"},
+		"a password and a bad port":   {"redis://:DIAL-INFO-SECRET@127.0.0.1:notaport/1", "DIAL-INFO-SECRET"},
+		"an opaque URL":               {"redis:DIAL-OPAQUE-SECRET", "DIAL-OPAQUE-SECRET"},
+		"a database that is too long": {"redis://host/99999999999999999999DIAL-LONG0", "DIAL-LONG0"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := redis.DialURL(tc.url)
@@ -41,5 +44,39 @@ func TestRedisDialErrorsDoNotRepeatTheURL(t *testing.T) {
 	got := utils.ErrorWithoutURL(err)
 	if got == nil || strings.Contains(got.Error(), "DIAL-NET-SECRET") || !strings.Contains(got.Error(), "refused") {
 		t.Errorf("a refused connection should stay readable and hold no credential: %v", got)
+	}
+}
+
+// A Redis without AUTH configured answers the command with an error that quotes the arguments it was sent, and redigo returns that reply as the error of the
+// dial (review of 7 Dec 2026). A fake server stands in for it.
+func TestARedisReplyThatQuotesThePasswordIsNotRepeated(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				buf := make([]byte, 4096)
+				if _, err := conn.Read(buf); err == nil {
+					_, _ = conn.Write([]byte("-ERR unknown command 'AUTH', with args beginning with: 'DIAL-AUTH-SECRET'\r\n"))
+				}
+			}()
+		}
+	}()
+
+	_, err = redis.DialURL("redis://:DIAL-AUTH-SECRET@" + listener.Addr().String() + "/0")
+	if err == nil || !strings.Contains(err.Error(), "DIAL-AUTH-SECRET") {
+		t.Fatalf("the fake server should make redigo return its reply with the password, got %v", err)
+	}
+	got := utils.ErrorWithoutURL(err)
+	if got == nil || strings.Contains(got.Error(), "DIAL-AUTH-SECRET") {
+		t.Errorf("the reply of the server came back with the password: %v", got)
 	}
 }
