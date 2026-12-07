@@ -55,6 +55,8 @@ type Router struct {
 	rawAuthTokens []string
 	tokenSecrets  []string
 	noAuthPaths   types.Set[string]
+	// no tokens and no AUTH_DISABLED: only the routes that need no authentication answer, the others get 401
+	closedWithoutTokens bool
 }
 
 // checkAuthConfig returns an error when the HTTP interface would be open to everyone by accident: no auth tokens are
@@ -79,11 +81,15 @@ func NewRouterBase(config Config, noAuthPaths []string, beforeAuth ...gin.Handle
 	if config.RawAuthTokens == "" {
 		rawAuthTokens = nil
 	}
-	if err := checkAuthConfig(config); err != nil {
-		base.Fatalf("%s", err)
-	}
+	closedWithoutTokens := false
 	if authTokens == nil && rawAuthTokens == nil {
-		base.Warnf("⚠️ AUTH_DISABLED is set and no auth tokens are provided. All requests will be allowed")
+		if err := checkAuthConfig(config); err != nil {
+			// InitAppConfig has refused the services that must not start like this. One that is here did choose to start: it stays closed, it does not open.
+			closedWithoutTokens = true
+			base.Errorf("⚠️ %s. Until tokens are set every route that needs authentication answers 401", err)
+		} else {
+			base.Warnf("⚠️ AUTH_DISABLED is set and no auth tokens are provided. All requests will be allowed")
+		}
 	}
 	for _, authToken := range authTokens {
 		if !strings.Contains(authToken, ".") {
@@ -97,6 +103,8 @@ func NewRouterBase(config Config, noAuthPaths []string, beforeAuth ...gin.Handle
 		rawAuthTokens: rawAuthTokens,
 		tokenSecrets:  tokenSecrets,
 		noAuthPaths:   types.NewSet(noAuthPaths...),
+
+		closedWithoutTokens: closedWithoutTokens,
 	}
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
@@ -108,6 +116,12 @@ func NewRouterBase(config Config, noAuthPaths []string, beforeAuth ...gin.Handle
 	return router
 }
 
+// ClosedWithoutTokens is true when no auth tokens are configured and AUTH_DISABLED is not set: the routes that need authentication answer 401 to
+// everyone, the ones in noAuthPaths work as usual.
+func (r *Router) ClosedWithoutTokens() bool {
+	return r.closedWithoutTokens
+}
+
 // Engine returns gin router
 func (r *Router) Engine() *gin.Engine {
 	return r.engine
@@ -115,6 +129,11 @@ func (r *Router) Engine() *gin.Engine {
 
 func (r *Router) authMiddleware(c *gin.Context) {
 	if len(r.authTokens) == 0 && len(r.rawAuthTokens) == 0 {
+		if !r.closedWithoutTokens || r.noAuthPaths.Contains(c.FullPath()) {
+			return
+		}
+		// no token can be valid when none is configured
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Invalid token"})
 		return
 	}
 	if r.noAuthPaths.Contains(c.FullPath()) {

@@ -1,10 +1,18 @@
-import { checkHash, checkRawToken, isTruish } from "juava";
+import { checkHash, checkRawToken } from "juava";
 
 export type RotorAuthEnv = {
   ROTOR_AUTH_TOKENS?: string;
   ROTOR_RAW_AUTH_TOKENS?: string;
   ROTOR_AUTH_DISABLED?: string;
 };
+
+/**
+ * The explicit opt-out: true, 1 or yes, in any case. juava's isTruish is case sensitive and rejects TRUE, which the Go services accept, so a value
+ * that works for bulker would have stopped rotor with a message that says the variable is missing.
+ */
+export function authDisabled(env: RotorAuthEnv): boolean {
+  return /^(true|1|yes)$/i.test((env.ROTOR_AUTH_DISABLED ?? "").trim());
+}
 
 /**
  * Splits a comma separated list of tokens and drops the empty entries. A trailing comma would otherwise leave an empty
@@ -23,7 +31,7 @@ export function authConfigError(env: RotorAuthEnv): string | undefined {
   if (
     tokenList(env.ROTOR_AUTH_TOKENS).length === 0 &&
     tokenList(env.ROTOR_RAW_AUTH_TOKENS).length === 0 &&
-    !isTruish(env.ROTOR_AUTH_DISABLED)
+    !authDisabled(env)
   ) {
     return "No auth tokens provided: set ROTOR_AUTH_TOKENS or ROTOR_RAW_AUTH_TOKENS, or set ROTOR_AUTH_DISABLED=true to run without authentication (local development only)";
   }
@@ -46,7 +54,7 @@ export function createTokenChecker(env: RotorAuthEnv): (token: string) => boolea
     tokens = raw;
     checkFunction = checkRawToken;
   } else {
-    const open = isTruish(env.ROTOR_AUTH_DISABLED);
+    const open = authDisabled(env);
     return () => open;
   }
   return token => tokens.some(hashOrPlain => checkFunction(hashOrPlain, token));

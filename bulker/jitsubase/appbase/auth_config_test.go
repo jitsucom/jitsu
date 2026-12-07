@@ -3,8 +3,6 @@ package appbase
 import (
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -55,18 +53,4 @@ func TestAuthDisabledOnlyWithoutTokens(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, authStatus(cfg, ""))
 	require.Equal(t, http.StatusUnauthorized, authStatus(cfg, "Bearer wrong"))
 	require.Equal(t, http.StatusOK, authStatus(cfg, "Bearer secret-token"))
-}
-
-// TestRouterRefusesToStartWithoutTokens runs NewRouterBase with no tokens in a child process, because the refusal is a
-// fatal log that ends the process.
-func TestRouterRefusesToStartWithoutTokens(t *testing.T) {
-	if os.Getenv("APPBASE_TEST_NO_TOKENS") == "1" {
-		NewRouterBase(Config{}, nil)
-		os.Exit(0) // reached only if the router started
-	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestRouterRefusesToStartWithoutTokens$")
-	cmd.Env = append(os.Environ(), "APPBASE_TEST_NO_TOKENS=1")
-	out, err := cmd.CombinedOutput()
-	require.Error(t, err, "the router started without tokens and without AUTH_DISABLED; output: %s", out)
-	require.Contains(t, string(out), "AUTH_DISABLED")
 }

@@ -41,6 +41,9 @@ spec:
                 optional: true
           env:
             {{- include "jitsu-dev.env" (dict "ctx" . "service" "rotor") | nindent 12 }}
+            {{- with (include "jitsu-dev.rotorTokenEnv" (dict "ctx" . "service" "rotor")) }}
+            {{- . | trim | nindent 12 }}
+            {{- end }}
           volumeMounts:
             - name: node-cache
               mountPath: /cache

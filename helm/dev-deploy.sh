@@ -553,28 +553,30 @@ expose() {
     fi
 }
 
+# Reads one key of the secret jitsu-secrets, decoded. An absent key (or an absent secret key value) is an empty answer; a read that FAILS (a dropped
+# connection, an expired credential) is an error and is returned as one. Taking a failed read for "never provisioned" would generate a new token and
+# patch it over the provisioned ones of every service. Command substitution does not inherit `set -e` here, hence the explicit return.
+read_secret_key() {
+    local raw
+    raw=$(kubectl get secret jitsu-secrets -n "$NAMESPACE" -o jsonpath="{.data.$1}") || return 1
+    printf '%s' "$raw" | base64 --decode
+}
+
 # Ensure the jitsu-secrets Secret exists with an AUTH_TOKEN and its derived
 # keys. Idempotent: reuses the existing token when present so a redeploy
 # doesn't invalidate running services; generates a fresh one otherwise.
 # Connection URLs (DATABASE_URL, CLICKHOUSE_URL, MONGODB_URL) are no longer
 # stored here — the chart computes them for the in-cluster dependencies, and
 # explicit `env` entries take precedence over this secret's envFrom values.
+# Rotor and profiles read ROTOR_RAW_AUTH_TOKENS with a secretKeyRef (helm/templates), so the helm upgrade that follows rolls them when the key is
+# added to an existing secret: nothing is restarted here.
 ensure_secrets() {
-    local auth_token="" rotor_tokens="" rotor_key="" secret_existed=0 restart_pending=0
+    local auth_token="" rotor_tokens="" rotor_key=""
     if kubectl get secret jitsu-secrets -n "$NAMESPACE" &>/dev/null; then
-        secret_existed=1
-        auth_token=$(kubectl get secret jitsu-secrets -n "$NAMESPACE" \
-            -o jsonpath='{.data.RAW_AUTH_TOKENS}' 2>/dev/null | base64 --decode || true)
+        auth_token=$(read_secret_key RAW_AUTH_TOKENS)
         # Rotor's own tokens: keep a value somebody provisioned, seed the key only when it is missing or empty.
-        rotor_tokens=$(kubectl get secret jitsu-secrets -n "$NAMESPACE" \
-            -o jsonpath='{.data.ROTOR_RAW_AUTH_TOKENS}' 2>/dev/null | base64 --decode || true)
-        rotor_key=$(kubectl get secret jitsu-secrets -n "$NAMESPACE" \
-            -o jsonpath='{.data.ROTOR_AUTH_KEY}' 2>/dev/null | base64 --decode || true)
-        # A restart of rotor and profiles that started on an earlier run and did not finish.
-        if [ -n "$(kubectl get secret jitsu-secrets -n "$NAMESPACE" \
-            -o jsonpath='{.metadata.annotations.rotor-restart-pending}' 2>/dev/null || true)" ]; then
-            restart_pending=1
-        fi
+        rotor_tokens=$(read_secret_key ROTOR_RAW_AUTH_TOKENS)
+        rotor_key=$(read_secret_key ROTOR_AUTH_KEY)
     fi
 
     if [ -z "$auth_token" ]; then
@@ -588,8 +590,6 @@ ensure_secrets() {
         rotor_tokens="$auth_token"
         # The client key must match the token seeded here, whatever it was before.
         rotor_key="$auth_token"
-        # Rotor refuses to start without tokens. Pods of an existing install read the secret once, at start.
-        [ "$secret_existed" = 1 ] && restart_pending=1
     elif [ -z "$rotor_key" ]; then
         rotor_key="$auth_token"
     fi
@@ -608,11 +608,6 @@ ensure_secrets() {
         --from-literal="CONFIG_SOURCE_HTTP_AUTH_TOKEN=service-admin-account:$auth_token"
     )
 
-    if [ "$restart_pending" = 1 ]; then
-        # Written before the patch and cleared after the restarts, so a restart that fails can be retried by a rerun.
-        kubectl annotate secret jitsu-secrets -n "$NAMESPACE" rotor-restart-pending=true --overwrite > /dev/null
-    fi
-
     if kubectl get secret jitsu-secrets -n "$NAMESPACE" &>/dev/null; then
         # merge-patch so any extra keys a user added to the secret
         # (e.g. legacy connection URLs) are preserved
@@ -624,19 +619,6 @@ ensure_secrets() {
     fi
 
     log_success "Secret 'jitsu-secrets' is configured"
-
-    if [ "$restart_pending" = 1 ]; then
-        log_warn "ROTOR_RAW_AUTH_TOKENS was added to the existing secret: restarting rotor and profiles to pick it up"
-        local svc found
-        for svc in rotor profiles; do
-            # Only "not found" counts as absent: any other error aborts here (set -e) with the marker still in place.
-            found=$(kubectl get deployment "$svc" -n "$NAMESPACE" --ignore-not-found -o name)
-            if [ -n "$found" ]; then
-                kubectl rollout restart deployment/"$svc" -n "$NAMESPACE" > /dev/null
-            fi
-        done
-        kubectl annotate secret jitsu-secrets -n "$NAMESPACE" rotor-restart-pending- > /dev/null
-    fi
 }
 
 # Show secrets status

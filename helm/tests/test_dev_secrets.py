@@ -47,7 +47,10 @@ if args[:3] == ["get", "secret", "jitsu-secrets"]:
                 if file.exists():
                     print(file.read_text(), end="")
             else:
-                file = secret / path.split("{.data.")[1].rstrip("}")
+                key = path.split("{.data.")[1].rstrip("}")
+                if key in os.environ.get("FAIL_READ", "").split(","):
+                    sys.exit(1)  # a transient failure of kubectl: the read fails, it is not an empty answer
+                file = secret / key
                 if file.exists():
                     print(base64.b64encode(file.read_bytes()).decode(), end="")
     sys.exit(0)
@@ -116,10 +119,13 @@ class EnsureSecretsTest(unittest.TestCase):
             (directory / key).write_text(value)
         return directory / key
 
-    def run_secrets(self, deployments=("rotor", "profiles"), fail_restart="", fail_lookup="", expect_failure=False):
+    def calls(self):
+        return [json.loads(line) for line in (self.root / "calls").read_text().splitlines()]
+
+    def run_secrets(self, deployments=("rotor", "profiles"), fail_restart="", fail_lookup="", fail_read="", expect_failure=False):
         (self.root / "deployments").write_text("\n".join(deployments))
         (self.root / "calls").write_text("")
-        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", SECRETS_TEST_ROOT=str(self.root), NAMESPACE="test", FAIL_RESTART=fail_restart, FAIL_LOOKUP=fail_lookup)
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", SECRETS_TEST_ROOT=str(self.root), NAMESPACE="test", FAIL_RESTART=fail_restart, FAIL_LOOKUP=fail_lookup, FAIL_READ=fail_read)
         result = subprocess.run(["bash", str(SCRIPT), "secrets"], env=env, capture_output=True, text=True, timeout=60)
         if expect_failure:
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -138,22 +144,21 @@ class EnsureSecretsTest(unittest.TestCase):
         self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), self.value("RAW_AUTH_TOKENS"))
         self.assertEqual(self.value("ROTOR_AUTH_KEY"), self.value("RAW_AUTH_TOKENS"))
 
-    def test_existing_install_without_the_key_is_seeded_and_rotor_and_profiles_restart(self):
+    def test_existing_install_without_the_key_is_seeded_and_nothing_restarts(self):
+        # The chart reads the key with a secretKeyRef, so the helm upgrade that follows changes the pod spec and rolls rotor and profiles itself.
         self.secret_file("RAW_AUTH_TOKENS", "existing-token")
         restarted = self.run_secrets()
         self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "existing-token")
-        self.assertEqual(sorted(restarted), ["profiles", "rotor"])
-
-    def test_only_deployments_that_exist_restart(self):
-        self.secret_file("RAW_AUTH_TOKENS", "existing-token")
-        self.assertEqual(self.run_secrets(deployments=("rotor",)), ["rotor"])
+        self.assertEqual(restarted, [])
+        self.assertFalse((self.root / "annotations" / "rotor-restart-pending").exists())
+        self.assertFalse([c for c in self.calls() if c[1] == "annotate"])
 
     def test_empty_key_counts_as_missing(self):
         self.secret_file("RAW_AUTH_TOKENS", "existing-token")
         self.secret_file("ROTOR_RAW_AUTH_TOKENS", "")
         restarted = self.run_secrets()
         self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "existing-token")
-        self.assertEqual(sorted(restarted), ["profiles", "rotor"])
+        self.assertEqual(restarted, [])
 
     def test_provisioned_rotor_token_is_preserved_and_nothing_restarts(self):
         self.secret_file("RAW_AUTH_TOKENS", "existing-token")
@@ -161,11 +166,6 @@ class EnsureSecretsTest(unittest.TestCase):
         restarted = self.run_secrets()
         self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "own-rotor-token")
         self.assertEqual(restarted, [])
-
-    def test_second_run_does_not_restart_again(self):
-        self.secret_file("RAW_AUTH_TOKENS", "existing-token")
-        self.assertEqual(sorted(self.run_secrets()), ["profiles", "rotor"])
-        self.assertEqual(self.run_secrets(), [])
 
     def test_provisioned_client_key_stays_with_the_provisioned_rotor_token(self):
         self.secret_file("RAW_AUTH_TOKENS", "existing-token")
@@ -182,20 +182,25 @@ class EnsureSecretsTest(unittest.TestCase):
         self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "existing-token")
         self.assertEqual(self.value("ROTOR_AUTH_KEY"), "existing-token")
 
-    def test_failed_restart_is_retried_on_the_next_run(self):
-        self.secret_file("RAW_AUTH_TOKENS", "existing-token")
-        first = self.run_secrets(fail_restart="profiles", expect_failure=True)
-        self.assertEqual(first, ["rotor", "profiles"])
-        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "existing-token")
-        self.assertEqual(sorted(self.run_secrets()), ["profiles", "rotor"])
-        self.assertEqual(self.run_secrets(), [])
+    # A read that FAILS (a dropped connection, an expired credential) is not an empty answer: taking it for "the token was never provisioned" would
+    # generate a new token and patch it over the provisioned ones of every service.
+    def test_a_failed_read_stops_the_script_and_leaves_the_secret_alone(self):
+        for key in ("RAW_AUTH_TOKENS", "ROTOR_RAW_AUTH_TOKENS", "ROTOR_AUTH_KEY"):
+            with self.subTest(key=key):
+                self.secret_file("RAW_AUTH_TOKENS", "existing-token")
+                self.secret_file("ROTOR_RAW_AUTH_TOKENS", "own-rotor-token")
+                self.secret_file("ROTOR_AUTH_KEY", "own-rotor-key")
+                self.run_secrets(fail_read=key, expect_failure=True)
+                self.assertEqual(self.value("RAW_AUTH_TOKENS"), "existing-token")
+                self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "own-rotor-token")
+                self.assertEqual(self.value("ROTOR_AUTH_KEY"), "own-rotor-key")
+                written = [c for c in self.calls() if c[1:3] in (["create", "secret"], ["patch", "secret"])]
+                self.assertEqual(written, [], "nothing may be written after a failed read")
 
-    def test_failed_deployment_lookup_is_not_taken_for_a_missing_deployment(self):
+    def test_a_key_that_is_simply_absent_is_still_seeded(self):
         self.secret_file("RAW_AUTH_TOKENS", "existing-token")
-        self.run_secrets(fail_lookup="profiles", expect_failure=True)
-        self.assertTrue((self.root / "annotations" / "rotor-restart-pending").exists())
-        self.assertEqual(sorted(self.run_secrets()), ["profiles", "rotor"])
-        self.assertEqual(self.run_secrets(), [])
+        self.run_secrets()
+        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "existing-token")
 
 
 if __name__ == "__main__":

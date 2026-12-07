@@ -1,4 +1,4 @@
-import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { createHash } from "juava";
@@ -69,12 +69,62 @@ describe("rotor auth config", () => {
     }
   });
 
-  it("checks the auth config in main before rotor connects to anything", () => {
-    const source = fs.readFileSync(path.join(__dirname, "../src/index.ts"), "utf8");
-    const check = source.indexOf("authConfigError(serverEnv)");
-    expect(check).toBeGreaterThan(0);
-    for (const first of ["mongodb.waitInit()", "kafkaRotor(", "createRedis()", "initHTTP({"]) {
-      expect(source.indexOf(first), first).toBeGreaterThan(check);
+  // JITSU-302, review of 6 Dec 2026: the opt-out is read the same way as the Go services read theirs, in upper case too.
+  it("reads the opt-out in any case, as the Go services do", () => {
+    for (const value of ["true", "TRUE", "True", "1", "yes", "YES"]) {
+      expect(authConfigError({ ROTOR_AUTH_DISABLED: value }), value).toBeUndefined();
+      expect(createTokenChecker({ ROTOR_AUTH_DISABLED: value })("anything"), value).toBe(true);
+    }
+    for (const value of ["", "false", "0", "no", "off", "enabled"]) {
+      expect(authConfigError({ ROTOR_AUTH_DISABLED: value }), value).toBeDefined();
     }
   });
+});
+
+// The real entrypoint, started as a process. What matters is the ORDER: without tokens rotor ends with the message before it connects to anything, and a
+// normally configured rotor gets past the check to the next step. (An earlier version of this test compared the positions of strings in index.ts.)
+describe("rotor main, run as a process", () => {
+  const rotorDir = path.join(__dirname, "..");
+  const strip = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
+  const AUTH_MESSAGE = "No auth tokens provided";
+  const CONNECTS = ["Failed to connect to mongodb", "Workspaces store is not configured"];
+
+  function boot(extra: Record<string, string>) {
+    const result = spawnSync("npx", ["tsx", "src/index.ts"], {
+      cwd: rotorDir,
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        BULKER_URL: "http://127.0.0.1:1",
+        BULKER_AUTH_KEY: "key",
+        KAFKA_BOOTSTRAP_SERVERS: "127.0.0.1:1",
+        ...extra,
+      },
+      encoding: "utf8",
+      timeout: 90_000,
+    });
+    return { status: result.status, output: strip(`${result.stdout}${result.stderr}`) };
+  }
+
+  it("ends with the message, before it connects to anything, when no token is configured", () => {
+    const { status, output } = boot({});
+    expect(status).toBe(1);
+    expect(output).toContain(AUTH_MESSAGE);
+    for (const next of CONNECTS) {
+      expect(output, next).not.toContain(next);
+    }
+  }, 120_000);
+
+  it("gets past the check to the next step when a token is configured", () => {
+    const { output } = boot({ ROTOR_RAW_AUTH_TOKENS: "t" });
+    expect(output).not.toContain(AUTH_MESSAGE);
+    expect(output).toContain(CONNECTS[0]);
+  }, 120_000);
+
+  it("gets past the check when auth is disabled explicitly, in upper case too", () => {
+    // the warning that it runs open is printed later, once rotor has connected: this environment has nothing to connect to
+    const { output } = boot({ ROTOR_AUTH_DISABLED: "TRUE" });
+    expect(output).not.toContain(AUTH_MESSAGE);
+    expect(output).toContain(CONNECTS[0]);
+  }, 120_000);
 });

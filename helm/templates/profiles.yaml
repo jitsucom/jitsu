@@ -46,6 +46,9 @@ spec:
                     "MONGODB_TIMEOUT_MS" "120000"
                     "WAREHOUSE_TIMEOUT_MS" "5000"
                     "UDF_TIMEOUT_MS" "300000")) | nindent 12 }}
+            {{- with (include "jitsu-dev.rotorTokenEnv" (dict "ctx" . "service" "profiles")) }}
+            {{- . | trim | nindent 12 }}
+            {{- end }}
           volumeMounts:
             - name: node-cache
               mountPath: /cache

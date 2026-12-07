@@ -37,6 +37,7 @@ jobs:
       - run: pip install PyYAML==6.0.3
       - run: helm lint helm --strict --set projectRoot=/tmp/jitsu
       - run: python3 -m unittest discover -s helm/tests -p test_reverse_etl.py -v
+      - run: python3 -m unittest discover -s helm/tests -p test_rotor_tokens.py -v
   dev-tunnel:
     name: Local tunnel lifecycle
     runs-on: ubuntu-latest
@@ -47,6 +48,16 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 -m unittest discover -s helm/tests -p test_dev_tunnel.py -v
+  dev-secrets:
+    name: Dev secrets seeding
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python3 -m unittest discover -s helm/tests -p test_dev_secrets.py -v
   syncctl:
     runs-on: ubuntu-latest
     timeout-minutes: 15
