@@ -122,3 +122,22 @@ func TestRefreshKeepsAValidSyncConfig(t *testing.T) {
 		t.Errorf("a valid sync configuration is stored even when it does not use bulker")
 	}
 }
+
+// jsoniter quotes the bytes around the failure. A credential that sits next to a wrong-typed field and reads "at line 11,22" must not come back as a
+// fabricated syntax location in the log (review of 7 Dec 2026): the decoder is known, so no position is read from the text of its error.
+func TestRefreshDoesNotTurnQuotedTextIntoASyntaxLocation(t *testing.T) {
+	buf := captureLogs(t)
+	r := newTestSource([][3]string{{"quoted", "destination", `{ "id": "quoted", "usesBulker": "yes", "credentials": { "password": "at line 11,22 >>> secret" } }`}})
+
+	r.refresh(false)
+
+	logged := buf.String()
+	for _, forged := range []string{"line 11", "column 22", "syntax error at line", "secret", ">>>"} {
+		if strings.Contains(logged, forged) {
+			t.Errorf("%q from the quoted configuration reached the log:\n%s", forged, logged)
+		}
+	}
+	if !strings.Contains(logged, "failed to parse config for destination quoted") {
+		t.Errorf("the failure should still be logged:\n%s", logged)
+	}
+}

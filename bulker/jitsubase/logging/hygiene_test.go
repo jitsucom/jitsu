@@ -118,9 +118,13 @@ func inspectArgs(e ast.Expr, names *[]string) {
 			if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "maps" && sel.Sel.Name == "Keys" {
 				return // the names of the keys, not the values
 			}
-			// MapNVL(config, "id", ...) reads one named field: only the fields that are not secrets are accepted
+			// MapNVL(config, "id", ...) reads one named field: only the fields that are not secrets are accepted. That exempts the map and the
+			// key. The fallback is printed when the field is absent, so it is still inspected.
 			if sel.Sel.Name == "MapNVL" && len(v.Args) >= 2 {
 				if lit, ok := v.Args[1].(*ast.BasicLit); ok && (lit.Value == `"id"` || lit.Value == `"destinationType"`) {
+					for _, fallback := range v.Args[2:] {
+						inspectArgs(fallback, names)
+					}
 					return
 				}
 			}
@@ -198,6 +202,11 @@ func TestCheckerFindsAConfigInALogCall(t *testing.T) {
 		{`func f(){ log.Infof("x %v", maps.Values(cfg)) }`, "cfg"},
 		{`func f(){ log.Infof("x %v", utils.MapNVL(destinationConfig, "credentials", "")) }`, "destinationConfig"},
 		{`func f(){ log.Infof("x %v", utils.MapNVL(destinationConfig, key, "")) }`, "destinationConfig"},
+		// the exemption is for the lookup of a metadata field; what is given as the fallback is printed when the field is absent
+		{`func f(){ log.Infof("x %v", utils.MapNVL(destinationConfig, "id", destinationConfig["password"])) }`, "destinationConfig"},
+		{`func f(){ log.Infof("x %v", utils.MapNVL(destinationConfig, "destinationType", cfg)) }`, "cfg"},
+		{`func f(){ log.Infof("x %v", utils.MapNVL(destinationConfig, "id", password)) }`, "password"},
+		{`func f(){ log.Infof("x %v", utils.MapNVL(destinationConfig, "id", utils.MapNVL(destinationConfig, "credentials", ""))) }`, "destinationConfig"},
 	} {
 		got, err := findSecretsInLogCalls("x.go", "package p\n"+tc.code)
 		if err != nil || len(got) == 0 || got[0].name != tc.name {
