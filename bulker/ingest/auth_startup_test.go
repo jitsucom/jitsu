@@ -28,3 +28,8 @@ func TestAMissingTokenIsReportedByAMetric(t *testing.T) {
 	recordAuthState(appbase.NewRouterBase(appbase.Config{AuthDisabled: true}, []string{"/health"}))
 	require.Equal(t, 0.0, testutil.ToFloat64(ingestAuthMisconfigured), "an explicit opt-out is not a misconfiguration")
 }
+
+func TestADelimiterOnlyTokenListIsReportedByTheMetric(t *testing.T) {
+	recordAuthState(appbase.NewRouterBase(appbase.Config{RawAuthTokens: ","}, []string{"/health"}))
+	require.Equal(t, 1.0, testutil.ToFloat64(ingestAuthMisconfigured), "a list without a token is a missing token")
+}

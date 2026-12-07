@@ -21,6 +21,13 @@ func TestCheckAuthConfig(t *testing.T) {
 		"hashed token":                {Config{AuthTokens: "salt.hash"}, true},
 		"both":                        {Config{AuthTokens: "salt.hash", RawAuthTokens: "t"}, true},
 		"token and opt-out":           {Config{RawAuthTokens: "t", AuthDisabled: true}, true},
+		// a list of only separators and blanks holds no token: nothing can authenticate with it
+		"raw: only a separator":      {Config{RawAuthTokens: ","}, false},
+		"raw: separators and blanks": {Config{RawAuthTokens: " , ,,"}, false},
+		"hashed: only a separator":   {Config{AuthTokens: ","}, false},
+		"raw: separator and opt-out": {Config{RawAuthTokens: ",", AuthDisabled: true}, true},
+		"raw: trailing separator":    {Config{RawAuthTokens: "t,"}, true},
+		"raw: leading separator":     {Config{RawAuthTokens: ",t"}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := checkAuthConfig(tc.config)

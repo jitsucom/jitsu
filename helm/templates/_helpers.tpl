@@ -201,3 +201,14 @@ message ("No auth tokens provided") and not in a pod that cannot be created. Ski
       optional: true
 {{- end }}
 {{- end -}}
+
+{{/*
+A checksum of the values the rotor credentials have in the secret, put into the pod template of the pods that read them (console and ingest read
+ROTOR_AUTH_KEY, rotor and profiles read ROTOR_RAW_AUTH_TOKENS). A changed value does not change a pod spec, so without it a helm upgrade after ensure_secrets
+rewrote the key left those pods running with the old one. The secret is read from the cluster when helm upgrades (lookup): the upgrade rolls exactly the pods
+that read what changed, and a rerun after a failed one rolls them too. In `helm template` there is no cluster and the checksum is the one of nothing.
+*/}}
+{{- define "jitsu-dev.rotorAuthChecksum" -}}
+{{- $secret := lookup "v1" "Secret" .Release.Namespace "jitsu-secrets" | default dict -}}
+{{- printf "%s|%s" (dig "data" "ROTOR_AUTH_KEY" "" $secret) (dig "data" "ROTOR_RAW_AUTH_TOKENS" "" $secret) | sha256sum -}}
+{{- end -}}

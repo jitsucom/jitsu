@@ -1,5 +1,7 @@
+// the first import: it ends the process when no auth token is configured, before the modules below start any work
+import "./lib/auth-guard";
 import { disableService, getLog, setServerJsonFormat, isTruish } from "juava";
-import { authConfigError, createTokenChecker, tokenList } from "./lib/http-auth";
+import { createTokenChecker, tokenList } from "./lib/http-auth";
 import { destinationMessagesTopic, getCredentialsFromEnv, rotorConsumerGroupId } from "./lib/kafka-config";
 import { kafkaRotor } from "./lib/rotor";
 import { DummyEventsStore, EventsStore, MultiEventsStore } from "@jitsu/destination-functions";
@@ -61,14 +63,6 @@ async function main() {
   process.on("exit", code => {
     log.atInfo().log(`Process exited with code ${code}`);
   });
-
-  // Before anything connects to Kafka, MongoDB or Redis: a replica without auth must not join the consumer group
-  // just to exit afterwards.
-  const authError = authConfigError(serverEnv);
-  if (authError) {
-    log.atError().log(authError);
-    process.exit(1);
-  }
 
   let httpServer: Server;
   let metricsServer: Server | undefined;

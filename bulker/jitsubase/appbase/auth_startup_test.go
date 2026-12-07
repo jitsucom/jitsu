@@ -98,3 +98,40 @@ func TestARouterWithTheOptOutOrTokensIsNotClosed(t *testing.T) {
 	require.False(t, NewRouterBase(Config{AuthDisabled: true}, nil).ClosedWithoutTokens())
 	require.False(t, NewRouterBase(Config{RawAuthTokens: "t"}, nil).ClosedWithoutTokens())
 }
+
+// RAW_AUTH_TOKENS="," is not empty, but it holds no token: the router rejects an empty bearer token, so a service that starts with it has no credential that
+// reaches a guarded route, and says nothing about it (review of 7 Dec 2026). The effective list, without empty entries, is what is checked and what the router uses.
+func TestADelimiterOnlyTokenListCountsAsNoToken(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"raw":    {"AUTHTEST_RAW_AUTH_TOKENS": ","},
+		"hashed": {"AUTHTEST_AUTH_TOKENS": " , "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Error(t, initWith(t, &startupConfig{}, env), "the service must not start with a list that holds no token")
+			require.NoError(t, initWith(t, &tolerantConfig{}, env), "ingest starts, and reports it")
+		})
+	}
+}
+
+func TestARouterWithADelimiterOnlyListIsClosedAndSaysSo(t *testing.T) {
+	for name, config := range map[string]Config{
+		"raw":    {RawAuthTokens: ","},
+		"hashed": {AuthTokens: ",,"},
+		"blanks": {RawAuthTokens: " , "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := NewRouterBase(config, []string{"/open"})
+			r.Engine().GET("/open", func(c *gin.Context) { c.Status(http.StatusOK) })
+			require.True(t, r.ClosedWithoutTokens(), "no token is configured")
+		})
+	}
+	// a list with a token among the separators works as it did
+	r := NewRouterBase(Config{RawAuthTokens: ",secret,"}, nil)
+	r.Engine().GET("/guarded", func(c *gin.Context) { c.Status(http.StatusOK) })
+	req := httptest.NewRequest(http.MethodGet, "/guarded", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	r.Engine().ServeHTTP(w, req)
+	require.False(t, r.ClosedWithoutTokens())
+	require.Equal(t, http.StatusOK, w.Code)
+}

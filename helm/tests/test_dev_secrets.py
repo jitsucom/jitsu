@@ -37,6 +37,15 @@ if args[:2] == ["config", "current-context"]:
 if args[:2] == ["get", "namespace"]:
     sys.exit(0)
 if args[:3] == ["get", "secret", "jitsu-secrets"]:
+    lookups = root / "lookups"
+    count = int(lookups.read_text()) if lookups.exists() else 0
+    lookups.write_text(str(count + 1))
+    if os.environ.get("FAIL_FIRST_LOOKUP") == "1" and count == 0:
+        sys.exit(1)  # a dropped connection: the lookup fails, it does not answer "not found"
+    if "--ignore-not-found" in args and "name" in args:
+        if secret.exists():
+            print("secret/jitsu-secrets")
+        sys.exit(0)
     if not secret.exists():
         sys.exit(1)
     for i, a in enumerate(args):
@@ -122,10 +131,11 @@ class EnsureSecretsTest(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in (self.root / "calls").read_text().splitlines()]
 
-    def run_secrets(self, deployments=("rotor", "profiles"), fail_restart="", fail_lookup="", fail_read="", expect_failure=False):
+    def run_secrets(self, deployments=("rotor", "profiles"), fail_restart="", fail_lookup="", fail_read="", fail_first_lookup="", expect_failure=False):
         (self.root / "deployments").write_text("\n".join(deployments))
         (self.root / "calls").write_text("")
-        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", SECRETS_TEST_ROOT=str(self.root), NAMESPACE="test", FAIL_RESTART=fail_restart, FAIL_LOOKUP=fail_lookup, FAIL_READ=fail_read)
+        (self.root / "lookups").unlink(missing_ok=True)
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", SECRETS_TEST_ROOT=str(self.root), NAMESPACE="test", FAIL_RESTART=fail_restart, FAIL_LOOKUP=fail_lookup, FAIL_READ=fail_read, FAIL_FIRST_LOOKUP=fail_first_lookup)
         result = subprocess.run(["bash", str(SCRIPT), "secrets"], env=env, capture_output=True, text=True, timeout=60)
         if expect_failure:
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -201,6 +211,44 @@ class EnsureSecretsTest(unittest.TestCase):
         self.secret_file("RAW_AUTH_TOKENS", "existing-token")
         self.run_secrets()
         self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "existing-token")
+
+    # The first lookup of the secret decides between "patch what is there" and "create it". A lookup that FAILS is not an answer of "not found": taking it for
+    # one skipped every read, and the patch then replaced the provisioned tokens (RAW_AUTH_TOKENS too) with new ones.
+    def test_a_failed_first_lookup_stops_the_script_and_leaves_the_secret_alone(self):
+        self.secret_file("RAW_AUTH_TOKENS", "existing-token")
+        self.secret_file("ROTOR_RAW_AUTH_TOKENS", "own-rotor-token")
+        self.secret_file("ROTOR_AUTH_KEY", "own-rotor-key")
+        self.run_secrets(fail_first_lookup="1", expect_failure=True)
+        self.assertEqual(self.value("RAW_AUTH_TOKENS"), "existing-token")
+        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "own-rotor-token")
+        self.assertEqual(self.value("ROTOR_AUTH_KEY"), "own-rotor-key")
+        written = [c for c in self.calls() if c[1:3] in (["create", "secret"], ["patch", "secret"])]
+        self.assertEqual(written, [], "nothing may be written after a failed lookup")
+
+    def test_a_secret_that_is_absent_is_created(self):
+        self.run_secrets()
+        self.assertTrue(self.value("RAW_AUTH_TOKENS"))
+
+    # RAW_AUTH_TOKENS is the list a server accepts (rotation: several tokens). What a client sends is ONE token, and the services read the keys below as one
+    # bearer token: the whole list as a key never matches.
+    def test_a_client_key_is_one_token_when_the_server_list_has_several(self):
+        self.secret_file("RAW_AUTH_TOKENS", "tokenA, tokenB")
+        self.run_secrets()
+        # the lists a server accepts stay as they are
+        for key in ("RAW_AUTH_TOKENS", "CONSOLE_RAW_AUTH_TOKENS"):
+            self.assertEqual(self.value(key), "tokenA, tokenB", key)
+        # rotor's own list is seeded with one token, and every client key is one token
+        for key in ("ROTOR_RAW_AUTH_TOKENS", "ROTOR_AUTH_KEY", "BULKER_AUTH_KEY", "SYNCCTL_AUTH_KEY"):
+            self.assertEqual(self.value(key), "tokenA", key)
+        for key in ("REPOSITORY_AUTH_TOKEN", "CONSOLE_TOKEN", "CONFIG_SOURCE_HTTP_AUTH_TOKEN"):
+            self.assertEqual(self.value(key), "service-admin-account:tokenA", key)
+
+    def test_a_list_without_a_token_counts_as_missing(self):
+        self.secret_file("RAW_AUTH_TOKENS", " , ,")
+        self.run_secrets()
+        token = self.value("RAW_AUTH_TOKENS")
+        self.assertRegex(token, r"^[0-9a-f]{32}$")
+        self.assertEqual(self.value("ROTOR_AUTH_KEY"), token)
 
 
 if __name__ == "__main__":

@@ -65,6 +65,23 @@ class RotorTokenWiringTest(unittest.TestCase):
             if ("Deployment", service) in docs:
                 self.assertEqual(self.entries(docs, service), [], service)
 
+    # Console and ingest read ROTOR_AUTH_KEY, rotor and profiles read ROTOR_RAW_AUTH_TOKENS, all through the secret. A changed value does not change a pod
+    # spec, so an upgrade after ensure_secrets rewrote the key left them running with the old one (401 until a restart). A checksum of the two values, read
+    # from the cluster by helm at upgrade time, is part of the pod template: the upgrade rolls exactly the pods that read what changed, and a rerun after a
+    # failure rolls them too.
+    def test_the_pods_that_read_the_rotor_credentials_roll_when_they_change(self):
+        docs = render({})
+        annotation = "jitsu.com/rotor-auth-checksum"
+        values = set()
+        for service in ("console", "ingest", "rotor", "profiles"):
+            template = docs[("Deployment", service)]["spec"]["template"]
+            self.assertIn(annotation, template["metadata"].get("annotations", {}), service)
+            values.add(template["metadata"]["annotations"][annotation])
+        self.assertEqual(len(values), 1, "one checksum for all of them")
+        for service in ("bulker", "syncctl"):
+            if ("Deployment", service) in docs:
+                self.assertNotIn(annotation, docs[("Deployment", service)]["spec"]["template"]["metadata"].get("annotations", {}), service)
+
 
 if __name__ == "__main__":
     unittest.main()

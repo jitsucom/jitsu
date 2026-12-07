@@ -570,45 +570,68 @@ read_secret_key() {
 # explicit `env` entries take precedence over this secret's envFrom values.
 # Rotor and profiles read ROTOR_RAW_AUTH_TOKENS with a secretKeyRef (helm/templates), so the helm upgrade that follows rolls them when the key is
 # added to an existing secret: nothing is restarted here.
+# The first token of a comma separated list, trimmed; nothing when the list holds no token. RAW_AUTH_TOKENS is the list a server accepts (several tokens
+# while one is rotated); what a client sends is ONE token, so every client key is derived from this.
+first_token() {
+    local parts part
+    IFS=, read -ra parts <<< "$1"
+    for part in "${parts[@]}"; do
+        part="${part#"${part%%[![:space:]]*}"}"
+        part="${part%"${part##*[![:space:]]}"}"
+        if [ -n "$part" ]; then
+            printf '%s' "$part"
+            return 0
+        fi
+    done
+}
+
 ensure_secrets() {
-    local auth_token="" rotor_tokens="" rotor_key=""
-    if kubectl get secret jitsu-secrets -n "$NAMESPACE" &>/dev/null; then
+    local auth_token="" rotor_tokens="" rotor_key="" existing=""
+    # ONE lookup decides between patching what is there and creating it. --ignore-not-found makes only a confirmed absence an empty answer; a lookup that
+    # fails (a dropped connection) aborts here (set -e) and is not taken for an absent secret, which would replace the provisioned tokens.
+    existing=$(kubectl get secret jitsu-secrets -n "$NAMESPACE" --ignore-not-found -o name)
+    if [ -n "$existing" ]; then
         auth_token=$(read_secret_key RAW_AUTH_TOKENS)
         # Rotor's own tokens: keep a value somebody provisioned, seed the key only when it is missing or empty.
         rotor_tokens=$(read_secret_key ROTOR_RAW_AUTH_TOKENS)
         rotor_key=$(read_secret_key ROTOR_AUTH_KEY)
     fi
 
-    if [ -z "$auth_token" ]; then
+    # a list without a token (empty, or only separators) is a list that was never provisioned
+    if [ -z "$(first_token "$auth_token")" ]; then
         auth_token=$(openssl rand -hex 16)
         log_info "Generated new AUTH_TOKEN for inter-service communication"
     else
         log_info "Reusing existing AUTH_TOKEN from secret 'jitsu-secrets'"
     fi
 
-    if [ -z "$rotor_tokens" ]; then
-        rotor_tokens="$auth_token"
+    # what every client sends: one token of the list
+    local client_token
+    client_token=$(first_token "$auth_token")
+
+    if [ -z "$(first_token "$rotor_tokens")" ]; then
+        rotor_tokens="$client_token"
         # The client key must match the token seeded here, whatever it was before.
-        rotor_key="$auth_token"
+        rotor_key="$client_token"
     elif [ -z "$rotor_key" ]; then
-        rotor_key="$auth_token"
+        rotor_key="$client_token"
     fi
 
     # Build the payload with --from-literal so arbitrary token characters are
     # escaped by kubectl instead of being interpolated into hand-built JSON.
     local literals=(
         --from-literal="RAW_AUTH_TOKENS=$auth_token"
-        --from-literal="BULKER_AUTH_KEY=$auth_token"
+        --from-literal="BULKER_AUTH_KEY=$client_token"
         --from-literal="ROTOR_AUTH_KEY=$rotor_key"
         --from-literal="ROTOR_RAW_AUTH_TOKENS=$rotor_tokens"
-        --from-literal="SYNCCTL_AUTH_KEY=$auth_token"
+        --from-literal="SYNCCTL_AUTH_KEY=$client_token"
         --from-literal="CONSOLE_RAW_AUTH_TOKENS=$auth_token"
-        --from-literal="REPOSITORY_AUTH_TOKEN=service-admin-account:$auth_token"
-        --from-literal="CONSOLE_TOKEN=service-admin-account:$auth_token"
-        --from-literal="CONFIG_SOURCE_HTTP_AUTH_TOKEN=service-admin-account:$auth_token"
+        --from-literal="REPOSITORY_AUTH_TOKEN=service-admin-account:$client_token"
+        --from-literal="CONSOLE_TOKEN=service-admin-account:$client_token"
+        --from-literal="CONFIG_SOURCE_HTTP_AUTH_TOKEN=service-admin-account:$client_token"
     )
 
-    if kubectl get secret jitsu-secrets -n "$NAMESPACE" &>/dev/null; then
+    if [ -n "$existing" ]; then
         # merge-patch so any extra keys a user added to the secret
         # (e.g. legacy connection URLs) are preserved
         kubectl create secret generic jitsu-secrets --namespace "$NAMESPACE" \

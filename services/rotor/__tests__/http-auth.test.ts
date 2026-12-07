@@ -1,4 +1,6 @@
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { createHash } from "juava";
@@ -90,7 +92,9 @@ describe("rotor main, run as a process", () => {
   const CONNECTS = ["Failed to connect to mongodb", "Workspaces store is not configured"];
 
   function boot(extra: Record<string, string>) {
-    const result = spawnSync("npx", ["tsx", "src/index.ts"], {
+    // node and the installed tsx, not npx: npx reads the root .npmrc, which puts NODE_OPTIONS=--require=env-preload back, and that preload fills in
+    // missing variables from the .env.local files of the developer
+    const result = spawnSync(process.execPath, [path.join(rotorDir, "node_modules/tsx/dist/cli.mjs"), "src/index.ts"], {
       cwd: rotorDir,
       env: {
         PATH: process.env.PATH,
@@ -112,6 +116,36 @@ describe("rotor main, run as a process", () => {
     expect(output).toContain(AUTH_MESSAGE);
     for (const next of CONNECTS) {
       expect(output, next).not.toContain(next);
+    }
+  }, 120_000);
+
+  // The modules of rotor start work when they are imported: with MONGODB_URL set the MongoDB singleton connects, with REPOSITORY_BASE_URL set the repositories
+  // fetch. A check inside main() runs after that, so a replica without a token still did the work of a start on every failed start. The check has to be the
+  // first thing that runs: the message is the first line rotor prints.
+  it("prints the message first, before any dependency starts, when their URLs are configured", () => {
+    const { status, output } = boot({
+      MONGODB_URL: "mongodb://127.0.0.1:1/jitsu?serverSelectionTimeoutMS=1500",
+      REPOSITORY_BASE_URL: "http://127.0.0.1:1/api/admin/export",
+      REPOSITORY_AUTH_TOKEN: "x",
+    });
+    expect(status).toBe(1);
+    const lines = output.split("\n").filter(line => line.trim() !== "");
+    expect(lines[0]).toContain(AUTH_MESSAGE);
+    expect(output).not.toContain("Connecting to MongoDB");
+  }, 120_000);
+
+  // The test controls the environment of the process it starts. A developer who sets ROTOR_RAW_AUTH_TOKENS in ~/.jitsu/.env.local, as the docs say, must not
+  // turn "no token" into "a token": the files that pnpm scripts preload are not loaded here.
+  it("is not given a token by the .env.local files of the developer", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "rotor-home-"));
+    try {
+      fs.mkdirSync(path.join(home, ".jitsu"));
+      fs.writeFileSync(path.join(home, ".jitsu", ".env.local"), "ROTOR_RAW_AUTH_TOKENS=developer-token\n");
+      const { status, output } = boot({ HOME: home });
+      expect(status).toBe(1);
+      expect(output).toContain(AUTH_MESSAGE);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
     }
   }, 120_000);
 

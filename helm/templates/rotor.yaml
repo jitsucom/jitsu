@@ -17,6 +17,8 @@ spec:
       labels:
         app.kubernetes.io/name: rotor
         app.kubernetes.io/instance: {{ .Release.Name }}
+      annotations:
+        jitsu.com/rotor-auth-checksum: {{ include "jitsu-dev.rotorAuthChecksum" . | quote }}
     spec:
       containers:
         - name: rotor

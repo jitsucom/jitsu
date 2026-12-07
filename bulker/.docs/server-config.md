@@ -73,7 +73,7 @@ Not recommended for production.
 
 *Optional, default value: `false`*
 
-Without `BULKER_AUTH_TOKENS` or `BULKER_RAW_AUTH_TOKENS` the service refuses to start, before it connects to Kafka or anything else. Set `BULKER_AUTH_DISABLED=true` to run without authentication (local development only). It has no effect when tokens are configured: they are always enforced.
+Without `BULKER_AUTH_TOKENS` or `BULKER_RAW_AUTH_TOKENS` the service refuses to start, before it connects to Kafka or anything else. Empty entries of a list are ignored, so `,` or ` , ` holds no token and counts as none. Set `BULKER_AUTH_DISABLED=true` to run without authentication (local development only). It has no effect when tokens are configured: they are always enforced.
 
 The value is read as a Go boolean: `1`, `t`, `T`, `TRUE`, `true` and `True` switch authentication off. Anything else that is not `0`, `f`, `F`, `FALSE`, `false` or `False` (for example `yes` or `on`) makes the service fail to start with a configuration error, it never runs open by accident.
 
