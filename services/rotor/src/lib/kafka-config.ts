@@ -78,6 +78,9 @@ export function connectToKafka(opts: { defaultAppId: string } & KafkaCredentials
       ...(opts.ssl ? { ssl: true } : {}),
       ...sasl,
     },
+    // Confluent adds 1s to the socket setup timeout for the initial metadata fetch.
+    // Keep the 30s deadline that Rotor used before kafka-javascript 1.11.
+    "socket.connection.setup.timeout.ms": 29_000,
     ...opts.ssl,
   });
 }
