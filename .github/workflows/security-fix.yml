@@ -45,12 +45,12 @@ jobs:
       # setup-node MUST run before setup-pnpm: pnpm/action-setup@v4 binds its
       # CLI shim to whichever Node is active at install time, so if pnpm goes
       # first, every later `pnpm` call still runs on the runner's default
-      # Node 20 (triggers "Unsupported engine: wanted {node:>=22}") even after
-      # setup-node bumps the PATH to Node 22.
+      # Node 20 (triggers "Unsupported engine: wanted {node:>=26}") even after
+      # setup-node bumps the PATH to Node 26.
       - name: 🔧 Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version-file: .node-version
 
       # No `version:` — pnpm/action-setup reads `packageManager` from
       # package.json (pnpm@10.22.0). Specifying both conflicts and fails the step.

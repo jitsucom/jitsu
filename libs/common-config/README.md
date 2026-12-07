@@ -71,7 +71,7 @@ See `libs/common-config/tsconfig.json`
 
 #### `"target": "ES2021"`
 
-- We require Node.js 24+, which fully supports ES2021 features
+- We require Node.js 26+, which fully supports ES2021 features
 - Generates modern, performant code without unnecessary polyfills
 - Supports async/await, Promise, optional chaining, nullish coalescing, etc.
 

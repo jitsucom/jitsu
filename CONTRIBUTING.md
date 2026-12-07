@@ -30,11 +30,13 @@ docker/            Docker Compose setup (deprecated)
 
 # Prerequisites
 
-- `node: >=22`
+- `node: >=26`
 - `npx`
 - `pnpm: >= 10`
 - `docker: >= 19.03.0`
 - `go: 1.26` — for the Go services; the repo uses Go workspaces via `go.work`
+
+The service images use `jitsucom/jitsu-builder:node26` for native dependencies. For a release from a branch before this tag is published, run the Builder Image workflow on that branch and wait for both Linux architectures before building the service images.
 
 # Commands
 

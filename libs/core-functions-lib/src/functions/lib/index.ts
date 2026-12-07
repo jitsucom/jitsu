@@ -526,6 +526,7 @@ function createBufferedResponse(original: Response, body: Uint8Array): Response 
       return getText() as any;
     },
     text: () => Promise.resolve(getText()),
+    textStream: () => new Blob([body]).stream().pipeThrough(new TextDecoderStream()),
     json: () => Promise.resolve(JSON.parse(getText())),
     arrayBuffer: () => Promise.resolve(body.buffer),
     blob: () => Promise.resolve(new Blob([body])),

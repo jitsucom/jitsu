@@ -16,7 +16,7 @@
 # ============================================================================
 # This stage provides the minimal Node.js runtime environment
 # Shared by all final service images (console, rotor, profiles)
-FROM node:24-bookworm-slim AS base
+FROM node:26-bookworm-slim AS base
 
 WORKDIR /app
 
@@ -35,10 +35,10 @@ RUN apt-get update && \
 # BUILDER STAGE - Build all TypeScript/JavaScript code
 # ============================================================================
 # Uses jitsu-builder image which has:
-# - Node.js 24, pnpm 10, build tools (g++, make, python)
+# - Node.js 26, pnpm 10, build tools (g++, make, python)
 # - Pre-populated pnpm store with all dependencies at /pnpm-store
 # - Playwright browsers pre-installed
-FROM jitsucom/jitsu-builder:latest AS builder
+FROM jitsucom/jitsu-builder:node26 AS builder
 
 ARG CI=false
 
@@ -197,6 +197,8 @@ EXPOSE 3401
 # The /dist folder contains the bundled Node.js application
 COPY --from=builder /app/services/rotor/dist .
 COPY --from=builder /app/services/rotor/entrypoint.sh .
+# Load the shipped native modules on each target platform before publishing the image.
+RUN node -e "require('@confluentinc/kafka-javascript'); require('@mongodb-js/zstd'); require('esbuild').transformSync('1')"
 
 # Runtime environment configuration
 ENV NODE_ENV=production

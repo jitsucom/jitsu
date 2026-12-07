@@ -26,7 +26,7 @@ If you want to start Jitsu in ordinary mode, but rebuild images from local sourc
 `docker compose -f ./docker/docker-compose.yml up --force-recreate --build`
 
 **Note:** The dev mode uses:
-- `jitsucom/jitsu-builder:latest` for Node.js services (Console, Rotor)
+- `jitsucom/jitsu-builder:node26` for Node.js services (Console, Rotor)
 - `golang:1.22-alpine` for Go services (Bulker, Ingest) - lightweight Alpine Linux image
 
 ## Services List

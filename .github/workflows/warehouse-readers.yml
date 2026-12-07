@@ -42,7 +42,7 @@ jobs:
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v6
         with:
-          node-version: 24
+          node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Unit and live MySQL reader contracts
@@ -78,7 +78,7 @@ jobs:
       - uses: actions/setup-node@v6
         if: steps.config.outputs.available == 'true'
         with:
-          node-version: 24
+          node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
         if: steps.config.outputs.available == 'true'

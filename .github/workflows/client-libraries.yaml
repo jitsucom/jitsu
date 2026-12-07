@@ -108,7 +108,7 @@ jobs:
 
       - name: 🐳 Pull and start builder container
         run: |
-          docker pull jitsucom/jitsu-builder:latest
+          docker pull jitsucom/jitsu-builder:node26
           docker run -d --name builder -v ${{ github.workspace }}:/workspace -w /workspace \
             -e CI=true \
             -e GITHUB_ACTIONS=true \
@@ -125,7 +125,7 @@ jobs:
             -e GITHUB_RUN_ATTEMPT \
             -e GITHUB_WORKFLOW_REF \
             -e RUNNER_ENVIRONMENT \
-            jitsucom/jitsu-builder:latest tail -f /dev/null
+            jitsucom/jitsu-builder:node26 tail -f /dev/null
 
       - name: 📦 Fetch dependencies from store
         run: |

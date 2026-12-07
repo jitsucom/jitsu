@@ -20,7 +20,7 @@ spec:
       restartPolicy: OnFailure
       containers:
         - name: install
-          image: node:24-bookworm
+          image: node:26-bookworm
           workingDir: /cache/workspace
           command:
             - sh
@@ -31,11 +31,13 @@ spec:
 
               # Check if we need to rebuild by comparing pnpm-lock.yaml hash
               LOCK_HASH=$(md5sum /project/pnpm-lock.yaml 2>/dev/null | cut -d' ' -f1 || echo "none")
+              # Native modules in this persistent cache also depend on Node's ABI and CPU architecture.
+              LOCK_HASH="$LOCK_HASH-$(node -p "process.versions.modules + '-' + process.arch")"
               CACHED_HASH=$(cat /cache/lock-hash 2>/dev/null || echo "")
 
               if [ -d "/cache/workspace/node_modules" ] && [ "$LOCK_HASH" = "$CACHED_HASH" ]; then
                 echo "Cache hit! Syncing source files..."
-                npm install -g pnpm
+                npm install -g pnpm@10
                 # Copy only source files that changed
                 cd /project && tar --exclude='node_modules' --exclude='.[^/]*' --exclude='*/node_modules' --exclude='docker/data' --exclude='*.log' -cf - . | tar -xf - -C /cache/workspace
                 cd /cache/workspace
@@ -47,7 +49,7 @@ spec:
                 cd /project && tar --exclude='node_modules' --exclude='.[^/]*' --exclude='*/node_modules' --exclude='docker/data' --exclude='*.log' -cf - . | tar -xf - -C /cache/workspace
 
                 echo "Installing pnpm..."
-                npm install -g pnpm
+                npm install -g pnpm@10
                 cd /cache/workspace
 
                 echo "Running pnpm install..."

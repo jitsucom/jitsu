@@ -31,7 +31,7 @@ beforeAll(async () => {
     bundle: true,
     platform: "node",
     format: "cjs",
-    target: "node22",
+    target: "node26",
     external: ["pg-native"],
     outfile: childFile,
     logLevel: "silent",

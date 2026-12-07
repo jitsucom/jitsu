@@ -22,7 +22,7 @@ spec:
     spec:
       containers:
         - name: console
-          image: node:24-bookworm
+          image: node:26-bookworm
           workingDir: /cache/workspace/webapps/console
           command:
             - sh

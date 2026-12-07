@@ -13,9 +13,7 @@ const nativeDeps: Record<string, string> = JSON.parse(
 // External deps for Deno functions-server.
 // Only runtime-compiled code and native binaries stay external.
 // Everything else (mongodb, prom-client, workspace packages, etc.) is bundled by esbuild.
-const denoExternalDeps: Record<string, string> = {
-  esbuild: "0.27.0", // Native binary — used at runtime for UDF compilation
-};
+const denoExternalDeps = ["esbuild"]; // Used at runtime for UDF compilation
 
 // MongoDB's optional peer deps — loaded via try/catch require() in deps.js.
 // Must be external so esbuild doesn't try to resolve them at build time.
@@ -30,7 +28,7 @@ const mongoOptionalPeers = [
   "mongodb-client-encryption",
 ];
 
-const denoExternalModules = [...Object.keys(denoExternalDeps), ...mongoOptionalPeers];
+const denoExternalModules = [...denoExternalDeps, ...mongoOptionalPeers];
 
 // pg-native is optional for pg package, mark as external but don't install
 const externalModules = [...Object.keys(nativeDeps), "pg-native"];
@@ -104,7 +102,7 @@ esbuild
     entryPoints: ["./src/index.ts"],
     bundle: true,
     platform: "node",
-    target: "node20",
+    target: "node26",
     format: "cjs",
     outfile: "./dist/main.js",
     sourcemap: false,

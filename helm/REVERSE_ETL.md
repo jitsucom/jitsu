@@ -11,7 +11,7 @@ Deployment and the destructive schema cutover remain manual.
    existing installation. Keep test syncs paused throughout setup.
 2. Build/publish the `retl-runner` target in `all.Dockerfile` from the same revision
    as syncctl and console, or use the corresponding services release image. The
-   image uses Node 24 (`node:sqlite` needs Node >=22.13). For Minikube, load a local
+   image uses Node 26 (`node:sqlite` needs Node >=22.13). For Minikube, load a local
    image into its image store and use a unique, non-`latest` tag; otherwise use a
    registry reachable by the cluster. The default Kubernetes image-pull policy
    applies. This chart does not build the runner or configure private-registry pull secrets.
