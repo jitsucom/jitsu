@@ -211,3 +211,76 @@ func TestLoadCachedDoesNotLogTheCredentialsOfATruncatedCache(t *testing.T) {
 		t.Errorf("a cache that does not parse is still fatal, and says so (exits=%d):\n%s", exits, logged)
 	}
 }
+
+const (
+	goodEnabledRow  = `{ "id": "d1", "type": "postgres", "usesBulker": true, "credentials": { "password": "FIRST-GOOD" } }`
+	brokenEnabled   = `{ "id": "d1", "type": "postgres", "usesBulker": true, "credentials": { "password": "ROW-BROKEN-1" `
+	brokenDisabled  = `{ "id": "d1", "type": "postgres", "usesBulker": false, "credentials": { "password": "ROW-BROKEN-2" `
+	brokenUnrouted  = `{ "id": "d1", "credentials": { "password": "ROW-BROKEN-3" `
+	brokenSyncPlain = `{ "id": "d1", "credentials": { "password": "ROW-BROKEN-4" `
+)
+
+// The last good configuration is kept only for a row that would still have been routed: one whose partly decoded usesBulker is false (somebody turned the
+// destination off) must not get its old enabled configuration back, or events keep going to the warehouse (review of 7 Dec 2026). A failure before the
+// routing field was read counts as not routed, as it did before.
+func TestRefreshDoesNotRestoreTheLastConfigOfADisabledDestination(t *testing.T) {
+	for name, tc := range map[string]struct {
+		tp, row string
+		kept    bool
+	}{
+		"routed, parse fails later": {"destination", brokenEnabled, true},
+		"disabled in the row":       {"destination", brokenDisabled, false},
+		"failed before the routing": {"destination", brokenUnrouted, false},
+		"a sync always routes":      {"sync", brokenSyncPlain, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newTestSource([][3]string{{"d1", tc.tp, goodEnabledRow}})
+			r.refresh(false)
+			first := (*r.connections.Load())["d1"]
+			if first == nil {
+				t.Fatalf("the first refresh should load the destination")
+			}
+			r.dbpool.(*fakeConfigDB).rows = [][3]string{{"d1", tc.tp, tc.row}}
+			r.refresh(false)
+			got := (*r.connections.Load())["d1"]
+			if tc.kept && got != first {
+				t.Errorf("expected the last good configuration to be kept, got %v", got)
+			}
+			if !tc.kept && got != nil {
+				t.Errorf("expected the destination to be left out, got %v", got)
+			}
+		})
+	}
+}
+
+// After a restart the snapshot in memory is empty, and a database that answers does not make Bulker read the cache. A row that does not parse then took the
+// destination out AND the refresh overwrote repository.json without it (review of 7 Dec 2026). The last good configuration is looked up in the cache.
+func TestRefreshAfterARestartRecoversTheLastGoodConfigFromTheCache(t *testing.T) {
+	buf := captureLogs(t)
+	dir := t.TempDir()
+	cache := `{"destinations":{"d1":` + goodEnabledRow + `}}`
+	if err := os.WriteFile(path.Join(dir, "repository.json"), []byte(cache), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := newTestSource([][3]string{{"d1", "destination", brokenEnabled}, {"d2", "destination", goodRow}})
+	r.cacheDir = dir
+
+	r.refresh(false)
+
+	connections := *r.connections.Load()
+	if connections["d1"] == nil || !connections["d1"].UsesBulker {
+		t.Errorf("the destination should come back from the cache, got %v", connections["d1"])
+	}
+	if connections["d2"] == nil {
+		t.Errorf("a destination whose row parses should load")
+	}
+	written, err := os.ReadFile(path.Join(dir, "repository.json"))
+	if err != nil || !strings.Contains(string(written), `"d1"`) {
+		t.Errorf("the cache must still hold the last good destination after the refresh (err %v):\n%s", err, written)
+	}
+	for _, secret := range []string{"ROW-BROKEN-1"} {
+		if strings.Contains(buf.String(), secret) {
+			t.Errorf("a configuration value reached the logs: %q", secret)
+		}
+	}
+}

@@ -143,6 +143,19 @@ func inspectArgs(e ast.Expr, names *[]string) {
 	case *ast.SliceExpr:
 		// a slice prints the text of its operand: connectionConfig[:] is the configuration
 		inspectArgs(v.X, names)
+	case *ast.TypeAssertExpr:
+		// an assertion keeps the value: cfg.(map[string]any) is the configuration
+		inspectArgs(v.X, names)
+	case *ast.CompositeLit:
+		// a literal carries its elements: []any{cfg} and map[string]any{"c": cfg} print the configuration. For a key-value pair the value is what is
+		// printed; the key of a struct literal is a field name, not a value.
+		for _, elt := range v.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				inspectArgs(kv.Value, names)
+			} else {
+				inspectArgs(elt, names)
+			}
+		}
 	case *ast.BinaryExpr:
 		inspectArgs(v.X, names)
 		inspectArgs(v.Y, names)
@@ -214,6 +227,11 @@ func TestCheckerFindsAConfigInALogCall(t *testing.T) {
 		{`func f(){ log.Infof("x %s", connectionConfig[:]) }`, "connectionConfig"},
 		{`func f(){ log.Infof("x %s", cfg[10:20]) }`, "cfg"},
 		{`func f(){ log.Infof("x %s", string(rawConfig[:n])) }`, "rawConfig"},
+		// a type assertion keeps the value, and a composite literal carries its elements: both print the configuration (review of 7 Dec 2026)
+		{`func f(){ log.Debugf("%+v", cfg.(map[string]any)) }`, "cfg"},
+		{`func f(){ log.Infof("x %v", []any{cfg}) }`, "cfg"},
+		{`func f(){ log.Infof("x %v", map[string]any{"c": cfg}) }`, "cfg"},
+		{`func f(){ log.Infof("x %v", struct{ C any }{C: cfg}) }`, "cfg"},
 	} {
 		got, err := findSecretsInLogCalls("x.go", "package p\n"+tc.code)
 		if err != nil || len(got) == 0 || got[0].name != tc.name {

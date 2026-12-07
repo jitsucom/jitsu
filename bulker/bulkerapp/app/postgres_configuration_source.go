@@ -101,6 +101,20 @@ func (r *PostgresConfigurationSource) loadCached() {
 	r.Infof("Loaded cached repository data: %d bytes, last modified: %v", fileSize, stat.ModTime())
 }
 
+// readCachedConnections reads the cache file for a lookup and nothing else: any failure gives nil, and nothing is logged from the file (loadCached is the path
+// that cannot serve without it).
+func (r *PostgresConfigurationSource) readCachedConnections() map[string]*DestinationConfig {
+	payload, err := os.ReadFile(path.Join(r.cacheDir, "repository.json"))
+	if err != nil {
+		return nil
+	}
+	cache := RepositoryCache{}
+	if err = jsoniter.Unmarshal(payload, &cache); err != nil {
+		return nil
+	}
+	return cache.Connections
+}
+
 func (r *PostgresConfigurationSource) storeCached(payload RepositoryCache) {
 	filePath := path.Join(r.cacheDir, "repository.json")
 	err := os.MkdirAll(r.cacheDir, 0755)
@@ -131,10 +145,27 @@ func (r *PostgresConfigurationSource) storeCached(payload RepositoryCache) {
 func (r *PostgresConfigurationSource) refresh(notify bool) {
 	start := time.Now()
 	connections := map[string]*DestinationConfig{}
-	// what the last refresh (or the cache) loaded: the configuration a destination keeps when its row stops parsing
+	// The configuration a destination keeps when its row stops parsing: the one the last refresh loaded. After a restart there is none in memory, and the cache
+	// file is read once, only when a row fails: a database that answers does not make Bulker read it, and this refresh is about to overwrite it.
 	previous := map[string]*DestinationConfig{}
+	restarted := true
 	if p := r.connections.Load(); p != nil {
 		previous = *p
+		restarted = false
+	}
+	var cached map[string]*DestinationConfig
+	cachedRead := false
+	lastGood := func(id string) *DestinationConfig {
+		if last := previous[id]; last != nil {
+			return last
+		}
+		if restarted && r.cacheDir != "" {
+			if !cachedRead {
+				cached, cachedRead = r.readCachedConnections(), true
+			}
+			return cached[id]
+		}
+		return nil
 	}
 	var err error
 	defer func() {
@@ -192,10 +223,14 @@ func (r *PostgresConfigurationSource) refresh(notify bool) {
 		if parseErr := jsoniter.UnmarshalFromString(connectionConfig, &c); parseErr != nil {
 			metrics.ConfigurationSourceError("parse_error").Inc()
 			r.Errorf("failed to parse config for destination %s: %s (%d bytes, not logged)", connectionId, utils.DescribeConfigError(utils.DecoderJSON, parseErr), len(connectionConfig))
-			// The half decoded config is not stored, but a destination that parsed before keeps its last good configuration: dropping it would turn the
-			// ingestion for it into 404 until the row is fixed (review of 7 Dec 2026).
-			if last := previous[connectionId]; last != nil {
-				connections[connectionId] = last
+			// The half decoded config is not stored. A destination that is still routed keeps its last good configuration, because dropping it would turn
+			// the ingestion for it into 404 until the row is fixed. "Still routed" is what the part of the row that did decode says (usesBulker, or a sync),
+			// as before: a destination somebody turned off, or one whose row failed before that field, does not get its old configuration back, or events
+			// would keep going to a warehouse that was disabled (review of 7 Dec 2026).
+			if c.UsesBulker || tp == "sync" {
+				if last := lastGood(connectionId); last != nil {
+					connections[connectionId] = last
+				}
 			}
 			continue
 		}
