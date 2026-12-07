@@ -76,6 +76,11 @@ func ErrorWithoutURL(err error) error {
 	if err == nil {
 		return nil
 	}
+	// a server that answers a TLS client in plaintext (rediss:// for a port that speaks plain Redis): the clue is to check the scheme and the port
+	var recordHeader tls.RecordHeaderError
+	if errors.As(err, &recordHeader) {
+		return errors.New("the server did not answer with TLS: check that the URL scheme (rediss://) and the port match the server")
+	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		if urlErr.Op == "parse" {

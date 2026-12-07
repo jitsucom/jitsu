@@ -47,6 +47,38 @@ func TestRedisDialErrorsDoNotRepeatTheURL(t *testing.T) {
 	}
 }
 
+// A server that answers a TLS client in plaintext: the real crypto/tls error, through the real redigo (review of 7 Dec 2026).
+func TestARedissURLForAPlainPortSaysToCheckTheSchemeOrThePort(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				buf := make([]byte, 4096)
+				if _, err := conn.Read(buf); err == nil {
+					_, _ = conn.Write([]byte("-ERR Protocol error: this port speaks plain Redis\r\n"))
+				}
+			}()
+		}
+	}()
+	_, err = redis.DialURL("rediss://:DIAL-TLS-SECRET@" + listener.Addr().String() + "/0")
+	if err == nil {
+		t.Fatalf("expected the handshake to fail")
+	}
+	got := utils.ErrorWithoutURL(err)
+	if got == nil || strings.Contains(got.Error(), "DIAL-TLS-SECRET") || !strings.Contains(got.Error(), "TLS") {
+		t.Errorf("expected a TLS diagnostic without the credential, got %v (the dial said %v)", got, err)
+	}
+}
+
 // A Redis without AUTH configured answers the command with an error that quotes the arguments it was sent, and redigo returns that reply as the error of the
 // dial (review of 7 Dec 2026). A fake server stands in for it.
 func TestARedisReplyThatQuotesThePasswordIsNotRepeated(t *testing.T) {

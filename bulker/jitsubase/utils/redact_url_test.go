@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -86,6 +87,18 @@ func TestErrorWithoutURLDropsTheURLAndKeepsTheReason(t *testing.T) {
 	}
 	if ErrorWithoutURL(nil) != nil {
 		t.Errorf("no error stays no error")
+	}
+	// A server that answers a TLS client in plaintext (a rediss:// URL for a port that speaks plain Redis) makes Go return a tls.RecordHeaderError. It is neither a
+	// net.Error nor a verification error, and it is what tells an operator to check the scheme or the port (review of 7 Dec 2026).
+	for name, err := range map[string]error{
+		"the handshake error":          tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"},
+		"wrapped in a dial error":      fmt.Errorf("dial: %w", tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}),
+		"as a pointer, in a url error": &url.Error{Op: "Get", URL: "https://:s3cr3t@host/", Err: tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}},
+	} {
+		got := ErrorWithoutURL(err)
+		if got == nil || strings.Contains(got.Error(), "s3cr3t") || !strings.Contains(got.Error(), "TLS") || strings.Contains(got.Error(), "URL is not valid") {
+			t.Errorf("%s: expected a TLS diagnostic that says to check the scheme and the port: %v", name, got)
+		}
 	}
 	// anything else is unknown: a reply of the server can quote the arguments it was sent (unknown command 'AUTH', with args beginning with: '<password>'),
 	// and redigo quotes a URL it calls opaque. They become a fixed phrase, whatever they say.

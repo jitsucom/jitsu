@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jitsucom/bulker/jitsubase/utils"
 )
@@ -48,6 +49,19 @@ func extractSchema(url string) string {
 	}
 }
 
+// isTLSConfigFailure reads the reason pgx gives for a configuration it rejects: its text is "cannot parse `<connection string>`: <reason> (<cause>)", and the
+// reason of a TLS failure is "failed to configure TLS". Once the cause is taken off, the text ENDS with the reason; the rejected value of an option can only be
+// earlier in it (connect_timeout=failed+to+configure+TLS), so it cannot pass for one. The ConnString field is not used: it holds the string as it was given, the
+// password included, while the text masks it.
+func isTLSConfigFailure(err error) bool {
+	var parseErr *pgconn.ParseConfigError
+	if !errors.As(err, &parseErr) || parseErr.Unwrap() == nil {
+		return false
+	}
+	withoutCause := strings.TrimSuffix(parseErr.Error(), " ("+parseErr.Unwrap().Error()+")")
+	return strings.HasSuffix(withoutCause, "`: failed to configure TLS")
+}
+
 func poolConfig(url string, opts ...PoolOption) (*pgxpool.Config, error) {
 	pgCfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
@@ -61,7 +75,7 @@ func poolConfig(url string, opts ...PoolOption) (*pgxpool.Config, error) {
 		}
 		// A certificate file that exists and does not load (invalid PEM, a key that does not match): pgx reports it as a TLS configuration failure, and the
 		// category is what the operator needs, to replace what is mounted. The text itself is not repeated.
-		if strings.Contains(err.Error(), "failed to configure TLS") {
+		if isTLSConfigFailure(err) {
 			return nil, fmt.Errorf("Unable to create postgres connection pool: cannot configure TLS from the connection string %s (check the certificate files it names)\n", utils.RedactedURL(url))
 		}
 		return nil, fmt.Errorf("Unable to create postgres connection pool: cannot parse the connection string %s (details withheld)\n", utils.RedactedURL(url))

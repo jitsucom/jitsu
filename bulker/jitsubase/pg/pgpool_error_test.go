@@ -65,6 +65,17 @@ func TestPoolConfigErrorDoesNotRepeatTheConnectionString(t *testing.T) {
 			t.Errorf("the credential came back, or a TLS failure was called a parse failure: %v", err)
 		}
 	})
+	// pgx quotes the value it rejected, so a value that spells the TLS failure must not be taken for one: the category is read from the reason pgx gives, which
+	// comes right after the connection string (review of 7 Dec 2026).
+	t.Run("a value that only looks like a TLS failure", func(t *testing.T) {
+		_, err := poolConfig("postgres://user@db.internal/jitsu?connect_timeout=failed+to+configure+TLS")
+		if err == nil {
+			t.Fatalf("expected the timeout to be rejected")
+		}
+		if strings.Contains(err.Error(), "cannot configure TLS") || strings.Contains(err.Error(), "certificate files") {
+			t.Errorf("an invalid timeout was reported as a TLS failure: %v", err)
+		}
+	})
 	// where it points stays visible, so the operator knows which database it was about
 	_, err := poolConfig("postgres://user:x@db.internal/jitsu?connect_timeout=invalid")
 	if err == nil || !strings.Contains(err.Error(), "db.internal") {
