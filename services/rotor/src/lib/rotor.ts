@@ -74,6 +74,7 @@ export function kafkaRotor(cfg: KafkaRotorConfig): KafkaRotor {
       consumer = kafka.consumer({
         kafkaJS: {
           groupId: consumerGroupId,
+          retry: { retries: 0 }, // The HTTP listener waits for this connection at startup.
           allowAutoTopicCreation: false,
           fromBeginning: true,
           autoCommitInterval: 10000,
@@ -92,7 +93,7 @@ export function kafkaRotor(cfg: KafkaRotorConfig): KafkaRotor {
 
       producer = kafka.producer({
         retries: 5, // librdkafka delivery retries, independent of the connect() policy.
-        kafkaJS: { allowAutoTopicCreation: false, acks: 1, compression: getCompressionType() },
+        kafkaJS: { allowAutoTopicCreation: false, acks: 1, compression: getCompressionType(), retry: { retries: 0 } },
       });
       await producer.connect();
       metrics = createMetrics(producer);

@@ -108,21 +108,9 @@ export function createPriorityConsumer(
         const consumer = new KafkaJS.Kafka({}).consumer({
           "bootstrap.servers": kafkaCredentials.brokers.join(","),
           "group.id": "profile-builder-" + profileBuilder.id,
-          "socket.connection.setup.timeout.ms": 29_000,
         });
 
-        // Adding a kafkaJS.retry block here would also change native offset and assignment defaults.
-        // Cancel connect() retries after the single 30s startup window used by the old client.
-        await new Promise<void>((resolve, reject) => {
-          const deadline = setTimeout(() => {
-            reject(new Error("Profile consumer Kafka connection timed out after 30 seconds"));
-            consumer.disconnect().catch(e => log.atError().withCause(e).log("Failed to disconnect timed-out consumer"));
-          }, 30_000);
-          consumer
-            .connect()
-            .then(resolve, reject)
-            .finally(() => clearTimeout(deadline));
-        });
+        await consumer.connect();
         await consumer.subscribe({ topics: [topic] });
 
         consumer.run({

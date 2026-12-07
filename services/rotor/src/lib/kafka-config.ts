@@ -68,8 +68,6 @@ export function connectToKafka(opts: { defaultAppId: string } & KafkaCredentials
   return new KafkaJS.Kafka({
     kafkaJS: {
       logLevel: KafkaJS.logLevel.ERROR,
-      // Rotor startup gets one metadata attempt. Producers set delivery retries separately.
-      retry: { retries: 0 },
       // logCreator: logLevel => log => {
       //   translateLevel(logLevel).log(
       //     `${log.namespace ? `${log.namespace} # ` : ""}${JSON.stringify(omit(log.log, "timestamp", "logger"))}`
