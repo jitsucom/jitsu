@@ -97,6 +97,7 @@ spec:
               readOnly: true
             - name: node-cache
               mountPath: /cache
+              subPath: node26
             - name: maintenance
               mountPath: /etc/jitsu/maintenance
               readOnly: true

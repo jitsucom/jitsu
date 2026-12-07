@@ -71,6 +71,7 @@ spec:
           volumeMounts:
             - name: node-cache
               mountPath: /cache
+              subPath: node26
       volumes:
         - name: node-cache
           persistentVolumeClaim:

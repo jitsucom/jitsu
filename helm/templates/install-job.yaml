@@ -72,6 +72,8 @@ spec:
               readOnly: true
             - name: node-cache
               mountPath: /cache
+              # Older Helm revisions mount the PVC root and need its Node 24 workspace on rollback.
+              subPath: node26
           env:
             - name: npm_config_cache
               value: /cache/npm

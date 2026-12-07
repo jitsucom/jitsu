@@ -49,6 +49,7 @@ spec:
           volumeMounts:
             - name: node-cache
               mountPath: /cache
+              subPath: node26
           livenessProbe:
             httpGet:
               path: /health
