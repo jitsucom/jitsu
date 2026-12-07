@@ -4,8 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 )
+
+var redisDatabasePath = regexp.MustCompile(`^/?[0-9]*$`)
 
 const urlWithheld = "(url withheld: it could not be parsed)"
 
@@ -17,6 +20,12 @@ func RedactedURL(raw string) string {
 	u, err := url.Parse(raw)
 	// "scheme://" is required: without it "secret:password@x" parses as the scheme "secret" with an opaque rest, and the scheme would come back
 	if err != nil || u.Scheme == "" || u.Opaque != "" || !strings.Contains(raw, "://") {
+		return urlWithheld
+	}
+	// The path is printed, so it may only say what a path can legitimately say. An "@" in it is the user info of a URL that was written wrongly
+	// (redis:///:password@host/1, redis://host/:password@x/1). A Redis path is a database selection, digits and nothing else: redigo reads anything else as an
+	// error, and a secret typed in its place would come back.
+	if strings.Contains(u.Path, "@") || ((u.Scheme == "redis" || u.Scheme == "rediss") && !redisDatabasePath.MatchString(u.Path)) {
 		return urlWithheld
 	}
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()

@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jitsucom/bulker/jitsubase/utils"
 )
 
 // PoolOption customises the pgxpool.Config before the pool is constructed.
@@ -47,7 +48,9 @@ func extractSchema(url string) string {
 func poolConfig(url string, opts ...PoolOption) (*pgxpool.Config, error) {
 	pgCfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
-		return nil, fmt.Errorf("Unable to create postgres connection pool: %v\n", err)
+		// The text of pgx's error quotes the connection string: it masks the password of the user info and prints the rest as it is, so a password given in the
+		// query (?password=...) came back, and the startup of a service prints this error in its panic at every log level. Say where the URL points.
+		return nil, fmt.Errorf("Unable to create postgres connection pool: cannot parse the connection string %s (details withheld)\n", utils.RedactedURL(url))
 	}
 	// pgx forwards unknown URL query params to the server in the startup
 	// packet. Prisma-style `?schema=` is not a real server setting, so

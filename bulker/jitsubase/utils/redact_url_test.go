@@ -30,7 +30,9 @@ func TestRedactedURLKeepsOnlyWhereItPoints(t *testing.T) {
 }
 
 func TestRedactedURLSaysNothingAboutWhatItCannotParse(t *testing.T) {
-	for _, in := range []string{"host:6379", "://s3cr3t@x", "redis://:s3cr3t@[::1", "%zz s3cr3t", "", "s3cr3t:password@x", "s3cr3t", "jdbc:s3cr3t"} {
+	for _, in := range []string{"host:6379", "://s3cr3t@x", "redis://:s3cr3t@[::1", "%zz s3cr3t", "", "s3cr3t:password@x", "s3cr3t", "jdbc:s3cr3t",
+		// credentials that sit in the PATH, with an empty host or with a host (review of 7 Dec 2026): the path is printed, so it must not carry any
+		"redis:///:s3cr3t@host/1", "redis://host/:s3cr3t@x/1", "redis:////s3cr3t", "redis:///s3cr3t"} {
 		got := RedactedURL(in)
 		if strings.Contains(got, "s3cr3t") || strings.Contains(got, "@") {
 			t.Errorf("RedactedURL(%q) = %q: part of the input came back", in, got)

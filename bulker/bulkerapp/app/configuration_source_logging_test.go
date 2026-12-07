@@ -15,9 +15,11 @@ func TestInitConfigurationSourceDoesNotRepeatTheSourceInItsError(t *testing.T) {
 		"redis, connection refused": {"redis://:START-REDIS-SECRET@127.0.0.1:1/2?x=START-QUERY-SECRET", "START-"},
 		// a URL that does not parse: the Postgres pool is not created and the process is not asked to exit
 		// url.Parse puts the whole URL into its own error text
-		"redis, not parsable":    {"redis://:START-REDIS-BAD-SECRET@127.0.0.1:notaport/2", "START-REDIS-BAD-SECRET"},
-		"postgres, not parsable": {"postgres://user:START-PG-SECRET@127.0.0.1:notaport/db", "START-PG-SECRET"},
-		"an unsupported scheme":  {"mysql://user:START-MYSQL-SECRET@db.internal/jitsu", "START-MYSQL-SECRET"},
+		"redis, not parsable": {"redis://:START-REDIS-BAD-SECRET@127.0.0.1:notaport/2", "START-REDIS-BAD-SECRET"},
+		// pgx masks the password of the user info in its own message, and leaves a password given in the query as it is
+		"postgres, password in the query": {"postgres://user@127.0.0.1/db?password=START-PG-QUERY-SECRET&connect_timeout=invalid", "START-PG-QUERY-SECRET"},
+		"postgres, not parsable":          {"postgres://user:START-PG-SECRET@127.0.0.1:notaport/db", "START-PG-SECRET"},
+		"an unsupported scheme":           {"mysql://user:START-MYSQL-SECRET@db.internal/jitsu", "START-MYSQL-SECRET"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			captureLogs(t)
