@@ -236,7 +236,11 @@ func newPool(redisURL string, ca string) *redis.Pool {
 		MaxIdle:     3,
 		IdleTimeout: 240 * time.Second,
 		// Dial or DialContext must be set. When both are set, DialContext takes precedence over Dial.
-		Dial: func() (redis.Conn, error) { return redis.DialURL(redisURL, opts...) },
+		Dial: func() (redis.Conn, error) {
+			conn, err := redis.DialURL(redisURL, opts...)
+			// a URL that does not parse comes back inside the error, password included
+			return conn, utils.ErrorWithoutURL(err)
+		},
 	}
 }
 

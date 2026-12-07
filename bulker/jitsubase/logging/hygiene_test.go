@@ -43,7 +43,7 @@ var deniedNames = map[string]bool{
 	"secretkey": true, "token": true, "accesstoken": true, "refreshtoken": true, "apikey": true, "privatekey": true,
 	"authorization": true, "authtoken": true, "sasl": true,
 	// a connection URL can carry a password or a token: redis://:password@host. What a log may say about one is utils.RedactedURL(url).
-	"configsource": true, "redisurl": true, "dburl": true, "databaseurl": true, "connectionstring": true, "dsn": true,
+	"configsource": true, "cfgsource": true, "redisurl": true, "dburl": true, "databaseurl": true, "connectionstring": true, "dsn": true,
 }
 
 // where a call deliberately names one of the above, with the reason. `verb` is the format verb the argument must have:
@@ -248,6 +248,7 @@ func TestCheckerFindsAConfigInALogCall(t *testing.T) {
 		{`func f(){ base.Debugf("Creating X: %s", config.RedisURL) }`, "RedisURL"},
 		{`func f(){ base.Debugf("Creating X: %s", appconfig.ConfigSource) }`, "ConfigSource"},
 		{`func f(){ base.Debugf("Creating X: %s", redisUrl) }`, "redisUrl"},
+		{`func f(){ return fmt.Errorf("error while init: %s: %v", cfgSource, err) }`, "cfgSource"},
 		{`func f(){ base.Debugf("Creating X: %s", utils.RedactedURL(redisURL), password) }`, "password"},
 		// Go prints the keys of a map along with its values (review of 7 Dec 2026)
 		{`func f(){ log.Infof("%v", map[string]bool{token: true}) }`, "token"},

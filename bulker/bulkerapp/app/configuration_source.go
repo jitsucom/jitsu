@@ -66,28 +66,28 @@ func InitConfigurationSource(config *Config) (ConfigurationSource, error) {
 		var err error
 		configurationSource = NewHTTPConfigurationSource(config)
 		if err != nil {
-			return nil, fmt.Errorf("❗️error while init postgres configuration source: %s: %v", cfgSource, err)
+			return nil, fmt.Errorf("❗️error while init postgres configuration source: %s: %v", utils.RedactedURL(cfgSource), err)
 		}
 	} else if strings.HasPrefix(cfgSource, "postgres") {
 		var err error
 		configurationSource, err = NewPostgresConfigurationSource(config)
 		if err != nil {
-			return nil, fmt.Errorf("❗️error while init postgres configuration source: %s: %v", cfgSource, err)
+			return nil, fmt.Errorf("❗️error while init postgres configuration source: %s: %v", utils.RedactedURL(cfgSource), err)
 		}
 	} else if strings.HasPrefix(cfgSource, "redis://") || strings.HasPrefix(cfgSource, "rediss://") {
 		var err error
 		configurationSource, err = NewRedisConfigurationSource(config)
 		if err != nil {
-			return nil, fmt.Errorf("❗️error while init redis configuration source: %s: %v", cfgSource, err)
+			return nil, fmt.Errorf("❗️error while init redis configuration source: %s: %v", utils.RedactedURL(cfgSource), err)
 		}
 	} else if strings.HasPrefix(cfgSource, "env://") {
-		if !strings.HasPrefix(cfgSource, "env://"+envPrefix) {
-			return nil, fmt.Errorf("❗environement variable for configuration source must start with application prefix: %s got: %s", envPrefix, strings.TrimPrefix(cfgSource, "env://"))
+		if envName := strings.TrimPrefix(cfgSource, "env://"); !strings.HasPrefix(cfgSource, "env://"+envPrefix) {
+			return nil, fmt.Errorf("❗environement variable for configuration source must start with application prefix: %s got: %s", envPrefix, envName)
 		}
 		dstPrefix := strings.TrimPrefix(cfgSource, "env://"+envPrefix)
 		configurationSource = NewEnvConfigurationSource(envPrefix, dstPrefix)
 	} else {
-		return nil, fmt.Errorf("❗unsupported configuration source: %s", cfgSource)
+		return nil, fmt.Errorf("❗unsupported configuration source: %s", utils.RedactedURL(cfgSource))
 	}
 
 	internalDestinationsSource := NewEnvConfigurationSource(envPrefix, "INTERNAL")
