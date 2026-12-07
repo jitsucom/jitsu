@@ -53,21 +53,22 @@ func TestDescribeConfigErrorGivesPositionsAndFixedPhrasesOnly(t *testing.T) {
 	yamlErr := yaml.Unmarshal([]byte("usesBulker: [\n  a: b\n  : :\n"), &out)
 	hjsonText := fmt.Errorf("Found ',' where a key name was expected (check your syntax) at line 3,12 >>>  \"id\": \"a\", , \"p\": \"%s\"", parseSecret)
 	for name, tc := range map[string]struct {
-		err  error
-		want string
+		decoder ConfigDecoder
+		err     error
+		want    string
 	}{
-		"hjson":                 {hjsonText, "syntax error at line 3, column 12"},
-		"json (jsoniter)":       {jsonErr, "invalid JSON (a syntax error or a value of the wrong type; position withheld)"},
-		"struct (mapstructure)": {mapErr, "1 value(s) have an unexpected type (names and values withheld)"},
-		"yaml":                  {yamlErr, "invalid YAML"},
-		"end of input":          {errors.New("End of input while parsing an object (did you forget a closing '}'?)"), "unexpected end of input"},
-		"anything else":         {errors.New("boom " + parseSecret), "details withheld"},
+		"hjson":                 {DecoderHJSON, hjsonText, "syntax error at line 3, column 12"},
+		"json (jsoniter)":       {DecoderJSON, jsonErr, "invalid JSON (a syntax error or a value of the wrong type; position withheld)"},
+		"struct (mapstructure)": {DecoderMapstructure, mapErr, "1 value(s) have an unexpected type (names and values withheld)"},
+		"yaml":                  {DecoderYAML, yamlErr, "invalid YAML"},
+		"end of input":          {DecoderHJSON, errors.New("End of input while parsing an object (did you forget a closing '}'?)"), "unexpected end of input"},
+		"anything else":         {DecoderJSON, errors.New("boom " + parseSecret), "details withheld"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if tc.err == nil {
 				t.Fatalf("the input should fail to parse")
 			}
-			got := DescribeConfigError(tc.err)
+			got := DescribeConfigError(tc.decoder, tc.err)
 			if !strings.Contains(got, tc.want) {
 				t.Errorf("expected %q in %q", tc.want, got)
 			}
@@ -76,7 +77,7 @@ func TestDescribeConfigErrorGivesPositionsAndFixedPhrasesOnly(t *testing.T) {
 			}
 		})
 	}
-	if DescribeConfigError(nil) != "" {
+	if DescribeConfigError(DecoderJSON, nil) != "" {
 		t.Errorf("no error, no description")
 	}
 }
@@ -96,7 +97,7 @@ func TestDescribeConfigErrorDoesNotCopyFieldMarkersOutOfTheRejectedValue(t *test
 			if err == nil {
 				t.Fatalf("the input should fail to decode")
 			}
-			got := DescribeConfigError(err)
+			got := DescribeConfigError(DecoderMapstructure, err)
 			if strings.Contains(got, parseSecret) || strings.Contains(got, "sk_live") {
 				t.Errorf("the description copies the rejected value: %q", got)
 			}
@@ -106,7 +107,7 @@ func TestDescribeConfigErrorDoesNotCopyFieldMarkersOutOfTheRejectedValue(t *test
 		})
 	}
 	// a text that merely contains the phrase, not at its start, gets no count either
-	if got := DescribeConfigError(errors.New("wrapped: 99 error(s) decoding: * 'x'")); strings.Contains(got, "99") || strings.Contains(got, "'x'") {
+	if got := DescribeConfigError(DecoderMapstructure, errors.New("wrapped: 99 error(s) decoding: * 'x'")); strings.Contains(got, "99") || strings.Contains(got, "'x'") {
 		t.Errorf("only the opening phrase of the text is read: %q", got)
 	}
 }
@@ -115,7 +116,7 @@ func TestDescribeConfigErrorDoesNotCopyFieldMarkersOutOfTheRejectedValue(t *test
 func TestDescribeConfigErrorDoesNotReportASnippetOffsetAsDocumentOffset(t *testing.T) {
 	var out parseTarget
 	late := []byte(`{"credentials": {"password": "` + parseSecret + `", "other": "` + strings.Repeat("a", 400) + `" oops }}`)
-	got := DescribeConfigError(jsoniter.Unmarshal(late, &out))
+	got := DescribeConfigError(DecoderJSON, jsoniter.Unmarshal(late, &out))
 	if strings.Contains(got, "byte") || strings.ContainsAny(got, "0123456789") {
 		t.Errorf("no number should be reported for a snippet-relative offset: %q", got)
 	}
@@ -125,7 +126,7 @@ func TestDescribeConfigErrorDoesNotReportASnippetOffsetAsDocumentOffset(t *testi
 // that the syntax is wrong when the type is (review of 26 Nov 2026).
 func TestDescribeConfigErrorDoesNotCallAWrongTypeASyntaxError(t *testing.T) {
 	var out parseTarget
-	got := DescribeConfigError(jsoniter.Unmarshal([]byte(`{"usesBulker": "`+parseSecret+`"}`), &out))
+	got := DescribeConfigError(DecoderJSON, jsoniter.Unmarshal([]byte(`{"usesBulker": "`+parseSecret+`"}`), &out))
 	if strings.Contains(got, "syntax") && !strings.Contains(got, "type") {
 		t.Errorf("a valid document with a wrong-typed value is called a syntax error: %q", got)
 	}

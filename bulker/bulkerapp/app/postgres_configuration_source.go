@@ -184,7 +184,7 @@ func (r *PostgresConfigurationSource) refresh(notify bool) {
 		// be stored, whatever its type.
 		if parseErr := jsoniter.UnmarshalFromString(connectionConfig, &c); parseErr != nil {
 			metrics.ConfigurationSourceError("parse_error").Inc()
-			r.Errorf("failed to parse config for destination %s: %s (%d bytes, not logged)", connectionId, utils.DescribeConfigError(parseErr), len(connectionConfig))
+			r.Errorf("failed to parse config for destination %s: %s (%d bytes, not logged)", connectionId, utils.DescribeConfigError(utils.DecoderJSON, parseErr), len(connectionConfig))
 			continue
 		}
 		if c.UsesBulker || tp == "sync" {

@@ -332,8 +332,12 @@ jobs:
     # change that touches only the sync sidecar, the sync controller, the admin or the operator skips them. It also has to
     # run uncached: go caches a test by the files it opens inside its own package directory, and this one reads the rest of
     # bulker/, so a cached pass could be replayed after a change elsewhere.
-    name: 🔒 Bulker log hygiene
+    # What this job is: a scan of the arguments of the logging calls named in bulker/jitsubase/logging/hygiene_test.go for names that stand for a
+    # configuration or a credential. A green run does not mean that no configuration reaches a log: see the comment at the top of that test for
+    # what it does not see.
+    name: 🔒 Bulker log hygiene (scan of known log calls)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:

@@ -15,7 +15,19 @@ import (
 
 // JITSU-302: no log call or error may be handed a configuration or a credential. A configuration holds the credentials of
 // the user's databases and APIs; logs go to places with a wider audience than the code that wrote them. The check parses
-// every Go file under bulker/ and looks at the arguments of the calls that log or build an error message.
+// every non-test Go file under bulker/ (not vendor or node_modules) and looks at the arguments of the calls that log or
+// build an error message.
+//
+// WHAT A GREEN RUN MEANS, AND WHAT IT DOES NOT. It means that no call named in loggingCalls was handed an argument whose name is in
+// deniedNames, or ends in config or cfg, outside the exemptions in `allowed`. It does NOT mean that no configuration reaches a log.
+// It does not see:
+//   - other sinks: errorj wraps, ResponseError, the builtin panic, and the sidecar's own s.log and s.panic;
+//   - a value that is renamed first (`x := cfg; log.Errorf("%v", x)`), formatted first (`msg := fmt.Sprintf("%v", cfg)`), or reached
+//     through a name that is not on the list, such as a struct field called Settings;
+//   - any call whose name is not in loggingCalls.
+// A file that cannot be read or parsed is not skipped: it fails the test, because it was not checked. TestKnownBlindSpots below pins the
+// list above, so this comment cannot drift from what the scanner does. A longer-term fix is a type for configuration and secret values that
+// redacts itself when printed, which makes `%+v` safe by construction.
 
 // logging and error-building calls: their arguments end up in a log or in an error that is logged
 var loggingCalls = map[string]bool{
@@ -225,12 +237,13 @@ func TestCheckerLeavesAloneWhatCannotLeak(t *testing.T) {
 	}
 }
 
-func TestNoLogCallIsHandedAConfigOrACredential(t *testing.T) {
-	root, _ := filepath.Abs("../..") // bulker/
-	var problems []string
-	files := 0
+// scanTree runs the check over the non-test Go files under root. It returns the problems it found, how many files it read AND parsed, and the files it
+// could not read or parse: those were not checked at all, which the caller must not take as clean.
+func scanTree(root string) (problems []string, parsed int, unscanned []string) {
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			rel, _ := filepath.Rel(root, path)
+			unscanned = append(unscanned, rel)
 			return nil
 		}
 		if d.IsDir() && (d.Name() == "vendor" || d.Name() == "node_modules" || d.Name() == ".git") {
@@ -242,13 +255,15 @@ func TestNoLogCallIsHandedAConfigOrACredential(t *testing.T) {
 		rel, _ := filepath.Rel(root, path)
 		src, rerr := os.ReadFile(path)
 		if rerr != nil {
+			unscanned = append(unscanned, rel)
 			return nil
 		}
-		files++
 		found, perr := findSecretsInLogCalls(rel, string(src))
 		if perr != nil {
+			unscanned = append(unscanned, rel)
 			return nil
 		}
+		parsed++
 		for _, f := range found {
 			if isAllowed(rel, f) {
 				continue
@@ -257,10 +272,20 @@ func TestNoLogCallIsHandedAConfigOrACredential(t *testing.T) {
 		}
 		return nil
 	})
-	if files < 200 {
-		t.Fatalf("the check scanned only %d files: the root is wrong", files)
-	}
 	sort.Strings(problems)
+	sort.Strings(unscanned)
+	return problems, parsed, unscanned
+}
+
+func TestNoLogCallIsHandedAConfigOrACredential(t *testing.T) {
+	root, _ := filepath.Abs("../..") // bulker/
+	problems, parsed, unscanned := scanTree(root)
+	if parsed < 200 {
+		t.Fatalf("the check scanned only %d files: the root is wrong", parsed)
+	}
+	for _, f := range unscanned {
+		t.Errorf("%s could not be read or parsed, so it was not checked", f)
+	}
 	for _, p := range problems {
 		t.Error(p)
 	}
@@ -319,5 +344,61 @@ func TestAnExemptionForAConfigHoldsOnlyForTheTypeVerb(t *testing.T) {
 	}
 	if isAllowed("other/file.go", finding{name: "cfg", verb: "T"}) {
 		t.Errorf("the exemption is for one file only")
+	}
+}
+
+func TestScanTreeReportsWhatItCouldNotCheck(t *testing.T) {
+	dir := t.TempDir()
+	write := func(rel, src string) {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("leak.go", "package p\nfunc f(){ log.Errorf(\"x %v\", cfg) }\n")
+	write("broken.go", "package p\nfunc f( {\n")
+	write("fine.go", "package p\nfunc g(){}\n")
+	write("leak_test.go", "package p\nfunc f(){ log.Errorf(\"x %v\", cfg) }\n") // test files are not scanned
+	write("vendor/v.go", "package p\nfunc f( {\n")                              // neither is vendor
+
+	problems, parsed, unscanned := scanTree(dir)
+
+	if len(problems) != 1 || !strings.HasPrefix(problems[0], "leak.go:2 ") {
+		t.Errorf("expected the one leak of leak.go, got %v", problems)
+	}
+	if parsed != 2 {
+		t.Errorf("leak.go and fine.go were parsed, got %d", parsed)
+	}
+	if len(unscanned) != 1 || unscanned[0] != "broken.go" {
+		t.Errorf("a file that does not parse must be reported, not skipped silently: %v", unscanned)
+	}
+}
+
+// The things the scanner does not see, named in the comment at the top of this file. If one of them starts to be found, this test fails and the
+// comment has to be updated with it.
+func TestKnownBlindSpots(t *testing.T) {
+	for name, code := range map[string]string{
+		"the builtin panic":                     `func f(){ panic(cfg) }`,
+		"the sidecar's own log":                 `func f(){ s.log(cfg) }`,
+		"the sidecar's own panic":               `func f(){ s.panic(cfg) }`,
+		"errorj wrap":                           `func f(){ _ = errorj.SaveOnStageError.Wrap(cfg, "x") }`,
+		"ResponseError":                         `func f(){ _ = ResponseError(w, 500, "x", cfg) }`,
+		"renamed first":                         `func f(){ x := cfg; log.Errorf("%v", x) }`,
+		"formatted first":                       `func f(){ msg := fmt.Sprintf("%v", cfg); log.Errorf(msg) }`,
+		"a field whose name is not on the list": `func f(){ log.Errorf("%v", s.Settings) }`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := findSecretsInLogCalls("x.go", "package p\n"+code)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 0 {
+				t.Errorf("the scanner now sees %q: update the comment at the top of this file, and the name of the CI job", name)
+			}
+		})
 	}
 }

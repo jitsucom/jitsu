@@ -136,7 +136,7 @@ func (ycp *YamlConfigurationSource) init() error {
 		cfg := &DestinationConfig{}
 		err := mapstructure.Decode(destination, cfg)
 		if err != nil {
-			ycp.Errorf("Failed to parse destination config %s: %s", id, utils.DescribeConfigError(err))
+			ycp.Errorf("Failed to parse destination config %s: %s", id, utils.DescribeConfigError(utils.DecoderMapstructure, err))
 			continue
 		}
 		cfg.Config.Id = id
@@ -210,7 +210,7 @@ func NewEnvConfigurationSource(envPrefix, prefix string) *EnvConfigurationSource
 		err := hjson.Unmarshal([]byte(value), &cfg)
 		if err != nil {
 			// the config text holds the destination's credentials: its size is enough to tell it was not empty
-			base.Errorf("Failed to parse destination config %s: %s (%d bytes, not logged)", id, utils.DescribeConfigError(err), len(value))
+			base.Errorf("Failed to parse destination config %s: %s (%d bytes, not logged)", id, utils.DescribeConfigError(utils.DecoderHJSON, err), len(value))
 			continue
 		}
 		if len(cfg.Config.Id) > 0 {
@@ -231,7 +231,7 @@ func NewEnvConfigurationSource(envPrefix, prefix string) *EnvConfigurationSource
 		cfg := &DestinationConfig{}
 		err := hjson.Unmarshal([]byte(value), &cfg)
 		if err != nil {
-			base.Errorf("Failed to parse destination config %s: %s (%d bytes, not logged)", id, utils.DescribeConfigError(err), len(value))
+			base.Errorf("Failed to parse destination config %s: %s (%d bytes, not logged)", id, utils.DescribeConfigError(utils.DecoderHJSON, err), len(value))
 			continue
 		}
 		if len(cfg.Config.Id) > 0 {

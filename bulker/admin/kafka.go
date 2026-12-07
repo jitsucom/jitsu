@@ -29,7 +29,7 @@ func kafka1() {
 		sasl := map[string]interface{}{}
 		err := hjson.Unmarshal([]byte(kafkaSasl), &sasl)
 		if err != nil {
-			panic(fmt.Errorf("error parsing Kafka SASL config: %s", utils.DescribeConfigError(err)))
+			panic(fmt.Errorf("error parsing Kafka SASL config: %s", utils.DescribeConfigError(utils.DecoderHJSON, err)))
 		}
 		for k, v := range sasl {
 			_ = kafkaConfig.SetKey("sasl."+k, v)
