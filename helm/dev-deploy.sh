@@ -570,21 +570,30 @@ read_secret_key() {
 # explicit `env` entries take precedence over this secret's envFrom values.
 # Rotor and profiles read ROTOR_RAW_AUTH_TOKENS with a secretKeyRef (helm/templates), so the helm upgrade that follows rolls them when the key is
 # added to an existing secret: nothing is restarted here.
-# The first token of a comma separated list, trimmed; nothing when the list holds no token. RAW_AUTH_TOKENS is the list a server accepts (several tokens
-# while one is rotated); what a client sends is ONE token, so every client key is derived from this. The list is split on commas over the WHOLE value, as
-# the servers do (a value that spans lines is not read up to its first newline), and an entry that is blank (empty, spaces, a newline) is no token.
-first_token() {
-    local parts part
+# A comma separated token list, one clean entry per token: split on commas over the WHOLE value (as the servers do: a value that spans lines is not read up
+# to its first newline), every entry trimmed, blank entries (empty, spaces, a newline) dropped, the rest joined with commas. The servers compare each entry AS
+# IT IS (console findServiceAccount, the bulker router), so a blank entry in the list is a credential a blank bearer secret could match, and a token with a
+# space around it is one that no client sends. What is written to the secret is this form, so the servers accept exactly what the clients send.
+clean_tokens() {
+    local parts part out=""
     # -d '' reads to the end of the value; it returns 1 at the end of the input, which is not an error here
     IFS=, read -d '' -ra parts <<< "$1" || true
     for part in "${parts[@]}"; do
         part="${part#"${part%%[![:space:]]*}"}"
         part="${part%"${part##*[![:space:]]}"}"
         if [ -n "$part" ]; then
-            printf '%s' "$part"
-            return 0
+            out="${out:+$out,}$part"
         fi
     done
+    printf '%s' "$out"
+}
+
+# The first token of a list; nothing when the list holds no token. RAW_AUTH_TOKENS is the list a server accepts (several tokens while one is rotated); what a
+# client sends is ONE token, so every client key is derived from this.
+first_token() {
+    local cleaned
+    cleaned=$(clean_tokens "$1")
+    printf '%s' "${cleaned%%,*}"
 }
 
 ensure_secrets() {
@@ -607,7 +616,10 @@ ensure_secrets() {
         log_info "Reusing existing AUTH_TOKEN from secret 'jitsu-secrets'"
     fi
 
-    # what every client sends: one token of the list
+    # the lists are written in their clean form, and what every client sends is one token of it
+    auth_token=$(clean_tokens "$auth_token")
+    rotor_tokens=$(clean_tokens "$rotor_tokens")
+    rotor_key=$(first_token "$rotor_key")
     local client_token
     client_token=$(first_token "$auth_token")
 

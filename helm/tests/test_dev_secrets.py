@@ -234,9 +234,9 @@ class EnsureSecretsTest(unittest.TestCase):
     def test_a_client_key_is_one_token_when_the_server_list_has_several(self):
         self.secret_file("RAW_AUTH_TOKENS", "tokenA, tokenB")
         self.run_secrets()
-        # the lists a server accepts stay as they are
+        # the lists a server accepts are written one entry per token (servers compare entries as they are, so a space around a token would never match)
         for key in ("RAW_AUTH_TOKENS", "CONSOLE_RAW_AUTH_TOKENS"):
-            self.assertEqual(self.value(key), "tokenA, tokenB", key)
+            self.assertEqual(self.value(key), "tokenA,tokenB", key)
         # rotor's own list is seeded with one token, and every client key is one token
         for key in ("ROTOR_RAW_AUTH_TOKENS", "ROTOR_AUTH_KEY", "BULKER_AUTH_KEY", "SYNCCTL_AUTH_KEY"):
             self.assertEqual(self.value(key), "tokenA", key)
@@ -252,20 +252,53 @@ class EnsureSecretsTest(unittest.TestCase):
 
     # A token list is split on commas over the WHOLE value, as the servers do: a value that spans lines (a Secret written from a file, a list kept readable) is not
     # read up to its first newline. An entry that is blank (empty, spaces, a newline) is no token, in the shell, in Go and in rotor alike.
-    def test_a_provisioned_rotor_list_that_spans_lines_is_kept(self):
+    # The servers compare each entry AS IT IS (console: findServiceAccount, bulker: the router), so what is written is one clean entry per token: a blank entry
+    # in the list the console reads is a credential a blank bearer secret could match, and a token with a space around it is one no client sends (review of 7 Dec).
+    def test_a_provisioned_rotor_list_that_spans_lines_is_kept_as_its_tokens(self):
         self.secret_file("RAW_AUTH_TOKENS", "existing-token")
         self.secret_file("ROTOR_RAW_AUTH_TOKENS", ",\n,rotor-token")
         self.secret_file("ROTOR_AUTH_KEY", "rotor-token")
         self.run_secrets()
-        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), ",\n,rotor-token")
+        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "rotor-token")
         self.assertEqual(self.value("ROTOR_AUTH_KEY"), "rotor-token")
 
-    def test_the_first_token_of_a_server_list_that_spans_lines_is_the_client_token(self):
+    def test_a_server_list_that_spans_lines_is_written_without_blank_entries(self):
         self.secret_file("RAW_AUTH_TOKENS", ",\n tokenX \n,tokenY")
         self.run_secrets()
-        self.assertEqual(self.value("RAW_AUTH_TOKENS"), ",\n tokenX \n,tokenY", "the list a server accepts stays as it was")
-        for key in ("ROTOR_RAW_AUTH_TOKENS", "ROTOR_AUTH_KEY", "BULKER_AUTH_KEY"):
+        for key in ("RAW_AUTH_TOKENS", "CONSOLE_RAW_AUTH_TOKENS"):
+            self.assertEqual(self.value(key), "tokenX,tokenY", key)
+        for key in ("ROTOR_RAW_AUTH_TOKENS", "ROTOR_AUTH_KEY", "BULKER_AUTH_KEY", "SYNCCTL_AUTH_KEY"):
             self.assertEqual(self.value(key), "tokenX", key)
+
+    def test_a_provisioned_client_key_is_sent_as_one_clean_token(self):
+        self.secret_file("RAW_AUTH_TOKENS", "tokenX")
+        self.secret_file("ROTOR_RAW_AUTH_TOKENS", "rotor-token")
+        self.secret_file("ROTOR_AUTH_KEY", " rotor-token \n")
+        self.run_secrets()
+        self.assertEqual(self.value("ROTOR_AUTH_KEY"), "rotor-token")
+
+    def test_the_console_list_never_holds_a_blank_entry(self):
+        # a first line of only blanks, a token after it: the old parser kept the blanks and the console compares them as they are
+        for raw in (" \n,tokenX", " ,\t,tokenX", ",,tokenX,,", "\ntokenX\n"):
+            with self.subTest(raw=raw):
+                self.secret_file("RAW_AUTH_TOKENS", raw)
+                self.run_secrets()
+                for key in ("RAW_AUTH_TOKENS", "CONSOLE_RAW_AUTH_TOKENS", "ROTOR_RAW_AUTH_TOKENS"):
+                    entries = self.value(key).split(",")
+                    self.assertEqual(entries, ["tokenX"], f"{key} of {raw!r}")
+
+    # What a client sends must be accepted by the servers as it is sent: every client key is one entry of the list the servers read, compared as it is.
+    def test_every_client_key_is_an_entry_the_servers_accept_as_sent(self):
+        self.secret_file("RAW_AUTH_TOKENS", ",\n tokenX \n,tokenY")
+        self.run_secrets()
+        server_entries = self.value("RAW_AUTH_TOKENS").split(",")
+        console_entries = self.value("CONSOLE_RAW_AUTH_TOKENS").split(",")
+        rotor_entries = self.value("ROTOR_RAW_AUTH_TOKENS").split(",")
+        for key in ("BULKER_AUTH_KEY", "SYNCCTL_AUTH_KEY"):
+            self.assertIn(self.value(key), server_entries, key)
+        for key in ("REPOSITORY_AUTH_TOKEN", "CONSOLE_TOKEN", "CONFIG_SOURCE_HTTP_AUTH_TOKEN"):
+            self.assertIn(self.value(key).split(":", 1)[1], console_entries, key)
+        self.assertIn(self.value("ROTOR_AUTH_KEY"), rotor_entries)
 
 
 if __name__ == "__main__":
