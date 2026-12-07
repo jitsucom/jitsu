@@ -616,10 +616,11 @@ ensure_secrets() {
         log_info "Reusing existing AUTH_TOKEN from secret 'jitsu-secrets'"
     fi
 
-    # the lists are written in their clean form, and what every client sends is one token of it
+    # The list the servers read (RAW_AUTH_TOKENS, copied to CONSOLE_RAW_AUTH_TOKENS) is written in its clean form, and what every client sends is one token of it.
+    # What was provisioned for rotor is NOT rewritten: rotor compares what follows "Bearer " as it is, so a token with a leading space can be a working
+    # credential, and ROTOR_AUTH_KEY can be checked against a hash in ROTOR_AUTH_TOKENS; trimming or cutting either would roll rotor and profiles and leave
+    # callers with a credential that no longer matches. Only what the script seeds from the client token is clean.
     auth_token=$(clean_tokens "$auth_token")
-    rotor_tokens=$(clean_tokens "$rotor_tokens")
-    rotor_key=$(first_token "$rotor_key")
     local client_token
     client_token=$(first_token "$auth_token")
 

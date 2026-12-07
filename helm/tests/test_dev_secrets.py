@@ -254,12 +254,12 @@ class EnsureSecretsTest(unittest.TestCase):
     # read up to its first newline. An entry that is blank (empty, spaces, a newline) is no token, in the shell, in Go and in rotor alike.
     # The servers compare each entry AS IT IS (console: findServiceAccount, bulker: the router), so what is written is one clean entry per token: a blank entry
     # in the list the console reads is a credential a blank bearer secret could match, and a token with a space around it is one no client sends (review of 7 Dec).
-    def test_a_provisioned_rotor_list_that_spans_lines_is_kept_as_its_tokens(self):
+    def test_a_provisioned_rotor_list_that_spans_lines_is_kept_as_it_is(self):
         self.secret_file("RAW_AUTH_TOKENS", "existing-token")
         self.secret_file("ROTOR_RAW_AUTH_TOKENS", ",\n,rotor-token")
         self.secret_file("ROTOR_AUTH_KEY", "rotor-token")
         self.run_secrets()
-        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "rotor-token")
+        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), ",\n,rotor-token")
         self.assertEqual(self.value("ROTOR_AUTH_KEY"), "rotor-token")
 
     def test_a_server_list_that_spans_lines_is_written_without_blank_entries(self):
@@ -270,12 +270,23 @@ class EnsureSecretsTest(unittest.TestCase):
         for key in ("ROTOR_RAW_AUTH_TOKENS", "ROTOR_AUTH_KEY", "BULKER_AUTH_KEY", "SYNCCTL_AUTH_KEY"):
             self.assertEqual(self.value(key), "tokenX", key)
 
-    def test_a_provisioned_client_key_is_sent_as_one_clean_token(self):
+    # What somebody provisioned for rotor is theirs: rotor compares what follows "Bearer " as it is, so a token with a leading space can be a working credential,
+    # and a ROTOR_AUTH_KEY can be checked against a hash in ROTOR_AUTH_TOKENS. Rewriting either (trimming, cutting at a comma) would roll rotor and profiles and
+    # leave callers with a credential that no longer matches (review of 7 Dec). Only the list the script seeds or derives is written in the clean form.
+    def test_a_provisioned_rotor_list_and_key_are_kept_byte_for_byte(self):
         self.secret_file("RAW_AUTH_TOKENS", "tokenX")
-        self.secret_file("ROTOR_RAW_AUTH_TOKENS", "rotor-token")
-        self.secret_file("ROTOR_AUTH_KEY", " rotor-token \n")
+        self.secret_file("ROTOR_RAW_AUTH_TOKENS", " lead-space-token,other")
+        self.secret_file("ROTOR_AUTH_KEY", " lead-space-token")
         self.run_secrets()
-        self.assertEqual(self.value("ROTOR_AUTH_KEY"), "rotor-token")
+        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), " lead-space-token,other")
+        self.assertEqual(self.value("ROTOR_AUTH_KEY"), " lead-space-token")
+
+    def test_a_provisioned_rotor_key_with_a_comma_is_not_cut(self):
+        self.secret_file("RAW_AUTH_TOKENS", "tokenX")
+        self.secret_file("ROTOR_RAW_AUTH_TOKENS", "hash-of-the-key-is-configured-elsewhere")
+        self.secret_file("ROTOR_AUTH_KEY", "part-one,part-two")
+        self.run_secrets()
+        self.assertEqual(self.value("ROTOR_AUTH_KEY"), "part-one,part-two")
 
     def test_the_console_list_never_holds_a_blank_entry(self):
         # a first line of only blanks, a token after it: the old parser kept the blanks and the console compares them as they are
