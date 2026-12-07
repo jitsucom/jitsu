@@ -184,15 +184,15 @@ export function fieldKindsFromSpec(specs: any): ServiceFieldKinds | undefined {
     return undefined;
   }
   const kinds = new ServiceFieldKinds();
-  // how many times a path is declared (a field can be declared in several oneOf branches) and with which defaults
-  const declarations = new Map<string, { count: number; defaults: unknown[] }>();
+  // every declaration of a path: a field is declared under the properties of its object (shared by every branch) and/or in the branches (oneOf, anyOf)
+  const declarations = new Map<string, Array<{ inBranch: boolean; hasDefault: boolean; value?: unknown }>>();
   const set = (path: string, kind: FieldKind) => {
     const known = kinds.get(path);
     if (known === undefined || KIND_RANK[kind] > KIND_RANK[known]) {
       kinds.set(path, kind);
     }
   };
-  const walk = (props: any, basePath: string) => {
+  const walk = (props: any, basePath: string, inBranch: boolean) => {
     for (const [key, schema] of Object.entries(props)) {
       if (!isPlainObject(schema)) {
         continue;
@@ -200,29 +200,34 @@ export function fieldKindsFromSpec(specs: any): ServiceFieldKinds | undefined {
       const path = `${basePath}.${key}`;
       const kind = kindOfSpecField(schema);
       set(path, kind);
-      const declared = declarations.get(path) ?? { count: 0, defaults: [] };
-      declared.count++;
-      if ((schema as any).default !== undefined && kind !== "container" && kind !== "secret") {
-        declared.defaults.push((schema as any).default);
-      }
+      const hasDefault = (schema as any).default !== undefined && kind !== "container" && kind !== "secret";
+      const declared = declarations.get(path) ?? [];
+      declared.push({ inBranch, hasDefault, value: hasDefault ? (schema as any).default : undefined });
       declarations.set(path, declared);
       for (const option of [...((schema as any).oneOf ?? []), ...((schema as any).anyOf ?? [])]) {
         if (isPlainObject(option?.properties)) {
-          walk(option.properties, path);
+          walk(option.properties, path, true);
         }
       }
       if (isPlainObject((schema as any).properties)) {
-        walk((schema as any).properties, path);
+        walk((schema as any).properties, path, inBranch);
       }
     }
   };
-  walk(properties, "credentials");
-  // An omitted field means its default only when there is ONE default to mean: every declaration of the path has the same one. With several branches that
-  // disagree (or only some of them giving a default) the stored config says elsewhere which branch it uses, and exempting any of them would let an explicit
-  // value of another branch pass with the saved credentials.
+  walk(properties, "credentials", false);
+  // An omitted field means its default only when there is ONE default to mean. The editor fills in the default of the branch the stored config uses, and the
+  // stored config says elsewhere which one that is, so with defaults that disagree, exempting any of them would let an explicit value of another branch pass
+  // with the saved credentials. A default declared under the properties of the object is shared by every branch, and a branch that only constrains the field
+  // (or repeats the default) inherits it. Without a shared default every branch must give the same one: a branch without one has no value to omit.
   for (const [path, declared] of declarations) {
-    if (declared.defaults.length === declared.count && declared.defaults.every(d => isEqual(d, declared.defaults[0]))) {
-      kinds.defaults.set(path, declared.defaults[0]);
+    const given = declared.filter(d => d.hasDefault);
+    if (given.length === 0 || !given.every(d => isEqual(d.value, given[0].value))) {
+      continue;
+    }
+    const shared = given.some(d => !d.inBranch);
+    const everyBranchGives = declared.filter(d => d.inBranch).every(d => d.hasDefault);
+    if (shared || everyBranchGives) {
+      kinds.defaults.set(path, given[0].value);
     }
   }
   return kinds;
