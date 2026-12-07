@@ -140,6 +140,9 @@ func inspectArgs(e ast.Expr, names *[]string) {
 		inspectArgs(v.X, names)
 	case *ast.IndexExpr:
 		inspectArgs(v.X, names)
+	case *ast.SliceExpr:
+		// a slice prints the text of its operand: connectionConfig[:] is the configuration
+		inspectArgs(v.X, names)
 	case *ast.BinaryExpr:
 		inspectArgs(v.X, names)
 		inspectArgs(v.Y, names)
@@ -207,6 +210,10 @@ func TestCheckerFindsAConfigInALogCall(t *testing.T) {
 		{`func f(){ log.Infof("x %v", utils.MapNVL(destinationConfig, "destinationType", cfg)) }`, "cfg"},
 		{`func f(){ log.Infof("x %v", utils.MapNVL(destinationConfig, "id", password)) }`, "password"},
 		{`func f(){ log.Infof("x %v", utils.MapNVL(destinationConfig, "id", utils.MapNVL(destinationConfig, "credentials", ""))) }`, "destinationConfig"},
+		// a slice of a configuration prints the same text as the configuration (review of 7 Dec 2026)
+		{`func f(){ log.Infof("x %s", connectionConfig[:]) }`, "connectionConfig"},
+		{`func f(){ log.Infof("x %s", cfg[10:20]) }`, "cfg"},
+		{`func f(){ log.Infof("x %s", string(rawConfig[:n])) }`, "rawConfig"},
 	} {
 		got, err := findSecretsInLogCalls("x.go", "package p\n"+tc.code)
 		if err != nil || len(got) == 0 || got[0].name != tc.name {

@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"os"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jitsucom/bulker/jitsubase/appbase"
+	"github.com/sirupsen/logrus"
 )
 
 // JITSU-302: refresh() of the Postgres configuration source, driven by a fake database. A row whose configuration fails to parse is skipped on its own:
@@ -139,5 +142,72 @@ func TestRefreshDoesNotTurnQuotedTextIntoASyntaxLocation(t *testing.T) {
 	}
 	if !strings.Contains(logged, "failed to parse config for destination quoted") {
 		t.Errorf("the failure should still be logged:\n%s", logged)
+	}
+}
+
+// A row that fails to parse must not take a working destination away: the repository keeps the last configuration that parsed for that id, so ingestion for it
+// does not turn into 404 until the row is fixed (review of 7 Dec 2026). What it must not do is store the half decoded one.
+func TestRefreshKeepsTheLastGoodConfigWhenARowStopsParsing(t *testing.T) {
+	buf := captureLogs(t)
+	r := newTestSource([][3]string{{"d1", "destination", `{ "id": "d1", "type": "postgres", "usesBulker": true, "credentials": { "password": "FIRST-GOOD" } }`}})
+	r.refresh(false)
+	first := (*r.connections.Load())["d1"]
+	if first == nil || !first.UsesBulker {
+		t.Fatalf("the first refresh should load the destination")
+	}
+
+	// the same destination, now with a row that fails to parse after its routing fields (a truncated write, a bad updatedAt)
+	r.dbpool.(*fakeConfigDB).rows = [][3]string{
+		{"d1", "destination", `{ "id": "d1", "type": "postgres", "usesBulker": true, "credentials": { "password": "ROW-NOW-BROKEN" `},
+		{"d2", "destination", `{ "id": "d2", "usesBulker": true, "credentials": { "password": "NEVER-PARSED" `},
+	}
+	r.refresh(false)
+
+	connections := *r.connections.Load()
+	if connections["d1"] != first {
+		t.Errorf("the destination that stopped parsing should keep its last good configuration, got %v", connections["d1"])
+	}
+	if connections["d2"] != nil {
+		t.Errorf("a destination that never parsed must not be stored half decoded")
+	}
+	logged := buf.String()
+	for _, secret := range []string{"ROW-NOW-BROKEN", "NEVER-PARSED"} {
+		if strings.Contains(logged, secret) {
+			t.Errorf("a configuration value reached the logs: %q\n%s", secret, logged)
+		}
+	}
+	if !strings.Contains(logged, "failed to parse config for destination d1") {
+		t.Errorf("the operator should still learn which destination failed:\n%s", logged)
+	}
+}
+
+// The cache file holds the credentials of every destination, and storeCached truncates it before it writes, so an interrupted write leaves a file that stops
+// in the middle of one. Reading it back must not print the text around the failure (review of 7 Dec 2026).
+func TestLoadCachedDoesNotLogTheCredentialsOfATruncatedCache(t *testing.T) {
+	buf := captureLogs(t)
+	exits := 0
+	logger := logrus.StandardLogger()
+	oldExit := logger.ExitFunc
+	logger.ExitFunc = func(int) { exits++ }
+	t.Cleanup(func() { logger.ExitFunc = oldExit })
+
+	dir := t.TempDir()
+	truncated := `{"destinations":{"d1":{"id":"d1","type":"postgres","usesBulker":true,"credentials":{"password":"CACHE-SECRET-VALUE","host":"db.internal"`
+	if err := os.WriteFile(path.Join(dir, "repository.json"), []byte(truncated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := newTestSource(nil)
+	r.cacheDir = dir
+
+	r.loadCached()
+
+	logged := buf.String()
+	for _, leaked := range []string{"CACHE-SECRET-VALUE", "db.internal"} {
+		if strings.Contains(logged, leaked) {
+			t.Errorf("a cached configuration value reached the logs: %q\n%s", leaked, logged)
+		}
+	}
+	if exits != 1 || !strings.Contains(logged, "Error unmarshalling cached repository") {
+		t.Errorf("a cache that does not parse is still fatal, and says so (exits=%d):\n%s", exits, logged)
 	}
 }

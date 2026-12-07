@@ -91,7 +91,9 @@ func (r *PostgresConfigurationSource) loadCached() {
 	repositoryCache := RepositoryCache{}
 	err = jsoniter.Unmarshal(payload, &repositoryCache)
 	if err != nil {
-		r.Fatalf("Error unmarshalling cached repository: %v\nCannot serve without repository. Exitting...", err)
+		// the text of a decoder error quotes the bytes around the failure, and this file holds the credentials of every destination: a write that was
+		// interrupted leaves it cut in the middle of one
+		r.Fatalf("Error unmarshalling cached repository: %s\nCannot serve without repository. Exitting...", utils.DescribeConfigError(utils.DecoderJSON, err))
 		return
 	}
 	r.connections.Store(&repositoryCache.Connections)
@@ -129,6 +131,11 @@ func (r *PostgresConfigurationSource) storeCached(payload RepositoryCache) {
 func (r *PostgresConfigurationSource) refresh(notify bool) {
 	start := time.Now()
 	connections := map[string]*DestinationConfig{}
+	// what the last refresh (or the cache) loaded: the configuration a destination keeps when its row stops parsing
+	previous := map[string]*DestinationConfig{}
+	if p := r.connections.Load(); p != nil {
+		previous = *p
+	}
 	var err error
 	defer func() {
 		if err != nil {
@@ -185,6 +192,11 @@ func (r *PostgresConfigurationSource) refresh(notify bool) {
 		if parseErr := jsoniter.UnmarshalFromString(connectionConfig, &c); parseErr != nil {
 			metrics.ConfigurationSourceError("parse_error").Inc()
 			r.Errorf("failed to parse config for destination %s: %s (%d bytes, not logged)", connectionId, utils.DescribeConfigError(utils.DecoderJSON, parseErr), len(connectionConfig))
+			// The half decoded config is not stored, but a destination that parsed before keeps its last good configuration: dropping it would turn the
+			// ingestion for it into 404 until the row is fixed (review of 7 Dec 2026).
+			if last := previous[connectionId]; last != nil {
+				connections[connectionId] = last
+			}
 			continue
 		}
 		if c.UsesBulker || tp == "sync" {
