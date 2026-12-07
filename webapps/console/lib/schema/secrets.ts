@@ -215,19 +215,14 @@ export function fieldKindsFromSpec(specs: any): ServiceFieldKinds | undefined {
     }
   };
   walk(properties, "credentials", false);
-  // An omitted field means its default only when there is ONE default to mean. The editor fills in the default of the branch the stored config uses, and the
-  // stored config says elsewhere which one that is, so with defaults that disagree, exempting any of them would let an explicit value of another branch pass
-  // with the saved credentials. A default declared under the properties of the object is shared by every branch, and a branch that only constrains the field
-  // (or repeats the default) inherits it. Without a shared default every branch must give the same one: a branch without one has no value to omit.
+  // An omitted field means its default only where the spec is unambiguous: the field is declared ONCE and outside every oneOf/anyOf branch. A field that
+  // appears in branches (alone, repeated, or next to a default under the properties of its object) has a default that depends on the branch the stored config
+  // uses, and the editor (which fills in the default of the selected branch) and the connection check (which applies none) do not read it the same way, so
+  // exempting any of them could let a changed host pass with the saved credentials. Three rounds of review of 7 Dec 2026 narrowed this rule to its present form;
+  // the price is one more password entry when a service with a defaulted branch field is renamed.
   for (const [path, declared] of declarations) {
-    const given = declared.filter(d => d.hasDefault);
-    if (given.length === 0 || !given.every(d => isEqual(d.value, given[0].value))) {
-      continue;
-    }
-    const shared = given.some(d => !d.inBranch);
-    const everyBranchGives = declared.filter(d => d.inBranch).every(d => d.hasDefault);
-    if (shared || everyBranchGives) {
-      kinds.defaults.set(path, given[0].value);
+    if (declared.length === 1 && !declared[0].inBranch && declared[0].hasDefault) {
+      kinds.defaults.set(path, declared[0].value);
     }
   }
   return kinds;

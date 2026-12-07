@@ -240,96 +240,57 @@ describe("changedConnectionTargets with the kinds of a spec", () => {
     ).toEqual(["credentials.shop_domain"]);
   });
 
-  // A field can be declared in several `oneOf` branches, each with its own default, and the stored config says which branch it uses somewhere else. An omitted
-  // field then has no single default: exempting "the first one" would let an explicit value of another branch pass, and the saved token would go to that host
-  // (review of 7 Dec 2026). A default is exempt only when EVERY declaration of the path has the same default.
-  it("exempts a default only when every declaration of the field has the same one", () => {
-    const branches = (...endpoints: Array<Record<string, any>>) =>
+  // The default of a field is exempt only where the spec is unambiguous: the field is declared ONCE, outside any oneOf/anyOf branch. A field that appears in
+  // branches (alone, repeated, or next to a default under the object's own `properties`) has a default that depends on the branch the stored config uses, and the
+  // editor and the connection check do not apply the connector's defaults the same way: exempting any of them let a changed host pass with the saved token (reviews
+  // of 7 Dec 2026, three rounds). The price is one more password entry when such a service is renamed.
+  it("exempts a default only for a field declared once, outside every branch", () => {
+    const A = "a.example.com";
+    const kindsOf = (mode: Record<string, any>) =>
       fieldKindsFromSpec(
-        spec({
-          mode: { type: "object", oneOf: endpoints.map(endpoint => ({ properties: { endpoint } })) },
-          api_key: { type: "string", airbyte_secret: true },
-        })
+        spec({ mode: { type: "object", ...mode }, api_key: { type: "string", airbyte_secret: true } })
       )!;
     const stored = service({ mode: {}, api_key: "real-key" });
-    const set = (value: string) => ({ ...stored, credentials: { mode: { endpoint: value }, api_key: MASKED_SECRET } });
-    const changed = (k: ReturnType<typeof branches>, value: string) => changedConnectionTargets(set(value), stored, k);
-
-    // two branches, two defaults: whichever the stored config uses, an explicit value is a change
-    const different = branches(
-      { type: "string", default: "a.example.com" },
-      { type: "string", default: "b.example.com" }
-    );
-    expect(changed(different, "a.example.com")).toEqual(["credentials.mode.endpoint"]);
-    expect(changed(different, "b.example.com")).toEqual(["credentials.mode.endpoint"]);
-    expect(
-      changedTargetFieldsBetween(
-        { ...stored, credentials: { mode: { endpoint: "a.example.com" }, api_key: "real-key" } },
-        stored,
-        different
-      )
-    ).toEqual(["credentials.mode.endpoint"]);
-    // the same default in both: the omitted field means that value
-    const same = branches({ type: "string", default: "a.example.com" }, { type: "string", default: "a.example.com" });
-    expect(changed(same, "a.example.com")).toEqual([]);
-    expect(changed(same, "b.example.com")).toEqual(["credentials.mode.endpoint"]);
-    // a default in only one branch: in the other the omitted field has none, so it is not exempt
-    const partial = branches({ type: "string", default: "a.example.com" }, { type: "string" });
-    expect(changed(partial, "a.example.com")).toEqual(["credentials.mode.endpoint"]);
-    // a field declared once keeps its exemption
-    const once = branches({ type: "string", default: "a.example.com" });
-    expect(changed(once, "a.example.com")).toEqual([]);
-  });
-
-  // A default declared under the object's own `properties` is shared: it applies to every branch, and a branch that does not give its own (it only constrains the
-  // field, or repeats the shared one) inherits it. The editor fills in the default of the SELECTED branch, so the default of such a field is the shared one
-  // (review of 7 Dec 2026). A branch with a DIFFERENT default, or branches with defaults and no shared one for the rest, are still ambiguous.
-  it("takes a default declared under properties as the one of every branch that does not give another", () => {
-    const withShared = (shared: Record<string, any> | undefined, ...branches: Array<Record<string, any>>) =>
-      fieldKindsFromSpec(
-        spec({
-          mode: {
-            type: "object",
-            ...(shared ? { properties: { endpoint: shared } } : {}),
-            oneOf: branches.map(endpoint => ({ properties: { endpoint } })),
-          },
-          api_key: { type: "string", airbyte_secret: true },
-        })
-      )!;
-    const stored = service({ mode: {}, api_key: "real-key" });
-    const changed = (k: ReturnType<typeof withShared>, value: string) =>
+    const changed = (k: ReturnType<typeof kindsOf>, value: string) =>
       changedConnectionTargets(
         { ...stored, credentials: { mode: { endpoint: value }, api_key: MASKED_SECRET } },
         stored,
         k
       );
-    const A = "a.example.com";
+    const branches = (...endpoints: Array<Record<string, any>>) => ({
+      oneOf: endpoints.map(endpoint => ({ properties: { endpoint } })),
+    });
 
-    // shared default, one branch repeats it, another only constrains the field: the omitted field is the shared default
-    const bot = withShared(
-      { type: "string", default: A },
-      { type: "string", default: A },
-      { type: "string", enum: [A, "b.example.com"] }
-    );
-    expect(changed(bot, A)).toEqual([]);
-    expect(changed(bot, "b.example.com")).toEqual(["credentials.mode.endpoint"]);
-    // shared default and branches that only constrain it
-    const constrained = withShared({ type: "string", default: A }, { type: "string", const: A }, { type: "string" });
-    expect(changed(constrained, A)).toEqual([]);
-    // a branch with ANOTHER default: which one applies depends on the branch the stored config uses
-    const clash = withShared({ type: "string", default: A }, { type: "string", default: "b.example.com" });
-    expect(changed(clash, A)).toEqual(["credentials.mode.endpoint"]);
-    expect(changed(clash, "b.example.com")).toEqual(["credentials.mode.endpoint"]);
-    // no shared default: every branch must give the same one, as before
-    const branchesOnly = withShared(undefined, { type: "string", default: A }, { type: "string", default: A });
-    expect(changed(branchesOnly, A)).toEqual([]);
-    const onlyOne = withShared(undefined, { type: "string", default: A }, { type: "string" });
-    expect(changed(onlyOne, A)).toEqual(["credentials.mode.endpoint"]);
-    // the field is declared under properties without a default, and every branch gives the same one: the omitted field is that default
-    const inBranches = withShared({ type: "string" }, { type: "string", default: A }, { type: "string", default: A });
-    expect(changed(inBranches, A)).toEqual([]);
-    const inOneBranch = withShared({ type: "string" }, { type: "string", default: A }, { type: "string" });
-    expect(changed(inOneBranch, A)).toEqual(["credentials.mode.endpoint"]);
+    // declared once, under the object's properties: the omitted field is the default (the editor fills it in)
+    expect(changed(kindsOf({ properties: { endpoint: { type: "string", default: A } } }), A)).toEqual([]);
+    // every declaration in a branch is a change, whatever the defaults say
+    for (const [name, mode] of Object.entries({
+      "one branch with a default": branches({ type: "string", default: A }),
+      "two branches with the same default": branches({ type: "string", default: A }, { type: "string", default: A }),
+      "two branches with different defaults": branches(
+        { type: "string", default: A },
+        { type: "string", default: "b.example.com" }
+      ),
+      "a default in one branch only": branches({ type: "string", default: A }, { type: "string" }),
+      "a shared default, one branch repeating it, another constraining": {
+        properties: { endpoint: { type: "string", default: A } },
+        ...branches({ type: "string", default: A }, { type: "string", enum: [A, "b.example.com"] }),
+      },
+      "a shared default and a branch with another one": {
+        properties: { endpoint: { type: "string", default: A } },
+        ...branches({ type: "string", default: "b.example.com" }),
+      },
+      "a shared default and a branch that only constrains": {
+        properties: { endpoint: { type: "string", default: A } },
+        ...branches({ type: "string", const: A }),
+      },
+    })) {
+      expect(changed(kindsOf(mode), A), name).toEqual(["credentials.mode.endpoint"]);
+    }
+    // another value of a field declared once is a change as before
+    expect(changed(kindsOf({ properties: { endpoint: { type: "string", default: A } } }), "b.example.com")).toEqual([
+      "credentials.mode.endpoint",
+    ]);
   });
 
   it("does not treat a date as a target by its name, so changing one does not ask for the secrets again", () => {
