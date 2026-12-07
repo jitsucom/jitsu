@@ -21,6 +21,13 @@ func TestRedactedURLKeepsOnlyWhereItPoints(t *testing.T) {
 		// redigo accepts an empty host: it connects to localhost:6379, with the database of the path (review of 7 Dec 2026)
 		"redis://:example@/1":  "redis:///1",
 		"rediss://u:s3cr3t@/0": "rediss:///0",
+		// redigo takes the database from the digits after the LAST slash (/(\\d*)\\z), so what precedes it is not part of the endpoint: keep host and database,
+		// drop the rest (review of 7 Dec 2026)
+		"redis://cache.internal/namespace/1": "redis://cache.internal/1",
+		"valkeys://h:1/2":                    "valkeys://h:1/2",
+		"redis://h/ns/":                      "redis://h",
+		"redis:///:s3cr3t@host/1":            "redis:///1",
+		"redis://host/:s3cr3t@x/1":           "redis://host/1",
 	} {
 		got := RedactedURL(in)
 		if got != want {
@@ -32,7 +39,7 @@ func TestRedactedURLKeepsOnlyWhereItPoints(t *testing.T) {
 func TestRedactedURLSaysNothingAboutWhatItCannotParse(t *testing.T) {
 	for _, in := range []string{"host:6379", "://s3cr3t@x", "redis://:s3cr3t@[::1", "%zz s3cr3t", "", "s3cr3t:password@x", "s3cr3t", "jdbc:s3cr3t",
 		// credentials that sit in the PATH, with an empty host or with a host (review of 7 Dec 2026): the path is printed, so it must not carry any
-		"redis:///:s3cr3t@host/1", "redis://host/:s3cr3t@x/1", "redis:////s3cr3t", "redis:///s3cr3t"} {
+		"redis:////s3cr3t", "redis:///s3cr3t", "redis://host/s3cr3t", "valkey://host/s3cr3t/x"} {
 		got := RedactedURL(in)
 		if strings.Contains(got, "s3cr3t") || strings.Contains(got, "@") {
 			t.Errorf("RedactedURL(%q) = %q: part of the input came back", in, got)
@@ -51,14 +58,24 @@ func TestErrorWithoutURLDropsTheURLAndKeepsTheReason(t *testing.T) {
 		"the url error": parseErr,
 		"a wrapped one": fmt.Errorf("dial: %w", parseErr),
 		"wrapped twice": fmt.Errorf("pool: %w", fmt.Errorf("dial: %w", parseErr)),
+		// redigo's own validation errors are plain text that quotes the part of the URL it rejected
+		"an invalid database": fmt.Errorf("invalid database: %s", ":s3cr3t@cache.internal"),
+		"an invalid scheme":   fmt.Errorf("invalid redis URL scheme: %s", "s3cr3t"),
+		"wrapped plain one":   fmt.Errorf("dial: %w", fmt.Errorf("invalid database: %s", ":s3cr3t@cache.internal")),
 	} {
 		got := ErrorWithoutURL(err)
 		if got == nil || strings.Contains(got.Error(), "s3cr3t") || strings.Contains(got.Error(), "@") {
 			t.Errorf("%s: the URL came back: %v", name, got)
 		}
-		if !strings.Contains(got.Error(), "invalid port") {
-			t.Errorf("%s: the reason should stay: %v", name, got)
+		// what net/url rejects is quoted in its reason too (invalid port ":s3cr3t"), so a failed parse says only that it failed
+		if !strings.Contains(got.Error(), "details withheld") {
+			t.Errorf("%s: expected the fixed phrase: %v", name, got)
 		}
+	}
+	// an error of a request that was made (not of parsing its URL) keeps its reason: a refused connection holds no credential
+	refused := &url.Error{Op: "Get", URL: "https://:s3cr3t@host/x", Err: errors.New("connection refused")}
+	if got := ErrorWithoutURL(refused); got == nil || strings.Contains(got.Error(), "s3cr3t") || !strings.Contains(got.Error(), "connection refused") {
+		t.Errorf("a failed request keeps its reason and loses its URL: %v", got)
 	}
 	if ErrorWithoutURL(nil) != nil {
 		t.Errorf("no error stays no error")

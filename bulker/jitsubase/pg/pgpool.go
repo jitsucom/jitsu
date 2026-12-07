@@ -2,7 +2,9 @@ package pg
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"regexp"
 	"strconv"
 	"time"
@@ -50,6 +52,12 @@ func poolConfig(url string, opts ...PoolOption) (*pgxpool.Config, error) {
 	if err != nil {
 		// The text of pgx's error quotes the connection string: it masks the password of the user info and prints the rest as it is, so a password given in the
 		// query (?password=...) came back, and the startup of a service prints this error in its panic at every log level. Say where the URL points.
+		// A file that the connection string names (the root certificate of PGSSLROOTCERT, a client certificate) that cannot be read is a different failure: it
+		// names a file, not a credential, and it is the only clue that tells an operator to check what is mounted.
+		var pathErr *fs.PathError
+		if errors.As(err, &pathErr) {
+			return nil, fmt.Errorf("Unable to create postgres connection pool: cannot read a file named by the connection string %s: %s %s: %v\n", utils.RedactedURL(url), pathErr.Op, pathErr.Path, pathErr.Err)
+		}
 		return nil, fmt.Errorf("Unable to create postgres connection pool: cannot parse the connection string %s (details withheld)\n", utils.RedactedURL(url))
 	}
 	// pgx forwards unknown URL query params to the server in the startup

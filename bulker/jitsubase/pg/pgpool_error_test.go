@@ -25,6 +25,23 @@ func TestPoolConfigErrorDoesNotRepeatTheConnectionString(t *testing.T) {
 			}
 		})
 	}
+	// A file that the connection string names (the root certificate of PGSSLROOTCERT) that cannot be read is a different failure: it names a file, not a
+	// credential, and it is the only clue that tells an operator to check what is mounted (review of 7 Dec 2026).
+	t.Run("a root certificate file that is missing", func(t *testing.T) {
+		t.Setenv("PGSSLROOTCERT", "/nonexistent/dir/ca.pem")
+		_, err := poolConfig("postgres://user:POOL-CERT-SECRET@db.internal/jitsu?sslmode=verify-full")
+		if err == nil {
+			t.Fatalf("expected the missing file to be reported")
+		}
+		for _, want := range []string{"/nonexistent/dir/ca.pem", "no such file", "db.internal"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the error should say %q: %v", want, err)
+			}
+		}
+		if strings.Contains(err.Error(), "POOL-CERT-SECRET") || strings.Contains(err.Error(), "cannot parse the connection string") {
+			t.Errorf("the credential came back, or a file error was called a parse failure: %v", err)
+		}
+	})
 	// where it points stays visible, so the operator knows which database it was about
 	_, err := poolConfig("postgres://user:x@db.internal/jitsu?connect_timeout=invalid")
 	if err == nil || !strings.Contains(err.Error(), "db.internal") {
