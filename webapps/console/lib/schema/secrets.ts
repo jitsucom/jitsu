@@ -184,6 +184,8 @@ export function fieldKindsFromSpec(specs: any): ServiceFieldKinds | undefined {
     return undefined;
   }
   const kinds = new ServiceFieldKinds();
+  // how many times a path is declared (a field can be declared in several oneOf branches) and with which defaults
+  const declarations = new Map<string, { count: number; defaults: unknown[] }>();
   const set = (path: string, kind: FieldKind) => {
     const known = kinds.get(path);
     if (known === undefined || KIND_RANK[kind] > KIND_RANK[known]) {
@@ -198,14 +200,12 @@ export function fieldKindsFromSpec(specs: any): ServiceFieldKinds | undefined {
       const path = `${basePath}.${key}`;
       const kind = kindOfSpecField(schema);
       set(path, kind);
-      if (
-        (schema as any).default !== undefined &&
-        kind !== "container" &&
-        kind !== "secret" &&
-        !kinds.defaults.has(path)
-      ) {
-        kinds.defaults.set(path, (schema as any).default);
+      const declared = declarations.get(path) ?? { count: 0, defaults: [] };
+      declared.count++;
+      if ((schema as any).default !== undefined && kind !== "container" && kind !== "secret") {
+        declared.defaults.push((schema as any).default);
       }
+      declarations.set(path, declared);
       for (const option of [...((schema as any).oneOf ?? []), ...((schema as any).anyOf ?? [])]) {
         if (isPlainObject(option?.properties)) {
           walk(option.properties, path);
@@ -217,6 +217,14 @@ export function fieldKindsFromSpec(specs: any): ServiceFieldKinds | undefined {
     }
   };
   walk(properties, "credentials");
+  // An omitted field means its default only when there is ONE default to mean: every declaration of the path has the same one. With several branches that
+  // disagree (or only some of them giving a default) the stored config says elsewhere which branch it uses, and exempting any of them would let an explicit
+  // value of another branch pass with the saved credentials.
+  for (const [path, declared] of declarations) {
+    if (declared.defaults.length === declared.count && declared.defaults.every(d => isEqual(d, declared.defaults[0]))) {
+      kinds.defaults.set(path, declared.defaults[0]);
+    }
+  }
   return kinds;
 }
 

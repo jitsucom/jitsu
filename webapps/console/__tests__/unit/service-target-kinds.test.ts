@@ -240,6 +240,47 @@ describe("changedConnectionTargets with the kinds of a spec", () => {
     ).toEqual(["credentials.shop_domain"]);
   });
 
+  // A field can be declared in several `oneOf` branches, each with its own default, and the stored config says which branch it uses somewhere else. An omitted
+  // field then has no single default: exempting "the first one" would let an explicit value of another branch pass, and the saved token would go to that host
+  // (review of 7 Dec 2026). A default is exempt only when EVERY declaration of the path has the same default.
+  it("exempts a default only when every declaration of the field has the same one", () => {
+    const branches = (...endpoints: Array<Record<string, any>>) =>
+      fieldKindsFromSpec(
+        spec({
+          mode: { type: "object", oneOf: endpoints.map(endpoint => ({ properties: { endpoint } })) },
+          api_key: { type: "string", airbyte_secret: true },
+        })
+      )!;
+    const stored = service({ mode: {}, api_key: "real-key" });
+    const set = (value: string) => ({ ...stored, credentials: { mode: { endpoint: value }, api_key: MASKED_SECRET } });
+    const changed = (k: ReturnType<typeof branches>, value: string) => changedConnectionTargets(set(value), stored, k);
+
+    // two branches, two defaults: whichever the stored config uses, an explicit value is a change
+    const different = branches(
+      { type: "string", default: "a.example.com" },
+      { type: "string", default: "b.example.com" }
+    );
+    expect(changed(different, "a.example.com")).toEqual(["credentials.mode.endpoint"]);
+    expect(changed(different, "b.example.com")).toEqual(["credentials.mode.endpoint"]);
+    expect(
+      changedTargetFieldsBetween(
+        { ...stored, credentials: { mode: { endpoint: "a.example.com" }, api_key: "real-key" } },
+        stored,
+        different
+      )
+    ).toEqual(["credentials.mode.endpoint"]);
+    // the same default in both: the omitted field means that value
+    const same = branches({ type: "string", default: "a.example.com" }, { type: "string", default: "a.example.com" });
+    expect(changed(same, "a.example.com")).toEqual([]);
+    expect(changed(same, "b.example.com")).toEqual(["credentials.mode.endpoint"]);
+    // a default in only one branch: in the other the omitted field has none, so it is not exempt
+    const partial = branches({ type: "string", default: "a.example.com" }, { type: "string" });
+    expect(changed(partial, "a.example.com")).toEqual(["credentials.mode.endpoint"]);
+    // a field declared once keeps its exemption
+    const once = branches({ type: "string", default: "a.example.com" });
+    expect(changed(once, "a.example.com")).toEqual([]);
+  });
+
   it("does not treat a date as a target by its name, so changing one does not ask for the secrets again", () => {
     const k = fieldKindsFromSpec(
       spec({
