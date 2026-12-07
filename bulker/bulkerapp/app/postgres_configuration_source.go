@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jitsucom/bulker/bulkerapp/metrics"
 	"github.com/jitsucom/bulker/jitsubase/appbase"
 	"github.com/jitsucom/bulker/jitsubase/jsoniter"
@@ -21,9 +20,16 @@ import (
 
 const SQLLastUpdatedQuery = `select * from last_updated`
 
+// configDB is what the source needs from its database pool (*pgxpool.Pool satisfies it), so a test can drive refresh() without a database.
+type configDB interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	Close()
+}
+
 type PostgresConfigurationSource struct {
 	appbase.Service
-	dbpool           *pgxpool.Pool
+	dbpool           configDB
 	changesChan      chan bool
 	refreshPeriodSec int
 	inited           atomic.Bool
@@ -173,10 +179,13 @@ func (r *PostgresConfigurationSource) refresh(notify bool) {
 		}
 		//r.Infof("Stream %s: %s", streamId, streamConfig)
 		c := DestinationConfig{}
-		err = jsoniter.UnmarshalFromString(connectionConfig, &c)
-		if err != nil {
+		// A row that does not parse is skipped on its own. Its error is local: the function-level `err` would make the deferred handler report the whole
+		// refresh as failed and log the raw decoder error, which quotes the configuration (credentials included); and the half decoded config must not
+		// be stored, whatever its type.
+		if parseErr := jsoniter.UnmarshalFromString(connectionConfig, &c); parseErr != nil {
 			metrics.ConfigurationSourceError("parse_error").Inc()
-			r.Errorf("failed to parse config for destination %s: %s (%d bytes, not logged)", connectionId, utils.DescribeConfigError(err), len(connectionConfig))
+			r.Errorf("failed to parse config for destination %s: %s (%d bytes, not logged)", connectionId, utils.DescribeConfigError(parseErr), len(connectionConfig))
+			continue
 		}
 		if c.UsesBulker || tp == "sync" {
 			connections[connectionId] = &c
