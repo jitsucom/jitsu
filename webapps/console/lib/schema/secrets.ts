@@ -46,6 +46,177 @@ export function getDestinationTargetKeys(destinationType: string): string[] {
 }
 
 /**
+ * What a field of a connector spec can do to the connection (JITSU-285). A spec has no marker for "this is where the credentials are sent", and none of
+ * the specs in use carry `format: uri` or `hostname` (read-only query of the connectors in use on 7 Dec 2026: `format` is only ever `date` or `date-time`).
+ * What a spec can say is that a field CANNOT move the connection:
+ * - `secret`: `airbyte_secret`, handled as a secret
+ * - `harmless`: a date or date-time, an `enum` or `const` (a closed list), or anything that is not a string (number, boolean)
+ * - `container`: an object, looked into field by field
+ * - `free`: any other string (and a list of strings): free text that may be a host, a URL or a domain
+ */
+export type FieldKind = "secret" | "harmless" | "container" | "free";
+export type ServiceFieldKinds = Map<string, FieldKind>;
+
+// A free-form string that is on this list is an identifier or a setting that cannot move the connection, so a changed one does not make the user enter the
+// secrets again. Reviewed against the 378 fields of the connector specs in use on 7 Dec 2026 (200 of them free-form strings). A name that is NOT here
+// is treated as a target when it changes: a field a connector adds later is safe until someone classifies it, at the price of one more password entry.
+// `jdbc_url_params` and `reader_options` are deliberately absent: JDBC properties and file reader options can carry a proxy or a socket factory.
+const HARMLESS_FIELD_NAMES = new Set([
+  "client_id",
+  "username",
+  "user",
+  "tunnel_user",
+  "email",
+  "account_id",
+  "account_username",
+  "dataset_id",
+  "dataset_name",
+  "spreadsheet_id",
+  "site_id",
+  "project_id",
+  "job_project_id",
+  "project_key",
+  "page_id",
+  "customer_id",
+  "login_customer_id",
+  "property_id",
+  "location_id",
+  "group_id",
+  "tenant_id",
+  "orgid",
+  "database",
+  "database_name",
+  "schema",
+  "auth_source",
+  "start_date",
+  "end_date",
+  "start_datetime",
+  "timezone",
+  "project_timezone",
+  "server_time_zone",
+  "server_timezone",
+  "period",
+  "region",
+  "region_name",
+  "domain_region",
+  "data_center",
+  "bucket",
+  "role_arn",
+  "aws_access_key_id",
+  "port",
+  "path",
+  "folder_path",
+  "branch",
+  "repository",
+  "groups",
+  "projects",
+  "topic_partitions",
+  "topic_pattern",
+  "test_topic",
+  "attributes_to_return",
+  "search_query",
+  "custom_reports",
+]);
+
+const KIND_RANK: Record<FieldKind, number> = { free: 3, container: 2, secret: 1, harmless: 0 };
+
+function kindOfSpecField(schema: any): FieldKind {
+  if (schema.airbyte_secret === true) {
+    return "secret";
+  }
+  const hasOptions = [...(schema.oneOf ?? []), ...(schema.anyOf ?? [])].some((o: any) => isPlainObject(o?.properties));
+  if (schema.type === "object" || isPlainObject(schema.properties) || hasOptions) {
+    return "container";
+  }
+  if ("const" in schema || Array.isArray(schema.enum)) {
+    return "harmless";
+  }
+  const types: string[] = Array.isArray(schema.type) ? schema.type : schema.type ? [schema.type] : [];
+  if (types.includes("array")) {
+    const items = schema.items;
+    if (isPlainObject(items) && ("const" in items || Array.isArray(items.enum))) {
+      return "harmless";
+    }
+    return isPlainObject(items) && items.type === "object" ? "container" : "free";
+  }
+  if (types.length > 0 && !types.includes("string")) {
+    return "harmless";
+  }
+  if (schema.format === "date" || schema.format === "date-time") {
+    return "harmless";
+  }
+  // a string, or a field that does not say what it is: free text
+  return "free";
+}
+
+/**
+ * Classifies every field of a connector spec (`connectionSpecification`), walking `properties`, `oneOf` and `anyOf` the way
+ * {@link getServiceSecretPaths} does, so the paths are the ones of the stored config (`credentials.<path>`). When one path is declared in several options
+ * the stricter kind wins. Returns nothing for a spec it cannot read: the field-name rule stays in charge then.
+ */
+export function fieldKindsFromSpec(specs: any): ServiceFieldKinds | undefined {
+  const properties = specs?.connectionSpecification?.properties;
+  if (!isPlainObject(properties)) {
+    return undefined;
+  }
+  const kinds: ServiceFieldKinds = new Map();
+  const set = (path: string, kind: FieldKind) => {
+    const known = kinds.get(path);
+    if (known === undefined || KIND_RANK[kind] > KIND_RANK[known]) {
+      kinds.set(path, kind);
+    }
+  };
+  const walk = (props: any, basePath: string) => {
+    for (const [key, schema] of Object.entries(props)) {
+      if (!isPlainObject(schema)) {
+        continue;
+      }
+      const path = `${basePath}.${key}`;
+      set(path, kindOfSpecField(schema));
+      for (const option of [...((schema as any).oneOf ?? []), ...((schema as any).anyOf ?? [])]) {
+        if (isPlainObject(option?.properties)) {
+          walk(option.properties, path);
+        }
+      }
+      if (isPlainObject((schema as any).properties)) {
+        walk((schema as any).properties, path);
+      }
+    }
+  };
+  walk(properties, "credentials");
+  return kinds;
+}
+
+/** The kinds of the fields of a service's connector spec, or nothing when there is no readable spec (then the field names decide). */
+export async function getServiceTargetKinds(
+  packageName: string,
+  version: string
+): Promise<ServiceFieldKinds | undefined> {
+  try {
+    const sourceSpec = await db.prisma().source_spec.findUnique({
+      where: { package_version: { package: packageName, version } },
+    });
+    return fieldKindsFromSpec(sourceSpec?.specs);
+  } catch (error) {
+    log.atError().withCause(error).log(`Failed to get the field kinds of ${packageName}@${version}`);
+    return undefined;
+  }
+}
+
+/** {@link getServiceTargetKinds} for a stored or submitted object, if it is a service (a package and a version, and not a known destination type). */
+export async function serviceTargetKindsOf(config: any): Promise<ServiceFieldKinds | undefined> {
+  if (
+    !isPlainObject(config) ||
+    typeof config.package !== "string" ||
+    typeof config.version !== "string" ||
+    (typeof config.destinationType === "string" && coreDestinationsMap[config.destinationType])
+  ) {
+    return undefined;
+  }
+  return getServiceTargetKinds(config.package, config.version);
+}
+
+/**
  * Get all secret field paths for a service (Airbyte source)
  */
 export async function getServiceSecretPaths(packageName: string, version: string): Promise<string[]> {
@@ -153,14 +324,19 @@ export function removeMaskedValues(obj: any, secretPaths: string[]): any {
  * @param comparedWith - The original entity with schema defaults applied, to tell a changed target from a default
  * @returns A new object with masked secrets replaced by values from db
  */
-export function unmaskSecretsFromOriginal(object: any, dbEntity: any, comparedWith: any = dbEntity): any {
+export function unmaskSecretsFromOriginal(
+  object: any,
+  dbEntity: any,
+  comparedWith: any = dbEntity,
+  kinds?: ServiceFieldKinds
+): any {
   if (!object || !dbEntity) {
     return object;
   }
 
   // `object` is parsed with the schema defaults (a PostHog config without a host gets the default host), the stored
   // config is not, so callers pass the stored one with the same defaults applied to compare against.
-  const changedTargets = changedConnectionTargets(object, comparedWith);
+  const changedTargets = changedConnectionTargets(object, comparedWith, kinds);
   // Only signing keys masked (webhook signatureSecret): they sign requests and are never sent to the target
   const onlySigningKeysMasked = maskedPaths(object).every(path => isSigningKey(dbEntity, path[path.length - 1]));
   const breakers = connectionStringBreakers(object, comparedWith);
@@ -221,6 +397,25 @@ const nameMatcher: TargetMatcher = {
   isOneValue: isValueList,
 };
 
+/** The path of a field in the connector spec: the object path without the positions in lists. */
+const specPath = (path: (string | number)[]) => path.filter(segment => typeof segment === "string").join(".");
+
+/**
+ * A service whose connector spec is known (JITSU-285): the spec says which fields cannot move the connection (dates, closed lists, numbers), every other
+ * free-form string is a target unless its name is on the reviewed list of harmless names, and a field the spec does not know falls back to the name rule.
+ */
+const specMatcher = (kinds: ServiceFieldKinds): TargetMatcher => ({
+  isTarget: (key, path) => {
+    const kind = kinds.get(specPath([...path, key]));
+    if (kind === undefined) {
+      return nameMatcher.isTarget(key, path);
+    }
+    // TLS material says how to trust the target, not where it is (as in the name rule)
+    return kind === "free" && !TLS_KEY.test(key) && !HARMLESS_FIELD_NAMES.has(key.toLowerCase());
+  },
+  isOneValue: isValueList,
+});
+
 /**
  * Which fields are targets in these objects. A destination of a known type uses the fields its schema marks, at the top
  * level of the config only. Anything else (a service, an unknown type) falls back to the field names.
@@ -229,11 +424,11 @@ const nameMatcher: TargetMatcher = {
  * `destinationType: "postgres"` to a service so that its nested `credentials.host` is not looked at; a submitted type
  * that differs from the stored one gets the stricter field-name rule too.
  */
-const targetMatcherFor = (updated: any, original: any): TargetMatcher => {
+const targetMatcherFor = (updated: any, original: any, kinds?: ServiceFieldKinds): TargetMatcher => {
   const type = original?.destinationType;
   const submitted = updated?.destinationType;
   if (typeof type !== "string" || !coreDestinationsMap[type] || (submitted !== undefined && submitted !== type)) {
-    return nameMatcher;
+    return kinds ? specMatcher(kinds) : nameMatcher;
   }
   const keys = new Set(getDestinationTargetKeys(type));
   return { isTarget: (key, path) => path.length === 0 && keys.has(key), isOneValue: () => true };
@@ -244,12 +439,12 @@ const targetMatcherFor = (updated: any, original: any): TargetMatcher => {
  * Only meaningful for an object that contains masked secrets: it tells whether the stored secrets
  * would be carried over to a different target.
  */
-export function changedConnectionTargets(object: any, original: any): string[] {
+export function changedConnectionTargets(object: any, original: any, kinds?: ServiceFieldKinds): string[] {
   return containsMaskedSecrets(object)
     ? [
         ...changedDestinationType(object, original),
         ...changedServiceImage(object, original),
-        ...findChangedTargets(object, original, [], targetMatcherFor(object, original)),
+        ...findChangedTargets(object, original, [], targetMatcherFor(object, original, kinds)),
       ]
     : [];
 }
@@ -396,11 +591,11 @@ function maskedPaths(node: any, path: (string | number)[] = []): (string | numbe
  * Paths of connection target fields (host, url, endpoint...) whose value differs between two objects, an empty value
  * counting as no value. Unlike {@link changedConnectionTargets} it does not need a masked secret in the object.
  */
-export function changedTargetFieldsBetween(updated: any, original: any): string[] {
+export function changedTargetFieldsBetween(updated: any, original: any, kinds?: ServiceFieldKinds): string[] {
   return [
     ...changedDestinationType(updated, original),
     ...changedServiceImage(updated, original),
-    ...targetFieldsBetween(updated, original, [], targetMatcherFor(updated, original)),
+    ...targetFieldsBetween(updated, original, [], targetMatcherFor(updated, original, kinds)),
   ];
 }
 
@@ -437,8 +632,14 @@ function targetFieldsBetween(updated: any, original: any, path: (string | number
  * @param patch the incoming patch, with masked values still in it
  * @param merged the result of merging the patch into the original
  */
-export function assertSecretsStayWithTarget(original: any, patch: any, merged: any, secretPaths: string[]): void {
-  const changed = changedTargetFieldsBetween(merged, original);
+export function assertSecretsStayWithTarget(
+  original: any,
+  patch: any,
+  merged: any,
+  secretPaths: string[],
+  kinds?: ServiceFieldKinds
+): void {
+  const changed = changedTargetFieldsBetween(merged, original, kinds);
   const breakers = connectionStringBreakers(merged, original);
   if (changed.length === 0 && breakers.fields.length === 0) {
     return;

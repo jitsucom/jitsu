@@ -10,7 +10,7 @@ import { SessionUser } from "../schema";
 import { source_taskDbModel } from "../../prisma/schema";
 import { verifyAccess } from "../api";
 import { ApiError } from "../shared/errors";
-import { containsMaskedSecrets, unmaskSecretsFromOriginal } from "../schema/secrets";
+import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal } from "../schema/secrets";
 import { withSchemaDefaults } from "../schema/config-objects";
 import { scheduleSync, ScheduleSyncResult, syncError } from "./sync";
 import { getServerEnv } from "./serverEnv";
@@ -420,7 +420,8 @@ export class SyncService {
         source = unmaskSecretsFromOriginal(
           source,
           existing.config as any,
-          withSchemaDefaults("service", existing.config)
+          withSchemaDefaults("service", existing.config),
+          await serviceTargetKindsOf(existing.config)
         );
       }
     } else {

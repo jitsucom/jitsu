@@ -6,7 +6,7 @@ import { SessionUser } from "../schema";
 import { verifyAccessWithRole } from "../api";
 import { ApiError } from "../shared/errors";
 import { getConfigObjectType, parseObject, withSchemaDefaults } from "../schema/config-objects";
-import { containsMaskedSecrets, unmaskSecretsFromOriginal } from "../schema/secrets";
+import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal } from "../schema/secrets";
 import { httpAgent, httpsAgent } from "./http-agent";
 import { getServerEnv } from "./serverEnv";
 import { getServerLog } from "./log";
@@ -108,7 +108,8 @@ export class DebugService {
         object = unmaskSecretsFromOriginal(
           object,
           existingEntity.config as any,
-          withSchemaDefaults(type, existingEntity.config)
+          withSchemaDefaults(type, existingEntity.config),
+          await serviceTargetKindsOf(existingEntity.config)
         );
       }
     }

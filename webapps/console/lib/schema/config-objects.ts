@@ -24,6 +24,7 @@ import {
   assertSecretsStayWithTarget,
   getDestinationSecretPaths,
   getServiceSecretPaths,
+  getServiceTargetKinds,
   maskSecrets,
   removeMaskedValues,
 } from "./secrets";
@@ -376,7 +377,9 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       const cleanedPatch = removeMaskedValues(patch, secretPaths);
       const before = deepCopy(original);
       const merged = deepMerge(original, cleanedPatch);
-      assertSecretsStayWithTarget(withSchemaDefaults("service", before), patch, merged, secretPaths);
+      // JITSU-285: which fields move the connection comes from the connector spec, not from the field names alone
+      const kinds = await getServiceTargetKinds(original.package, original.version);
+      assertSecretsStayWithTarget(withSchemaDefaults("service", before), patch, merged, secretPaths, kinds);
       return merged;
     },
     inputFilter: async (obj: ServiceConfig) => {
