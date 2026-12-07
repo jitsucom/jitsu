@@ -148,9 +148,14 @@ func inspectArgs(e ast.Expr, names *[]string) {
 		inspectArgs(v.X, names)
 	case *ast.CompositeLit:
 		// a literal carries its elements: []any{cfg} and map[string]any{"c": cfg} print the configuration. For a key-value pair the value is what is
-		// printed; the key of a struct literal is a field name, not a value.
+		// printed, and so is the key of a MAP (Go prints both); the key of a struct literal is a field name, not a value. A named map type is not known
+		// here (see TestKnownBlindSpots).
+		_, isMap := v.Type.(*ast.MapType)
 		for _, elt := range v.Elts {
 			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				if isMap {
+					inspectArgs(kv.Key, names)
+				}
 				inspectArgs(kv.Value, names)
 			} else {
 				inspectArgs(elt, names)
@@ -232,6 +237,9 @@ func TestCheckerFindsAConfigInALogCall(t *testing.T) {
 		{`func f(){ log.Infof("x %v", []any{cfg}) }`, "cfg"},
 		{`func f(){ log.Infof("x %v", map[string]any{"c": cfg}) }`, "cfg"},
 		{`func f(){ log.Infof("x %v", struct{ C any }{C: cfg}) }`, "cfg"},
+		// Go prints the keys of a map along with its values (review of 7 Dec 2026)
+		{`func f(){ log.Infof("%v", map[string]bool{token: true}) }`, "token"},
+		{`func f(){ log.Infof("%v", map[any]string{cfg: "x"}) }`, "cfg"},
 	} {
 		got, err := findSecretsInLogCalls("x.go", "package p\n"+tc.code)
 		if err != nil || len(got) == 0 || got[0].name != tc.name {
@@ -264,6 +272,9 @@ func TestCheckerLeavesAloneWhatCannotLeak(t *testing.T) {
 		`func f(){ log.Infof("%s %v", utils.MapNVL(destinationConfig, "id", ""), utils.MapNVL(destinationConfig, "destinationType", "")) }`,
 		`func f(){ log.Infof("keys: %v", slices.Sorted(maps.Keys(cfg))) }`,
 		`func f(){ log.Infof("name %s", id) }`,
+		// the label of a struct literal is a field name, not a value
+		`func f(){ log.Infof("x %v", struct{ Password string }{Password: "x"}) }`,
+		`func f(){ log.Infof("x %v", map[string]string{"password": "x"}) }`,
 	} {
 		if got, err := findSecretsInLogCalls("x.go", "package p\n"+code); err != nil || len(got) != 0 {
 			t.Errorf("%s: expected nothing, got %v (err %v)", code, got, err)
@@ -424,6 +435,7 @@ func TestKnownBlindSpots(t *testing.T) {
 		"renamed first":                         `func f(){ x := cfg; log.Errorf("%v", x) }`,
 		"formatted first":                       `func f(){ msg := fmt.Sprintf("%v", cfg); log.Errorf(msg) }`,
 		"a field whose name is not on the list": `func f(){ log.Errorf("%v", s.Settings) }`,
+		"a key of a named map type":             `func f(){ log.Errorf("%v", tokens{token: true}) }`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := findSecretsInLogCalls("x.go", "package p\n"+code)

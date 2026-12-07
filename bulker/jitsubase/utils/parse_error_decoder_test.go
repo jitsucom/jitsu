@@ -4,9 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/hjson/hjson-go/v4"
 	"github.com/mitchellh/mapstructure"
 )
 
@@ -164,5 +168,60 @@ func TestParseObjectNamesAWrongTypedJsonFieldWithoutItsValue(t *testing.T) {
 	err := ParseObject([]byte(`{"credentials": {"password": "`+parseSecret+`" oops }}`), &out)
 	if err == nil || !strings.Contains(err.Error(), "invalid JSON") || strings.Contains(err.Error(), parseSecret) {
 		t.Errorf("a syntax error keeps the fixed phrase and quotes nothing: %v", err)
+	}
+}
+
+// hjson.Unmarshal parses the text and then lets encoding/json fill the target, so an error of that second step comes out of the same call. Such an error can
+// quote the rejected value (a *time.ParseError quotes the timestamp), and a value shaped like a location must not be read as the parser's (review of 7 Dec 2026).
+func TestADecodeErrorOfHjsonIsNotReadAsASyntaxLocation(t *testing.T) {
+	type target struct {
+		UpdatedAt time.Time `json:"updatedAt"`
+		Flag      bool      `json:"flag"`
+	}
+	for name, input := range map[string]string{
+		"a timestamp that looks like a location": `{ "updatedAt": "2026 at line 12,34 >>> x" }`,
+		"a wrong-typed value":                    `{ "flag": "at line 56,78 >>> y" }`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out target
+			err := hjson.Unmarshal([]byte(input), &out)
+			if err == nil {
+				t.Fatalf("the input should not decode")
+			}
+			got := DescribeConfigError(DecoderHJSON, err)
+			if strings.ContainsAny(got, "0123456789") || strings.Contains(got, "syntax error at line") {
+				t.Errorf("a number from the quoted value was echoed as a location: %q (error %q)", got, err.Error())
+			}
+		})
+	}
+	// a real syntax error keeps its position: hjson reports it where it gives up, the closing brace on line 4
+	var out target
+	err := hjson.Unmarshal([]byte("{\n  \"flag\": true,\n  oops oops\n}"), &out)
+	if got := DescribeConfigError(DecoderHJSON, err); !strings.HasPrefix(got, "syntax error at line 4") {
+		t.Errorf("a real syntax error should report its line, got %q (error %v)", got, err)
+	}
+}
+
+// Safety must not rest on hjson escaping ">" in the text it hands to encoding/json (it does today, so the quoted value never contains the marker). What is
+// decided by TYPE: an error of the decode step is never read for a position, whatever its text says, because that text quotes the value.
+func TestATypedDecodeErrorUnderHjsonIsNeverReadAsALocation(t *testing.T) {
+	quoted := "2026 at line 12,34 >>> x"
+	for name, err := range map[string]error{
+		"a time parse error":   &time.ParseError{Layout: "2006", Value: quoted, LayoutElem: "2006", ValueElem: quoted},
+		"a wrapped one":        fmt.Errorf("decoding: %w", &time.ParseError{Layout: "2006", Value: quoted, LayoutElem: "2006", ValueElem: quoted}),
+		"a number parse error": &strconv.NumError{Func: "ParseInt", Num: quoted, Err: strconv.ErrSyntax},
+		"a json syntax error":  &json.SyntaxError{},
+		"a json type error":    &json.UnmarshalTypeError{Value: quoted, Type: reflect.TypeOf(true), Field: "f"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// make the text of the error carry a location where its own type does not
+			wrapped := fmt.Errorf("%s at line 12,34 >>> %s: %w", "x", quoted, err)
+			for _, e := range []error{err, wrapped} {
+				got := DescribeConfigError(DecoderHJSON, e)
+				if strings.ContainsAny(got, "0123456789") || strings.Contains(got, "syntax error at line") {
+					t.Errorf("a location was read from a decode error: %q (error %q)", got, e.Error())
+				}
+			}
+		})
 	}
 }

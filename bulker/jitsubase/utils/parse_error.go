@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mitchellh/mapstructure"
 )
@@ -37,6 +39,16 @@ var (
 	safeGoName = regexp.MustCompile(`^[A-Za-z0-9_.\[\]*\-]{1,100}$`)
 )
 
+// isDecodeStepError reports an error that comes from filling a value (encoding/json and the parsers it calls) and not from parsing the text of the document:
+// those quote the value that did not fit.
+func isDecodeStepError(err error) bool {
+	var parseTime *time.ParseError
+	var num *strconv.NumError
+	var syntax *json.SyntaxError
+	var typed *json.UnmarshalTypeError
+	return errors.As(err, &parseTime) || errors.As(err, &num) || errors.As(err, &syntax) || errors.As(err, &typed)
+}
+
 // DescribeConfigError says what is wrong with a configuration that failed to parse without quoting any of it.
 //
 // A configuration holds credentials, and the text of the error of a decoder quotes its input: jsoniter prints the bytes around the failure,
@@ -60,6 +72,12 @@ func DescribeConfigError(decoder ConfigDecoder, err error) string {
 			return fmt.Sprintf("%d value(s) have an unexpected type (names and values withheld)", len(me.Errors))
 		}
 	case DecoderHJSON:
+		// hjson.Unmarshal parses the text and then lets encoding/json fill the target, so an error of that second step comes out of the same call, and its text
+		// quotes the value that was rejected. A position is read only from an error that is not one of those, decided by type and not by what the text says
+		// (it is escaped today, but that is a detail of the library).
+		if isDecodeStepError(err) {
+			return configErrorWithheld
+		}
 		msg := err.Error()
 		if m := hjsonPosition.FindStringSubmatch(msg); m != nil {
 			return fmt.Sprintf("syntax error at line %s, column %s", m[1], m[2])
