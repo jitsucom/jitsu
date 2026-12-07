@@ -57,6 +57,8 @@ ignoredBuiltDependencies:
 # Moved here from package.json's `pnpm.overrides`: pnpm >=10.22 no longer reads
 # that field and silently ignores it.
 overrides:
+  # Kafka falls back to compiling its addon when a platform prebuild is unavailable.
+  "@confluentinc/kafka-javascript>nan": "^2.30.0"
   # Testcontainers uses ssh2 through Docker. Its optional accelerators are source-only.
   "ssh2>cpu-features": "-"
   "ssh2@<1.17.0": "^1.17.0"

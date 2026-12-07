@@ -79,6 +79,7 @@ export function createKafkaEventsStore(): EventsStore {
     connecting = true;
     const kafka = connectToKafka({ defaultAppId: "rotor-otlp-export", ...getCredentialsFromEnv() });
     const p = kafka.producer({
+      retries: 5, // librdkafka delivery retries, independent of the connect() policy.
       kafkaJS: { allowAutoTopicCreation: false, acks: 1 },
     });
     p.connect()

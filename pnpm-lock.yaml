@@ -54,6 +54,7 @@ catalogs:
       version: 26.6.11
 
 overrides:
+  '@confluentinc/kafka-javascript>nan': ^2.30.0
   ssh2>cpu-features: '-'
   ssh2@<1.17.0: ^1.17.0
   esbuild@<0.28.1: ^0.28.1
@@ -8246,9 +8247,6 @@ packages:
     resolution: {integrity: sha512-Tz09sEL2EEuv5fFowm419c1+a/jSMiBjI9gHxVLrVdbUkkNUUfjsVYs9pVZu5oCon/kmRh9TfLEObFtkVxmY0w==}
     engines: {node: '>=8.0.0'}
 
-  nan@2.22.0:
-    resolution: {integrity: sha512-nbajikzWTMwsW+eSsNm3QwlOs7het9gGJU5dDZzRTQGk03vyBOauxgI4VakDzE0PtsGTmXPsXTbbjVhRwR5mpw==}
-
   nan@2.30.0:
     resolution: {integrity: sha512-P5mokDkSvCGBz6mZDD/2l+w9QoICRXdCyZ9ONGmTePr40oihJg3Kpn0YU3twKd6PJnwSlLBWNQeOT6yWEV2c4A==}
 
@@ -12040,7 +12038,7 @@ snapshots:
       '@mapbox/node-pre-gyp': 2.0.3(encoding@0.1.13)
       bindings: 1.5.0
       js-yaml: 4.3.2
-      nan: 2.22.0
+      nan: 2.30.0
       tar: 7.5.22
     transitivePeerDependencies:
       - encoding
@@ -19984,10 +19982,7 @@ snapshots:
     dependencies:
       lru.min: 1.1.5
 
-  nan@2.22.0: {}
-
-  nan@2.30.0:
-    optional: true
+  nan@2.30.0: {}
 
   nano-css@5.6.2(react-dom@18.3.1(react@18.3.1))(react@18.3.1):
     dependencies:

@@ -91,6 +91,7 @@ export function kafkaRotor(cfg: KafkaRotorConfig): KafkaRotor {
       await consumer.subscribe({ topics: kafkaTopics });
 
       producer = kafka.producer({
+        retries: 5, // librdkafka delivery retries, independent of the connect() policy.
         kafkaJS: { allowAutoTopicCreation: false, acks: 1, compression: getCompressionType() },
       });
       await producer.connect();
