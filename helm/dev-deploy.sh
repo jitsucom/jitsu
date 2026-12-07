@@ -571,10 +571,12 @@ read_secret_key() {
 # Rotor and profiles read ROTOR_RAW_AUTH_TOKENS with a secretKeyRef (helm/templates), so the helm upgrade that follows rolls them when the key is
 # added to an existing secret: nothing is restarted here.
 # The first token of a comma separated list, trimmed; nothing when the list holds no token. RAW_AUTH_TOKENS is the list a server accepts (several tokens
-# while one is rotated); what a client sends is ONE token, so every client key is derived from this.
+# while one is rotated); what a client sends is ONE token, so every client key is derived from this. The list is split on commas over the WHOLE value, as
+# the servers do (a value that spans lines is not read up to its first newline), and an entry that is blank (empty, spaces, a newline) is no token.
 first_token() {
     local parts part
-    IFS=, read -ra parts <<< "$1"
+    # -d '' reads to the end of the value; it returns 1 at the end of the input, which is not an error here
+    IFS=, read -d '' -ra parts <<< "$1" || true
     for part in "${parts[@]}"; do
         part="${part#"${part%%[![:space:]]*}"}"
         part="${part%"${part##*[![:space:]]}"}"

@@ -15,11 +15,11 @@ export function authDisabled(env: RotorAuthEnv): boolean {
 }
 
 /**
- * Splits a comma separated list of tokens and drops the empty entries. A trailing comma would otherwise leave an empty
- * token in the list, and a request without an Authorization header (an empty token) would match it.
+ * Splits a comma separated list of tokens and drops the blank entries (empty, spaces, a newline), as the Go services do. A trailing comma would otherwise
+ * leave an empty token in the list, and a request without an Authorization header (an empty token) would match it.
  */
 export function tokenList(value: string | undefined): string[] {
-  return (value ?? "").split(",").filter(token => token !== "");
+  return (value ?? "").split(",").filter(token => token.trim() !== "");
 }
 
 /**

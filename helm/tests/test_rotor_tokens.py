@@ -65,22 +65,27 @@ class RotorTokenWiringTest(unittest.TestCase):
             if ("Deployment", service) in docs:
                 self.assertEqual(self.entries(docs, service), [], service)
 
-    # Console and ingest read ROTOR_AUTH_KEY, rotor and profiles read ROTOR_RAW_AUTH_TOKENS, all through the secret. A changed value does not change a pod
-    # spec, so an upgrade after ensure_secrets rewrote the key left them running with the old one (401 until a restart). A checksum of the two values, read
-    # from the cluster by helm at upgrade time, is part of the pod template: the upgrade rolls exactly the pods that read what changed, and a rerun after a
-    # failure rolls them too.
-    def test_the_pods_that_read_the_rotor_credentials_roll_when_they_change(self):
+    # Console and ingest read ROTOR_AUTH_KEY (the client key), rotor and profiles read ROTOR_RAW_AUTH_TOKENS (the list a server accepts). A changed value does
+    # not change a pod spec, so an upgrade after ensure_secrets rewrote one left the pods that read it running with the old one. A checksum of the value, read
+    # from the cluster by helm at upgrade time, is part of the pod template. There is one checksum for EACH credential, and each pod carries only the one it
+    # reads: adding a second token to the server list (a rotation that keeps the client key valid) must not restart the console, which uses Recreate and would
+    # take the UI offline (review of 7 Dec 2026).
+    def test_each_pod_rolls_only_for_the_credential_it_reads(self):
         docs = render({})
-        annotation = "jitsu.com/rotor-auth-checksum"
-        values = set()
+        key, tokens = "jitsu.com/rotor-key-checksum", "jitsu.com/rotor-tokens-checksum"
+        old = "jitsu.com/rotor-auth-checksum"
+        annotations = lambda service: docs[("Deployment", service)]["spec"]["template"]["metadata"].get("annotations", {})
+        for service in ("console", "ingest"):
+            self.assertIn(key, annotations(service), service)
+            self.assertNotIn(tokens, annotations(service), service)
+        for service in ("rotor", "profiles"):
+            self.assertIn(tokens, annotations(service), service)
+            self.assertNotIn(key, annotations(service), service)
         for service in ("console", "ingest", "rotor", "profiles"):
-            template = docs[("Deployment", service)]["spec"]["template"]
-            self.assertIn(annotation, template["metadata"].get("annotations", {}), service)
-            values.add(template["metadata"]["annotations"][annotation])
-        self.assertEqual(len(values), 1, "one checksum for all of them")
+            self.assertNotIn(old, annotations(service), service)
         for service in ("bulker", "syncctl"):
             if ("Deployment", service) in docs:
-                self.assertNotIn(annotation, docs[("Deployment", service)]["spec"]["template"]["metadata"].get("annotations", {}), service)
+                self.assertFalse({key, tokens} & set(annotations(service)), service)
 
 
 if __name__ == "__main__":

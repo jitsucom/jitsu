@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { createHash } from "juava";
-import { authConfigError, createTokenChecker } from "../src/lib/http-auth";
+import { authConfigError, createTokenChecker, tokenList } from "../src/lib/http-auth";
 
 describe("rotor auth config", () => {
   it("refuses to start without tokens unless auth is disabled explicitly", () => {
@@ -71,6 +71,21 @@ describe("rotor auth config", () => {
     }
   });
 
+  // The same rule as in Go and in the deploy script: an entry that is blank (empty, spaces, a newline) is no token. A list of only such entries holds none.
+  it("drops blank entries of a token list, and a list of only blank entries holds no token", () => {
+    expect(tokenList(" ,\n,t")).toEqual(["t"]);
+    expect(tokenList("a, b,,")).toEqual(["a", " b"]);
+    expect(authConfigError({ ROTOR_RAW_AUTH_TOKENS: " , " })).toContain("ROTOR_AUTH_DISABLED");
+    expect(authConfigError({ ROTOR_AUTH_TOKENS: "\n," })).toContain("ROTOR_AUTH_DISABLED");
+    expect(authConfigError({ ROTOR_RAW_AUTH_TOKENS: ",\n,t" })).toBeUndefined();
+    // a blank entry does not match a request without a token either
+    expect(createTokenChecker({ ROTOR_RAW_AUTH_TOKENS: " ,t" })("")).toBe(false);
+    expect(createTokenChecker({ ROTOR_RAW_AUTH_TOKENS: " ,t" })(" ")).toBe(false);
+    expect(createTokenChecker({ ROTOR_RAW_AUTH_TOKENS: " ,t" })("t")).toBe(true);
+    // an entry that is not blank is kept as it is: " t" is the token " t"
+    expect(createTokenChecker({ ROTOR_RAW_AUTH_TOKENS: " , t" })("t")).toBe(false);
+  });
+
   // JITSU-302, review of 6 Dec 2026: the opt-out is read the same way as the Go services read theirs, in upper case too.
   it("reads the opt-out in any case, as the Go services do", () => {
     for (const value of ["true", "TRUE", "True", "1", "yes", "YES"]) {
@@ -132,6 +147,24 @@ describe("rotor main, run as a process", () => {
     const lines = output.split("\n").filter(line => line.trim() !== "");
     expect(lines[0]).toContain(AUTH_MESSAGE);
     expect(output).not.toContain("Connecting to MongoDB");
+  }, 120_000);
+
+  // LOG_FORMAT=json is read by index.ts after its imports, so the guard, which runs first, has to read it itself: the log collectors of a deployment that
+  // asked for JSON must get the startup failure as JSON too (review of 7 Dec 2026).
+  it("prints the message as JSON when LOG_FORMAT is json", () => {
+    const { status, output } = boot({ LOG_FORMAT: "json" });
+    expect(status).toBe(1);
+    const first = output.split("\n").find(line => line.trim() !== "")!;
+    const entry = JSON.parse(first);
+    expect(JSON.stringify(entry)).toContain(AUTH_MESSAGE);
+    // and plain text otherwise
+    expect(() =>
+      JSON.parse(
+        boot({})
+          .output.split("\n")
+          .find(line => line.trim() !== "")!
+      )
+    ).toThrow();
   }, 120_000);
 
   // The test controls the environment of the process it starts. A developer who sets ROTOR_RAW_AUTH_TOKENS in ~/.jitsu/.env.local, as the docs say, must not

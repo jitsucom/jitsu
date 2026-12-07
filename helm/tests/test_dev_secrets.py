@@ -250,6 +250,23 @@ class EnsureSecretsTest(unittest.TestCase):
         self.assertRegex(token, r"^[0-9a-f]{32}$")
         self.assertEqual(self.value("ROTOR_AUTH_KEY"), token)
 
+    # A token list is split on commas over the WHOLE value, as the servers do: a value that spans lines (a Secret written from a file, a list kept readable) is not
+    # read up to its first newline. An entry that is blank (empty, spaces, a newline) is no token, in the shell, in Go and in rotor alike.
+    def test_a_provisioned_rotor_list_that_spans_lines_is_kept(self):
+        self.secret_file("RAW_AUTH_TOKENS", "existing-token")
+        self.secret_file("ROTOR_RAW_AUTH_TOKENS", ",\n,rotor-token")
+        self.secret_file("ROTOR_AUTH_KEY", "rotor-token")
+        self.run_secrets()
+        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), ",\n,rotor-token")
+        self.assertEqual(self.value("ROTOR_AUTH_KEY"), "rotor-token")
+
+    def test_the_first_token_of_a_server_list_that_spans_lines_is_the_client_token(self):
+        self.secret_file("RAW_AUTH_TOKENS", ",\n tokenX \n,tokenY")
+        self.run_secrets()
+        self.assertEqual(self.value("RAW_AUTH_TOKENS"), ",\n tokenX \n,tokenY", "the list a server accepts stays as it was")
+        for key in ("ROTOR_RAW_AUTH_TOKENS", "ROTOR_AUTH_KEY", "BULKER_AUTH_KEY"):
+            self.assertEqual(self.value(key), "tokenX", key)
+
 
 if __name__ == "__main__":
     unittest.main()

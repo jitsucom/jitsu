@@ -18,7 +18,7 @@ spec:
         app.kubernetes.io/name: ingest
         app.kubernetes.io/instance: {{ .Release.Name }}
       annotations:
-        jitsu.com/rotor-auth-checksum: {{ include "jitsu-dev.rotorAuthChecksum" . | quote }}
+        jitsu.com/rotor-key-checksum: {{ include "jitsu-dev.rotorKeyChecksum" . | quote }}
     spec:
       initContainers:
         - name: build

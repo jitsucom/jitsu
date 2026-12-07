@@ -203,12 +203,21 @@ message ("No auth tokens provided") and not in a pod that cannot be created. Ski
 {{- end -}}
 
 {{/*
-A checksum of the values the rotor credentials have in the secret, put into the pod template of the pods that read them (console and ingest read
-ROTOR_AUTH_KEY, rotor and profiles read ROTOR_RAW_AUTH_TOKENS). A changed value does not change a pod spec, so without it a helm upgrade after ensure_secrets
-rewrote the key left those pods running with the old one. The secret is read from the cluster when helm upgrades (lookup): the upgrade rolls exactly the pods
-that read what changed, and a rerun after a failed one rolls them too. In `helm template` there is no cluster and the checksum is the one of nothing.
+Checksums of the rotor credentials, as they are in the secret, put into the pod templates of the pods that read them. A changed value does not change a pod
+spec, so without them a helm upgrade after ensure_secrets rewrote a credential left those pods running with the old one. The secret is read from the cluster
+when helm upgrades (lookup): the upgrade rolls exactly the pods that read what changed, and a rerun after a failed one rolls them too. In `helm template`
+there is no cluster and the checksum is the one of nothing.
+
+There is one checksum for EACH credential and a pod carries only the one it reads. Console and ingest read ROTOR_AUTH_KEY (the client key); rotor and profiles
+read ROTOR_RAW_AUTH_TOKENS (the list a server accepts). Adding a second accepted token is a rotation that keeps the client key valid: it must roll rotor and
+profiles, and not the console, which uses the Recreate strategy and would go offline.
 */}}
-{{- define "jitsu-dev.rotorAuthChecksum" -}}
+{{- define "jitsu-dev.rotorKeyChecksum" -}}
 {{- $secret := lookup "v1" "Secret" .Release.Namespace "jitsu-secrets" | default dict -}}
-{{- printf "%s|%s" (dig "data" "ROTOR_AUTH_KEY" "" $secret) (dig "data" "ROTOR_RAW_AUTH_TOKENS" "" $secret) | sha256sum -}}
+{{- dig "data" "ROTOR_AUTH_KEY" "" $secret | sha256sum -}}
+{{- end -}}
+
+{{- define "jitsu-dev.rotorTokensChecksum" -}}
+{{- $secret := lookup "v1" "Secret" .Release.Namespace "jitsu-secrets" | default dict -}}
+{{- dig "data" "ROTOR_RAW_AUTH_TOKENS" "" $secret | sha256sum -}}
 {{- end -}}
