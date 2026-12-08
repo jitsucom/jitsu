@@ -159,8 +159,8 @@ export default createRoute()
             const rejected = Object.keys(settings).find(name => error.message.includes(name));
             if (!rejected) throw error;
             delete settings[rejected];
-            // With a locked timeout mode, leave the deadline to the server profile.
-            if (rejected === "timeout_overflow_mode") delete settings.max_execution_time;
+            // The target can also have a shorter default deadline than the discovery node.
+            delete settings.max_execution_time;
           }
         }
       }
