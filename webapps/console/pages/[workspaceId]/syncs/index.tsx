@@ -1,5 +1,6 @@
 import { WorkspacePageLayout } from "../../../components/PageLayout/WorkspacePageLayout";
-import { useAppConfig, useWorkspace, WorkspaceContext } from "../../../lib/context";
+import { useAppConfig, useUserSafe, useWorkspace, useWorkspaceRole, WorkspaceContext } from "../../../lib/context";
+import { canStartFullSync } from "../../../lib/shared/role-gated-actions";
 import { get } from "../../../lib/useApi";
 import { DestinationConfig, ServiceConfig } from "../../../lib/schema";
 import { ConfigurationObjectLinkDbModel } from "../../../prisma/schema";
@@ -133,6 +134,14 @@ function SyncsTable({ links, services, destinations }: RemoteEntitiesProps) {
   const router = useRouter();
   const [loading, setLoading] = React.useState(false);
   const [tasksLoading, setTasksLoading] = React.useState(true);
+  const role = useWorkspaceRole();
+  const user = useUserSafe();
+  // a full sync needs editEntities and, in a workspace locked for billing, a Jitsu admin (as the server decides it)
+  const fullSyncAllowed = canStartFullSync({
+    editEntities: role.editEntities,
+    featuresEnabled: workspace.featuresEnabled,
+    admin: !!(user as any)?.admin,
+  });
 
   const [sorting, setSorting] = useQueryStringState<SortingSettings>("sorting", {
     defaultValue: { columns: [] },
@@ -347,7 +356,7 @@ function SyncsTable({ links, services, destinations }: RemoteEntitiesProps) {
             requiredPermission: "editEntities",
           },
           {
-            disabled: t?.status === "RUNNING" || !!runPressed,
+            disabled: t?.status === "RUNNING" || !!runPressed || !fullSyncAllowed,
             tooltip: t?.status === "RUNNING" ? "Sync is already running" : undefined,
             icon:
               runPressed == link.id ? (

@@ -1,6 +1,7 @@
 import { WorkspacePageLayout } from "../../../components/PageLayout/WorkspacePageLayout";
 import { ConfigEditor, ConfigEditorProps } from "../../../components/ConfigObjectEditor/ConfigEditor";
-import { useUser, useWorkspace } from "../../../lib/context";
+import { useUser, useWorkspace, useWorkspaceRole } from "../../../lib/context";
+import { notificationTestAvailable } from "../../../lib/shared/role-gated-actions";
 import React, { ReactNode } from "react";
 import { NotificationChannel } from "../../../lib/schema";
 import { CustomWidgetProps } from "../../../components/ConfigObjectEditor/Editors";
@@ -109,6 +110,7 @@ const NotificationChannelList: React.FC<{}> = () => {
   const workspace = useWorkspace();
   const router = useRouter();
   const user = useUser();
+  const role = useWorkspaceRole();
 
   const config: ConfigEditorProps<NotificationChannel> = {
     listColumns: [
@@ -189,7 +191,8 @@ const NotificationChannelList: React.FC<{}> = () => {
     type: "notification",
     listTitle: "Slack Notifications",
     explanation: "Notification Channel settings",
-    testConnectionEnabled: obj => (obj.channel === "slack" && !!obj.slackWebhookUrl ? "manual" : false),
+    // the server allows the Slack test to editors only
+    testConnectionEnabled: obj => notificationTestAvailable(obj, role.editEntities),
     testButtonLabel: "Send test notification",
     onTest: async obj => {
       try {

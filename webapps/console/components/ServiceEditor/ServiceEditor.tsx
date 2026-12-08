@@ -392,14 +392,19 @@ export const ServiceEditor: React.FC<ServiceEditorProps> = props => {
           onDelete={onDelete}
           onCancel={() => onCancel(isTouched)}
           onSave={save}
-          onTest={async () => {
-            if (!validate()) {
-              return Promise.resolve({ ok: false, error: "Config validation failed" });
-            }
-            const testResult = await onTest!({ ...obj, credentials: credentials });
-            setTestResult(testResult);
-            return testResult;
-          }}
+          // the server starts a source check for editors only, so an analyst gets no button that would end in a 403
+          onTest={
+            canEdit
+              ? async () => {
+                  if (!validate()) {
+                    return Promise.resolve({ ok: false, error: "Config validation failed" });
+                  }
+                  const testResult = await onTest!({ ...obj, credentials: credentials });
+                  setTestResult(testResult);
+                  return testResult;
+                }
+              : undefined
+          }
         />
       </EditorBase>
     );
