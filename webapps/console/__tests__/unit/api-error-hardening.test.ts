@@ -26,14 +26,17 @@ import { z } from "zod";
 
 type Sent = { status: number; body: any; headers: Record<string, string> };
 
-function call(api: Api, opts: { method?: string; headers?: Record<string, string>; query?: any } = {}): Promise<Sent> {
+function call(
+  api: Api,
+  opts: { method?: string; headers?: Record<string, string>; query?: any; body?: unknown } = {}
+): Promise<Sent> {
   const req: any = {
     method: opts.method ?? "GET",
     url: "/api/test",
     headers: opts.headers ?? {},
     query: opts.query ?? {},
     cookies: {},
-    body: undefined,
+    body: opts.body,
   };
   return new Promise<Sent>(resolve => {
     const sent: Sent = { status: 200, body: undefined, headers: {} };
@@ -159,6 +162,31 @@ describe("invalid and anonymous requests are not 500", () => {
     const r = await call({ GET: { auth: true, handle } });
     expect(r.status).toBe(401);
     expect(handle).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "with a body schema",
+      { POST: { auth: false, types: { body: z.object({ email: z.string() }) }, handle: async () => ({ ok: true }) } },
+    ],
+    ["without a body schema", { POST: { auth: false, handle: async () => ({ ok: true }) } }],
+  ] as [string, Api][])("answers 400 for a body that is not JSON, on a route %s", async (_name, api) => {
+    const r = await call(api, { method: "POST", body: "{not json" });
+    expect(r.status).toBe(400);
+    expect(r.body.message).toContain("is not a JSON object");
+  });
+
+  it("still accepts a JSON body sent as a string on a route with a body schema", async () => {
+    const api: Api = {
+      POST: {
+        auth: false,
+        types: { body: z.object({ email: z.string() }) },
+        handle: async ({ body }) => ({ got: body }),
+      },
+    };
+    const r = await call(api, { method: "POST", body: '{"email":"a@b.test"}' });
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({ got: { email: "a@b.test" } });
   });
 
   it("answers 400 for a query that fails validation", async () => {
