@@ -2,6 +2,7 @@ import { createRoute } from "../../../lib/api";
 import { z } from "zod";
 import { rpc } from "juava";
 import { db } from "../../../lib/server/db";
+import { assertConnectorPackage } from "../../../lib/server/connector-package";
 import { externalSources, jitsuSources } from "./index";
 
 export default createRoute()
@@ -15,9 +16,8 @@ export default createRoute()
   .handler(async ({ req, query }) => {
     const type = query.type || "airbyte";
     const packageId = query.package;
-    if (type !== "airbyte") {
-      throw new Error(`Only airbyte is supported, not ${type}`);
-    }
+    // Before the database lookup and the outbound request, which carry the package in their path.
+    assertConnectorPackage(type, packageId);
     let error: any = null;
     let isMit = false;
     const connectorPackage = await db.prisma().connectorPackage.findFirst({ where: { packageType: type, packageId } });

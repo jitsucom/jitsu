@@ -14,6 +14,7 @@ import { prepareZodObjectForDeserialization, safeParseWithDate } from "./zod";
 import { ApiError } from "./shared/errors";
 import { getServerLog } from "./server/log";
 import { runWithRequestContext } from "./server/request-context";
+import { errorReference, hidesErrorDetails, unexpectedErrorBody } from "./server/error-response";
 import { getFirebaseUser, isFirebaseEnabled } from "./server/firebase-server";
 import { randomUUID } from "crypto";
 import jwt from "jsonwebtoken";
@@ -446,6 +447,7 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
 
         if (!parseResult.success) {
           throw new ApiError(`Can't parse request body for ${req.method} ${req.url}`, {
+            status: 400,
             responseObject: {
               zodError: parseResult.error,
               body: tryJson(req.body),
@@ -458,6 +460,7 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
           body = parseIfNeeded(req.body);
         } catch (e) {
           throw new ApiError(`Body ${req.method} ${req.url} is not a JSON object: ${getErrorMessage(e)}`, {
+            status: 400,
             responseObject: {
               body: req.body,
             },
@@ -469,6 +472,7 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
         const parseResult = safeParseWithDate(handler.types?.query, req.query);
         if (!parseResult.success) {
           throw new ApiError(`Can't parse request query for ${req.method} ${req.url}`, {
+            status: 400,
             responseObject: {
               zodError: parseResult.error,
             },
@@ -509,12 +513,26 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
         res.json(result || { success: true });
       }
     } catch (e: any) {
+      const status = isApiError(e) ? e.status || 500 : 500;
+      if (status === 500 && hidesErrorDetails()) {
+        // An unexpected failure: the caller gets a reference, the log gets everything under the same reference.
+        const reference = errorReference();
+        log
+          .atError()
+          .withCause(e)
+          .log(
+            `Request for ${req.method} ${req.url} failed, reference=${reference}${
+              isApiError(e) ? ` - ${JSON.stringify(e.responseObject)}` : ""
+            }`
+          );
+        res.status(500).send(unexpectedErrorBody(reference));
+        return;
+      }
       if (isApiError(e)) {
         const errorBody = {
           message: e?.message || "Unknown Error",
           ...e.responseObject,
         };
-        const status = e.status || 500;
         if (status === 500) {
           errorBody.stack = e.stack;
           log

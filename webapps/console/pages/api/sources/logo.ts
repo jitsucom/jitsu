@@ -1,6 +1,7 @@
 import { db } from "../../../lib/server/db";
 import { getErrorMessage, getLog } from "juava";
 import { jitsuSources, externalSources } from "./index";
+import { unexpectedFailure } from "../../../lib/server/error-response";
 
 export default async function handler(req, res) {
   try {
@@ -51,7 +52,8 @@ export default async function handler(req, res) {
       }
     }
   } catch (e) {
-    res.status(500).json({ status: 500, message: getErrorMessage(e) });
-    getLog().atError().log(`Failed to get logo for ${req.query.type}/${req.query.package}`, e);
+    const { reference, body } = unexpectedFailure({ status: 500, message: getErrorMessage(e) });
+    getLog().atError().log(`Failed to get logo for ${req.query.type}/${req.query.package}, reference=${reference}`, e);
+    res.status(500).json(body);
   }
 }

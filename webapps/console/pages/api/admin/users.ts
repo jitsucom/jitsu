@@ -9,6 +9,8 @@ import { firebase, isFirebaseEnabled } from "../../../lib/server/firebase-server
 import { SessionUser } from "../../../lib/schema";
 import { NextApiRequest, NextApiResponse } from "next";
 import { getServerLog } from "../../../lib/server/log";
+import { ApiError } from "../../../lib/shared/errors";
+import { unexpectedFailure } from "../../../lib/server/error-response";
 
 const log = getServerLog("api/admin/users");
 
@@ -44,7 +46,11 @@ function isTrueish(v: any) {
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   try {
-    const user = requireDefined(await getUser(res, req, true), `User is not authenticated`);
+    const user = await getUser(res, req, true);
+    if (!user) {
+      res.status(401).send({ error: "Authorization Required" });
+      return;
+    }
     await check(user);
     const { externalId, extended, format } = req.query;
     const users: any[] = [];
@@ -77,7 +83,13 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     }
     res.status(200).send({ users });
   } catch (e) {
-    res.status(500).send(getErrorMessage(e));
-    log.atError().withCause(e).log("Error obtaining list of platform users");
+    // A refusal (an invalid key is 401, a non-admin is 403) says so; only an unexpected failure is a 500.
+    if (e instanceof ApiError && e.status < 500) {
+      res.status(e.status).send({ error: e.message });
+      return;
+    }
+    const { reference, body } = unexpectedFailure(getErrorMessage(e));
+    log.atError().withCause(e).log(`Error obtaining list of platform users, reference=${reference}`);
+    res.status(500).send(body);
   }
 }
