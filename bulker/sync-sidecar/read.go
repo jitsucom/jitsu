@@ -417,6 +417,12 @@ func (s *ReadSideCar) checkpointEligibleStreams() {
 		names = append(names, name)
 	}
 	sort.Strings(names) // stable order for the logs and the commits
+	// Two passes. A commit that replaces a table is made only when the checkpoint can be saved afterwards, and whether it
+	// can depends on the other commits of this pass: if an append stream's commit fails after a table was replaced, the
+	// table holds only the partial batch and the cursor stays where it was. So every commit that cannot lose data goes
+	// first, in name order, and the replacing commits follow once their failures are known. Deciding in one pass by name
+	// order made the outcome depend on whether the failing stream sorted before the replacing one.
+	var replacing []*ActiveStream
 	for _, name := range names {
 		// A cancellation (SIGTERM) or a task-level error can arrive while one of these commits is in flight. The end of the
 		// run then aborts instead of committing, so the commits that have not started must not start either.
@@ -430,8 +436,18 @@ func (s *ReadSideCar) checkpointEligibleStreams() {
 		// A commit that replaces a table is not made when the checkpoint cannot be saved afterwards: the table would hold
 		// only the partial batch if the run stops before the stream finishes, and no progress would be saved for it. The
 		// stream is committed at its own close then. A batch that reached the size limit is still committed, to bound memory.
+		if stream != nil && stream.IsActive() && s.replacesData(stream) && stream.bufferedEventsCount < checkpointEventsLimit {
+			replacing = append(replacing, stream)
+			continue
+		}
+		s.checkpointIfNecessary(stream)
+	}
+	for _, stream := range replacing {
+		if s.cancelled.Load() || s.isCriticalError() {
+			return
+		}
 		// The answer is worked out again for each stream: a commit earlier in this pass may have failed.
-		if stream != nil && stream.IsActive() && s.replacesData(stream) && stream.bufferedEventsCount < checkpointEventsLimit && !s.checkpointCanAdvance() {
+		if !s.checkpointCanAdvance() {
 			continue
 		}
 		s.checkpointIfNecessary(stream)
