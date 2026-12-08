@@ -69,7 +69,8 @@ export const tagInfos: TagInfo[] = [
       "so a row can be sent again even if it did not change. Webhook delivery is at-least-once, and a record's `idempotencyKey` identifies its content " +
       "(the same content always gets the same key, across runs). It is safe for dropping repeats of one delivery, but not as a permanent list of seen keys: " +
       "a row that returns to an earlier value sends that earlier key again. To apply updates in order, select a version column such as the cursor timestamp " +
-      "in the model so it is sent with each record (a version column makes each update's content different). " +
+      "in the model and list it in the sync's `data.mapping`: a column that is selected but not mapped is not sent, " +
+      "and a mapped version column makes each update's content different. " +
       "Create a model with `POST /api/{workspaceId}/config/model`; " +
       "the sync that uses it is created under *Reverse ETL syncs*.",
   },

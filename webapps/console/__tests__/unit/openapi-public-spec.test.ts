@@ -43,6 +43,14 @@ describe("OpenAPI: Reverse ETL syncs", () => {
     expect(description).toContain("not valid for the scheduler");
   });
 
+  it("states that a webhook sync needs a nonzero storage duration even though create succeeds", () => {
+    const description = op("post")?.description ?? "";
+    // Create does no retention check; the export then drops the schedule and a manual run is refused with 409.
+    expect(description).toContain("storage duration");
+    expect(description).toContain("is not scheduled");
+    expect(description).toContain("Only mapped columns are sent");
+  });
+
   it("documents the create body with an example the route itself accepts", () => {
     const body: any = (op("post")?.request as any)?.body?.content?.["application/json"];
     const example = body?.example;
@@ -80,6 +88,8 @@ describe("OpenAPI: tag descriptions", () => {
     expect(description).toContain("idempotencyKey");
     expect(description).toContain("identifies its content");
     expect(description).toContain("version column");
+    // Selecting the column in the model is not enough: only mapped columns are sent.
+    expect(description).toContain("in the sync's `data.mapping`");
   });
 
   it("tag slugs and display names are unique", () => {

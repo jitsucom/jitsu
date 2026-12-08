@@ -44,7 +44,11 @@ export const route = createRoute()
       "(delivery is at-least-once), and give each sync its own destination; a destination already used by a sync cannot be reused. " +
       "The webhook destination's `method` must be `POST` (its default); any other method is rejected with 409. " +
       "An `http://` destination URL also needs `streamOptions.allowInsecureHttp: true`.\n" +
-      '- Webhook `data.mapping` is the identity over the model columns: list each column to send as `"column": "column"` ' +
+      "- On Jitsu Cloud a webhook sync stores the rows of each run for recovery, so the workspace's storage duration " +
+      "(data retention settings) must be above 0. Creating the sync succeeds either way, but with a storage duration of 0 the sync " +
+      "is not scheduled and a manual run is refused with 409.\n" +
+      "- Webhook `data.mapping` is the identity over the model columns. Only mapped columns are sent: " +
+      'list each column to send as `"column": "column"` ' +
       "(rename columns in the model SQL), include every primary-key column, use at most 200 columns, " +
       "and name them with letters, digits and underscores, starting with a letter or underscore. An empty mapping is rejected.",
     tags: ["reverse-sync"],
