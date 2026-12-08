@@ -87,25 +87,30 @@ export default createRoute()
     let cutoffsRecomputed = false;
     try {
       await clickhouse.command({ query: `truncate table events_log_cutoff_staging${onCluster}` });
-      // Use a window row_number to find the EVENTS_LOG_SIZE-th newest timestamp
-      // per entity rather than groupArray()+sort: groupArray materializes every
-      // group's full timestamp array before HAVING filters (≈all live rows in
-      // memory — measured ~5 GiB on the prod table), whereas row_number streams
-      // and only emits the boundary row (≈7x less memory). Entities with fewer
-      // than EVENTS_LOG_SIZE rows never reach that rank, so they get no cutoff.
+      // groupArraySorted(N) keeps only the N newest timestamps per entity, so
+      // memory is bounded by the cap (N values per entity at the cap), never by
+      // how many rows one entity has. The previous row_number() window had to
+      // hold a whole (actorId, type, is_error) group in memory: once one source
+      // had hundreds of millions of untrimmed rows it hit the server limit
+      // (Code 241) and retention stopped for good. Timestamps are negated so
+      // that the "N smallest" the aggregate keeps are the N newest; the N-th
+      // element is the cutoff. Entities with fewer than EVENTS_LOG_SIZE rows
+      // never fill the array, so they get no cutoff.
       await clickhouse.command({
         query: `insert into events_log_cutoff_staging
-                  select actorId, type, is_error, cutoff
+                  select actorId,
+                         type,
+                         is_error,
+                         fromUnixTimestamp64Milli(-newest[${eventsLogSize}]) as cutoff
                   from (
                     select actorId,
                            type,
                            toUInt8(level = 'error') as is_error,
-                           timestamp as cutoff,
-                           row_number() over (partition by actorId, type, level = 'error'
-                                              order by timestamp desc) as rn
+                           groupArraySorted(${eventsLogSize})(-toUnixTimestamp64Milli(timestamp)) as newest
                     from events_log
+                    group by actorId, type, is_error
                   )
-                  where rn = ${eventsLogSize}`,
+                  where length(newest) = ${eventsLogSize}`,
         clickhouse_settings: { wait_end_of_query: 1 },
       });
       await clickhouse.command({
