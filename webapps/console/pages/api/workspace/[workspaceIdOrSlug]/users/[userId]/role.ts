@@ -1,8 +1,7 @@
 import { Api, inferUrl, nextJsApiHandler, verifyAccessWithRole } from "../../../../../../lib/api";
 import { z } from "zod";
 import { db } from "../../../../../../lib/server/db";
-import { ApiError } from "../../../../../../lib/shared/errors";
-import { requireDefined } from "juava";
+import { ApiError, requireFound } from "../../../../../../lib/shared/errors";
 import { WorkspaceRolesZodType } from "../../../../../../lib/workspace-roles";
 import { membershipAuditLog } from "../../../../../../lib/server/audit-log";
 
@@ -21,7 +20,7 @@ const api: Api = {
       body: z.object({ role: WorkspaceRolesZodType }),
     },
     handle: async ({ user, req, body, query: { workspaceIdOrSlug, userId } }) => {
-      const workspace = requireDefined(
+      const workspace = requireFound(
         await getWorkspace(workspaceIdOrSlug),
         `Can't find workspace ${workspaceIdOrSlug}`
       );

@@ -1,9 +1,9 @@
 import { NextApiRequest } from "next";
 import { PrismaClient } from "@prisma/client";
-import { getLog, requireDefined, rpc } from "juava";
+import { getLog, rpc } from "juava";
 import { db } from "./db";
 import { verifyAccess, verifyAccessWithRole } from "../api";
-import { ApiError } from "../shared/errors";
+import { ApiError, requireFound } from "../shared/errors";
 import { parseBillingSettings, SessionUser } from "../schema";
 import {
   BackupRetentionChange,
@@ -112,7 +112,7 @@ export class BackupRetentionService {
   }
 
   private async getWorkspace(workspaceIdOrSlug: string) {
-    return requireDefined(
+    return requireFound(
       await this.deps.prisma.workspace.findFirst({
         // Deleting a workspace only sets `deleted` and leaves WorkspaceAccess
         // rows intact, so without this filter a former member would still pass

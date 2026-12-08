@@ -4,12 +4,12 @@
  * flows in this file, then remove this header - do not add new ones. */
 import { getUser, verifyAdmin } from "../../../lib/api";
 import { z } from "zod";
-import { assertDefined, getErrorMessage, requireDefined } from "juava";
+import { assertDefined, getErrorMessage } from "juava";
 import { firebase, isFirebaseEnabled } from "../../../lib/server/firebase-server";
 import { SessionUser } from "../../../lib/schema";
 import { NextApiRequest, NextApiResponse } from "next";
 import { getServerLog } from "../../../lib/server/log";
-import { ApiError } from "../../../lib/shared/errors";
+import { ApiError, requireFound } from "../../../lib/shared/errors";
 import { unexpectedFailure } from "../../../lib/server/error-response";
 
 const log = getServerLog("api/admin/users");
@@ -56,7 +56,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const users: any[] = [];
 
     if (externalId) {
-      const u = requireDefined(
+      const u = requireFound(
         await firebase()
           .auth()
           .getUser(externalId as string),

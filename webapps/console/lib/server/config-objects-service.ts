@@ -1,6 +1,6 @@
 import type { PrismaClient } from "@prisma/client";
 import type { NextApiRequest } from "next";
-import { deepCopy, randomId, requireDefined, rpc } from "juava";
+import { deepCopy, randomId, rpc } from "juava";
 import { SessionUser, SyncOptionsType } from "../schema";
 import {
   getAllConfigObjectTypeNames,
@@ -12,7 +12,7 @@ import { containsMaskedSecrets, unmaskSecretsFromOriginal } from "../schema/secr
 import { getCoreDestinationTypeNonStrict, MASKED_SECRET } from "../schema/destinations";
 import { isPlatformAdmin, verifyAccess, verifyAccessWithRole } from "../api";
 import { prepareZodObjectForDeserialization } from "../zod";
-import { ApiError } from "../shared/errors";
+import { ApiError, requireFound } from "../shared/errors";
 import { assertCustomDomainsAllowed, assertIdentityStitchingAllowed } from "./plan-gate";
 import { configObjectAuditLog } from "./audit-log";
 import { productTelemetryEnabled, trackTelemetryEvent, withProductAnalytics } from "./telemetry";
@@ -242,7 +242,7 @@ export class ConfigObjectsService {
   ): Promise<{ id: string }> {
     await verifyAccessWithRole(user, workspaceId, "editEntities");
     this.assertKnownType(type);
-    const workspace = requireDefined(
+    const workspace = requireFound(
       await this.prisma.workspace.findFirst({ where: { id: workspaceId } }),
       `Workspace ${workspaceId} not found`
     );
@@ -357,7 +357,7 @@ export class ConfigObjectsService {
     const body = prepareZodObjectForDeserialization(patch);
     await verifyAccessWithRole(user, workspaceId, "editEntities");
     this.assertKnownType(type);
-    const workspace = requireDefined(
+    const workspace = requireFound(
       await this.prisma.workspace.findFirst({ where: { id: workspaceId } }),
       `Workspace ${workspaceId} not found`
     );

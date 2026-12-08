@@ -105,6 +105,7 @@ export function parseObject(type: string, obj: any): any {
   const parseResult = safeParseWithDate(configType.schema, obj);
   if (!parseResult.success) {
     throw new ApiError(`Failed to validate schema of ${type}`, {
+      status: 400,
       responseObject: { object: obj, error: parseResult.error },
     });
   }
@@ -113,6 +114,7 @@ export function parseObject(type: string, obj: any): any {
   const narrowParseResult = configType.narrowSchema(topLevelObject, configType.schema).safeParse(obj);
   if (!narrowParseResult.success) {
     throw new ApiError(`Failed to validate schema of ${type}`, {
+      status: 400,
       responseObject: { object: obj, error: narrowParseResult.error },
     });
   }
@@ -199,7 +201,9 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
     },
     merge: async (original: DestinationConfig, patch: Partial<DestinationConfig>): Promise<any> => {
       if (patch.provisioned) {
-        throw new ApiError(`Can't set destination to provisioned destination through API (${original.id})`);
+        throw new ApiError(`Can't set destination to provisioned destination through API (${original.id})`, {
+          status: 403,
+        });
       }
       // Remove masked values before merge
       const secretPaths = getDestinationSecretPaths(original.destinationType);
@@ -212,7 +216,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
 
     inputFilter: async (obj: DestinationConfig, context) => {
       if (context === "create" && obj.provisioned) {
-        throw new ApiError(`Can't create provisioned destination through API (${obj.id})`);
+        throw new ApiError(`Can't create provisioned destination through API (${obj.id})`, { status: 403 });
       }
       // Remove masked values
       const secretPaths = getDestinationSecretPaths(obj.destinationType);
@@ -254,7 +258,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
         const domainToCheck = domain.trim().toLowerCase();
         if (!checkDomain(domainToCheck)) {
           log.atWarn().log(`Domain '${domainToCheck}' is not a valid domain name`);
-          throw new ApiError(`Domain ${domainToCheck} is not a valid domain name`);
+          throw new ApiError(`Domain ${domainToCheck} is not a valid domain name`, { status: 400 });
         }
         const domainAvailability = await isDomainAvailable(domainToCheck, workspace);
         if (!domainAvailability.available) {
@@ -263,7 +267,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
             .log(
               `Domain ${domainToCheck} can't be added to workspace ${workspaceId}, it is already in use by other workspaces: ${domainAvailability.usedInWorkspace}`
             );
-          throw new ApiError(`Domain ${domainToCheck} is already in use by other workspace`);
+          throw new ApiError(`Domain ${domainToCheck} is already in use by other workspace`, { status: 409 });
         }
         const wildcardDomains = await getWildcardDomains(workspaceId);
         for (const wildcardDomain of wildcardDomains) {
@@ -397,7 +401,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       const domainToCheck = obj.name.trim().toLowerCase();
       if (!checkDomain(domainToCheck)) {
         log.atWarn().log(`Domain '${domainToCheck}' is not a valid domain name`);
-        throw new ApiError(`Domain ${domainToCheck} is not a valid domain name`);
+        throw new ApiError(`Domain ${domainToCheck} is not a valid domain name`, { status: 400 });
       }
       // Same rule as for stream domains: export merges domain objects into every stream,
       // so a name claimed by another workspace would route that workspace's events here
@@ -408,7 +412,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
           .log(
             `Domain ${domainToCheck} can't be added to workspace ${workspace.id}, it is already in use by other workspaces: ${domainAvailability.usedInWorkspace}`
           );
-        throw new ApiError(`Domain ${domainToCheck} is already in use by other workspace`);
+        throw new ApiError(`Domain ${domainToCheck} is already in use by other workspace`, { status: 409 });
       }
       return {
         ...obj,

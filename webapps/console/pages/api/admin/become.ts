@@ -2,9 +2,10 @@
  * Pre-existing implicit-`any` debt, exempted when the unsafe-any gate was
  * introduced for pages/api/admin (JITSU-158 action item 3). Fix the `any`
  * flows in this file, then remove this header - do not add new ones. */
+import { ApiError } from "../../../lib/shared/errors";
 import { assertNotLimitedKey, createRoute } from "../../../lib/api";
 import { z } from "zod";
-import { assertDefined, assertTrue, requireDefined } from "juava";
+import { assertDefined, requireDefined } from "juava";
 import { firebase, isFirebaseEnabled } from "../../../lib/server/firebase-server";
 import { db } from "../../../lib/server/db";
 import { SessionUser } from "../../../lib/schema";
@@ -18,7 +19,9 @@ async function check(user: SessionUser) {
     await db.prisma().userProfile.findUnique({ where: { id: user.internalId } }),
     `User ${user.internalId} does not exist`
   );
-  assertTrue(userModel.admin, `User ${user.internalId} is not admin`);
+  if (!userModel.admin) {
+    throw new ApiError(`User ${user.internalId} is not admin`, { status: 403 });
+  }
 }
 
 export default createRoute()

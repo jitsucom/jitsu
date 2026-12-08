@@ -11,7 +11,7 @@ import { inferTokenTypeFromId, SessionUser } from "./schema";
 import { db } from "./server/db";
 import { isMaintenanceActive, isReadOnly } from "./server/maintenance";
 import { prepareZodObjectForDeserialization, safeParseWithDate } from "./zod";
-import { ApiError } from "./shared/errors";
+import { ApiError, requireFound } from "./shared/errors";
 import { getServerLog } from "./server/log";
 import { runWithRequestContext } from "./server/request-context";
 import { errorReference, hidesErrorDetails, unexpectedErrorBody } from "./server/error-response";
@@ -440,24 +440,12 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
         }
       }
       let body = undefined;
-      if (req.body && handler.types?.body) {
-        const parseResult = handler.types?.body.safeParse(
-          req.body ? prepareZodObjectForDeserialization(parseIfNeeded(req.body)) : undefined
-        );
-
-        if (!parseResult.success) {
-          throw new ApiError(`Can't parse request body for ${req.method} ${req.url}`, {
-            status: 400,
-            responseObject: {
-              zodError: parseResult.error,
-              body: tryJson(req.body),
-            },
-          });
-        }
-        body = parseResult.data;
-      } else if (req.body) {
+      if (req.body) {
+        // Parsed before looking at the schema: a body that is not JSON is the caller's mistake on every route, with or
+        // without a body schema.
+        let parsedBody: any;
         try {
-          body = parseIfNeeded(req.body);
+          parsedBody = parseIfNeeded(req.body);
         } catch (e) {
           throw new ApiError(`Body ${req.method} ${req.url} is not a JSON object: ${getErrorMessage(e)}`, {
             status: 400,
@@ -465,6 +453,22 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
               body: req.body,
             },
           });
+        }
+        if (handler.types?.body) {
+          const parseResult = handler.types.body.safeParse(prepareZodObjectForDeserialization(parsedBody));
+
+          if (!parseResult.success) {
+            throw new ApiError(`Can't parse request body for ${req.method} ${req.url}`, {
+              status: 400,
+              responseObject: {
+                zodError: parseResult.error,
+                body: tryJson(req.body),
+              },
+            });
+          }
+          body = parseResult.data;
+        } else {
+          body = parsedBody;
         }
       }
       let query: any = undefined;
@@ -631,7 +635,7 @@ export function looksLikeCuid(id: string) {
 }
 
 export async function getWorkspace(workspaceId: string | undefined) {
-  return requireDefined(
+  return requireFound(
     await db.prisma().workspace.findFirst({
       where: {
         OR: [

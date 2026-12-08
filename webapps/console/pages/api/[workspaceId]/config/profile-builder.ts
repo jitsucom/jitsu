@@ -78,6 +78,7 @@ const upsertHandler = async (ctx: any) => {
   const parseResult = safeParseWithDate(ProfileBuilderDbModel, body.profileBuilder);
   if (!parseResult.success) {
     throw new ApiError(`Failed to validate schema of profile-builder`, {
+      status: 400,
       responseObject: { object: body, error: parseResult.error },
     });
   }

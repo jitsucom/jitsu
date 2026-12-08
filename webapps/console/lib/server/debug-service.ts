@@ -4,7 +4,7 @@ import type { NextApiRequest } from "next";
 import { getErrorMessage, randomId, requireDefined, rpc } from "juava";
 import { SessionUser } from "../schema";
 import { verifyAccessWithRole } from "../api";
-import { ApiError } from "../shared/errors";
+import { ApiError, requireFound } from "../shared/errors";
 import { getConfigObjectType, parseObject, withSchemaDefaults } from "../schema/config-objects";
 import { containsMaskedSecrets, unmaskSecretsFromOriginal } from "../schema/secrets";
 import { httpAgent, httpsAgent } from "./http-agent";
@@ -74,7 +74,7 @@ export class DebugService {
     // domain provisioning is one), so it requires the same permission as a
     // configuration write.
     await verifyAccessWithRole(user, workspaceId, "editEntities");
-    const workspace = requireDefined(
+    const workspace = requireFound(
       await this.prisma.workspace.findFirst({ where: { id: workspaceId } }),
       `Workspace ${workspaceId} not found`
     );

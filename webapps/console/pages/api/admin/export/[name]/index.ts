@@ -1,7 +1,8 @@
+import { requireFound } from "../../../../../lib/shared/errors";
 import { createRoute, verifyAdmin } from "../../../../../lib/api";
 import { db } from "../../../../../lib/server/db";
 import { exportReverseSyncs } from "../../../../../lib/server/reverse-sync-export";
-import { getErrorMessage, getLog, hash as juavaHash, isTruish, requireDefined, rpc } from "juava";
+import { getErrorMessage, getLog, hash as juavaHash, isTruish, rpc } from "juava";
 import { z } from "zod";
 import { getCoreDestinationTypeNonStrict } from "../../../../../lib/schema/destinations";
 import {
@@ -1542,7 +1543,7 @@ const exports: Export[] = [
 const exportsMap: Record<string, Export> = exports.reduce((acc, e) => ({ ...acc, [e.name]: e }), {});
 
 export function getExport(name: string): Export {
-  return requireDefined(exportsMap[name], `Export ${name} not found`);
+  return requireFound(exportsMap[name], `Export ${name} not found`);
 }
 
 export function getIfModifiedSince(req: NextApiRequest): Date | undefined {
@@ -1595,7 +1596,7 @@ export default createRoute()
     query: ExportQueryParams,
   })
   .handler(async ({ user, res, req, query }) => {
-    const exp = requireDefined(exportsMap[query.name], `Export ${query.name} not found`);
+    const exp = requireFound(exportsMap[query.name], `Export ${query.name} not found`);
     await verifyAdmin(user);
     const ifModifiedSince = getIfModifiedSince(req);
     const lastModified = (await exp.lastModified()) || safeLastModified;
@@ -1611,7 +1612,7 @@ export default createRoute()
   })
   .handler(async ({ user, req, res, query }) => {
     await verifyAdmin(user);
-    const exp = requireDefined(exportsMap[query.name], `Export ${query.name} not found`);
+    const exp = requireFound(exportsMap[query.name], `Export ${query.name} not found`);
     const ifModifiedSince = getIfModifiedSince(req);
     let lastModified = (await exp.lastModified()) || safeLastModified;
     if (notModified(ifModifiedSince, lastModified)) {

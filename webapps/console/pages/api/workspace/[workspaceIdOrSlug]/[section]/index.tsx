@@ -1,7 +1,7 @@
+import { requireFound } from "../../../../../lib/shared/errors";
 import { createRoute, verifyAccess, verifyAccessWithRole } from "../../../../../lib/api";
 import { z } from "zod";
 import { db } from "../../../../../lib/server/db";
-import { requireDefined } from "juava";
 import { defaultDataRetentionSettings } from "../../../../../lib/shared/data-retention";
 import merge from "lodash/merge";
 import { sendEmail } from "../../../../../lib/server/mail";
@@ -26,7 +26,7 @@ async function updateEmailNotification(data: any, workspace, user: SessionUser) 
 export default createRoute()
   .GET({ auth: true, query: z.object({ section: z.string(), workspaceIdOrSlug: z.string() }) })
   .handler(async ({ query: { section, workspaceIdOrSlug }, user }) => {
-    const workspace = requireDefined(
+    const workspace = requireFound(
       await db
         .prisma()
         .workspace.findFirst({ where: { OR: [{ id: workspaceIdOrSlug }, { slug: workspaceIdOrSlug }] } }),
@@ -40,7 +40,7 @@ export default createRoute()
   })
   .POST({ auth: true, query: z.object({ section: z.string(), workspaceIdOrSlug: z.string() }) })
   .handler(async ({ query: { section, workspaceIdOrSlug }, user, body }) => {
-    const workspace = requireDefined(
+    const workspace = requireFound(
       await db
         .prisma()
         .workspace.findFirst({ where: { OR: [{ id: workspaceIdOrSlug }, { slug: workspaceIdOrSlug }] } }),
