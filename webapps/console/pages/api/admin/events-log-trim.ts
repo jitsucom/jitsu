@@ -2,14 +2,56 @@
  * Pre-existing implicit-`any` debt, exempted when the unsafe-any gate was
  * introduced for pages/api/admin (JITSU-158 action item 3). Fix the `any`
  * flows in this file, then remove this header - do not add new ones. */
+import { ClickHouseError, type ClickHouseSettings } from "@clickhouse/client";
 import { createRoute, getUser, verifyAdmin } from "../../../lib/api";
 import { stopwatch, getClickhouseConfig } from "juava";
-import { clickhouse } from "../../../lib/server/clickhouse";
+import { clickhouse, createConsoleClickHouseClient } from "../../../lib/server/clickhouse";
 import dayjs from "dayjs";
 import { getServerLog } from "../../../lib/server/log";
 import { getServerEnv } from "../../../lib/server/serverEnv";
 
 const log = getServerLog("events-log-trim");
+
+// The full ordered scan can take several minutes. Give its server-side deadline
+// time to return an error before the HTTP client gives up.
+const cutoffClient = createConsoleClickHouseClient(9 * 60_000);
+
+const cutoffScanSettings = {
+  optimize_read_in_order: 1,
+  read_in_order_use_buffering: 0,
+  max_threads: 2,
+  max_block_size: 8192,
+  max_execution_time: 480,
+};
+
+async function getCutoffScanSettings(): Promise<ClickHouseSettings> {
+  // External servers can lack a setting or restrict the values this user may set.
+  const result = await cutoffClient.query({
+    query: "SELECT name, value, min, max, readonly FROM system.settings WHERE name IN {names:Array(String)}",
+    query_params: { names: Object.keys(cutoffScanSettings) },
+    format: "JSONEachRow",
+  });
+  const profile = await result.json<{
+    name: keyof typeof cutoffScanSettings;
+    value: string;
+    min: string | null;
+    max: string | null;
+    readonly: number;
+  }>();
+  const settings: Record<string, number> = {};
+  for (const setting of profile) {
+    if (setting.readonly) continue;
+    let target = cutoffScanSettings[setting.name];
+    if (setting.max !== null) target = Math.min(target, Number(setting.max));
+    // A positive execution deadline supplied by the operator can be shorter.
+    if (setting.name === "max_execution_time" && Number(setting.value) > 0) {
+      target = Math.min(target, Number(setting.value));
+    }
+    if (setting.min !== null && target < Number(setting.min)) continue;
+    if (target !== Number(setting.value)) settings[setting.name] = target;
+  }
+  return settings;
+}
 
 const localIps = ["127.0.0.1", "0:0:0:0:0:0:0:1", "::1", "::ffff:127.0.0.1"];
 
@@ -87,27 +129,41 @@ export default createRoute()
     let cutoffsRecomputed = false;
     try {
       await clickhouse.command({ query: `truncate table events_log_cutoff_staging${onCluster}` });
-      // Use a window row_number to find the EVENTS_LOG_SIZE-th newest timestamp
-      // per entity rather than groupArray()+sort: groupArray materializes every
-      // group's full timestamp array before HAVING filters (≈all live rows in
-      // memory — measured ~5 GiB on the prod table), whereas row_number streams
-      // and only emits the boundary row (≈7x less memory). Entities with fewer
-      // than EVENTS_LOG_SIZE rows never reach that rank, so they get no cutoff.
-      await clickhouse.command({
-        query: `insert into events_log_cutoff_staging
-                  select actorId, type, is_error, cutoff
-                  from (
-                    select actorId,
-                           type,
-                           toUInt8(level = 'error') as is_error,
-                           timestamp as cutoff,
-                           row_number() over (partition by actorId, type, level = 'error'
-                                              order by timestamp desc) as rn
-                    from events_log
-                  )
-                  where rn = ${eventsLogSize}`,
-        clickhouse_settings: { wait_end_of_query: 1 },
-      });
+      // Reading the primary key backwards supplies newest-first timestamps within
+      // each actor/type. LIMIT BY maintains a separate counter for each error flag,
+      // even when error and non-error rows are interleaved across read blocks.
+      // A non-positive or fractional rank previously matched no rows, leaving staging empty.
+      if (Number.isSafeInteger(eventsLogSize) && eventsLogSize > 0) {
+        const insertCutoffs = (settings: ClickHouseSettings) =>
+          cutoffClient.command({
+            query: `insert into events_log_cutoff_staging
+                  select actorId, type, toUInt8(level = 'error') as is_error, timestamp as cutoff
+                  from events_log
+                  where not throwIf(getSetting('timeout_overflow_mode') = 'break'
+                                    and (getSetting('max_execution_time') > 0 or getSetting('max_estimated_execution_time') > 0),
+                                    'A retention scan with an active deadline must throw on timeout')
+                  order by actorId desc, type desc, timestamp desc
+                  limit {offset:UInt64}, 1 by actorId, type, is_error`,
+            query_params: { offset: eventsLogSize - 1 },
+            clickhouse_settings: { ...settings, wait_end_of_query: 1 },
+          });
+        const settings: ClickHouseSettings = { ...(await getCutoffScanSettings()), timeout_overflow_mode: "throw" };
+        // A load balancer may route discovery and INSERT to different versions or profiles.
+        // Each retry removes an HTTP setting rejected before execution.
+        for (;;) {
+          try {
+            await insertCutoffs(settings);
+            break;
+          } catch (error) {
+            if (!(error instanceof ClickHouseError) || !["115", "452"].includes(error.code)) throw error;
+            const rejected = Object.keys(settings).find(name => error.message.includes(name));
+            if (!rejected) throw error;
+            delete settings[rejected];
+            // The target can also have a shorter default deadline than the discovery node.
+            delete settings.max_execution_time;
+          }
+        }
+      }
       await clickhouse.command({
         query: `exchange tables events_log_cutoff_src and events_log_cutoff_staging${onCluster}`,
       });
@@ -173,5 +229,5 @@ export default createRoute()
   })
   .toNextApiHandler();
 export const config = {
-  maxDuration: 300, //10 mins
+  maxDuration: 600,
 };
