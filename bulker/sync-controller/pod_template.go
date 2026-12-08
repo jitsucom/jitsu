@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/jitsucom/bulker/jitsubase/logging"
 	"github.com/jitsucom/bulker/jitsubase/utils"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -262,13 +263,37 @@ func (c *Config) syncFastShutdownEnabled(syncID string) bool {
 	return false
 }
 
-// sidecarFetchForbidLocal is the FETCH_FORBID_LOCAL value for the sync sidecar: "true" unless syncctl is configured
-// otherwise (SYNC_FETCH_FORBID_LOCAL), see the field comment.
-func (c *Config) sidecarFetchForbidLocal() string {
-	if v := strings.TrimSpace(c.SyncFetchForbidLocal); v != "" {
-		return v
+// forbidLocalSetting reads SYNC_FETCH_FORBID_LOCAL. The guard is turned off only by a clear "off" (0, false, no, off, any
+// case, surrounding spaces ignored); unset or empty keeps it on, and so does any value that is not recognised, because the
+// sidecar itself reads everything except 1, true, yes and on as off and would turn a typo ("ture", "enabled", a quoted
+// "true") into no guard at all. recognised is false only for such an unknown value, so the caller can warn about it.
+func forbidLocalSetting(raw string) (value string, recognised bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "true", true
+	case "1", "true", "yes", "on":
+		return "true", true
+	case "0", "false", "no", "off":
+		return "false", true
 	}
-	return "true"
+	return "true", false
+}
+
+// sidecarFetchForbidLocal is the FETCH_FORBID_LOCAL value for the sync sidecar: "true" unless syncctl is configured
+// with a clear off (SYNC_FETCH_FORBID_LOCAL), see the field comment.
+func (c *Config) sidecarFetchForbidLocal() string {
+	v, _ := forbidLocalSetting(c.SyncFetchForbidLocal)
+	return v
+}
+
+// logSidecarFetchGuard states the effective guard once at start, and warns about a value it does not recognise, which
+// is treated as on.
+func (c *Config) logSidecarFetchGuard() {
+	v, recognised := forbidLocalSetting(c.SyncFetchForbidLocal)
+	if !recognised {
+		logging.Warnf("SYNCCTL_SYNC_FETCH_FORBID_LOCAL=%q is not a recognised value (use true or false); treating it as true, so the sidecar guard stays on", c.SyncFetchForbidLocal)
+	}
+	logging.Infof("sync sidecar FETCH_FORBID_LOCAL=%s", v)
 }
 
 // sourceImageAllowed reports whether a connector image may be started. With SYNC_ALLOWED_IMAGE_PREFIXES unset every

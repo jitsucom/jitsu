@@ -69,9 +69,9 @@ type Config struct {
 
 	// SyncFetchForbidLocal is the FETCH_FORBID_LOCAL value of the sync sidecar. A connector sync can write to a webhook
 	// destination whose URL the customer typed in; with the guard on (the default) the sidecar refuses to connect to
-	// private, loopback and link-local addresses. Set it to "false" to turn the guard off, for example on a self-hosted
-	// install that syncs to a webhook on its own network. Unset gives "true". Anything other than 1, true, yes or on
-	// leaves the guard off, as everywhere else. The config loader ignores an empty environment value, so an empty
+	// private, loopback and link-local addresses. Set it to "false" (or 0, no, off) to turn the guard off, for example on a
+	// self-hosted install that syncs to a webhook on its own network. Unset gives "true", and so does any value that is
+	// not one of those spellings: a typo keeps the guard on and is warned about at start. The config loader ignores an empty environment value, so an empty
 	// SYNCCTL_SYNC_FETCH_FORBID_LOCAL cannot override a value set in syncctl.env: set it to "true" to turn the guard
 	// back on.
 	SyncFetchForbidLocal string `mapstructure:"SYNC_FETCH_FORBID_LOCAL" default:"true"`
