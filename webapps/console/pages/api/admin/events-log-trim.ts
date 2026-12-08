@@ -139,13 +139,15 @@ export default createRoute()
             query: `insert into events_log_cutoff_staging
                   select actorId, type, toUInt8(level = 'error') as is_error, timestamp as cutoff
                   from events_log
+                  where not throwIf(getSetting('timeout_overflow_mode') = 'break'
+                                    and (getSetting('max_execution_time') > 0 or getSetting('max_estimated_execution_time') > 0),
+                                    'A retention scan with an active deadline must throw on timeout')
                   order by actorId desc, type desc, timestamp desc
-                  limit {offset:UInt64}, 1 by actorId, type, is_error
-                  settings timeout_overflow_mode = 'throw'`,
+                  limit {offset:UInt64}, 1 by actorId, type, is_error`,
             query_params: { offset: eventsLogSize - 1 },
             clickhouse_settings: { ...settings, wait_end_of_query: 1 },
           });
-        const settings = await getCutoffScanSettings();
+        const settings = { ...(await getCutoffScanSettings()), timeout_overflow_mode: "throw" as const };
         try {
           await insertCutoffs(settings);
         } catch (error) {
