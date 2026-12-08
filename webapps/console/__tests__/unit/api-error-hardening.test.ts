@@ -18,6 +18,7 @@ vi.mock("../../lib/server/db", () => ({
 }));
 
 import { createRoute, nextJsApiHandler, type Api } from "../../lib/api";
+import { ApiResponseError } from "juava";
 import { ApiError } from "../../lib/shared/errors";
 import { assertConnectorPackage, isValidPackageId } from "../../lib/server/connector-package";
 import { buildOpenApiSpec } from "../../lib/openapi/buildSpec";
@@ -278,6 +279,47 @@ describe("/api/sources/versions", () => {
       "https://hub.docker.com/v2/repositories/airbyte/source-stripe/tags?page_size=200"
     );
     expect(out.body.versions[0]).toMatchObject({ name: "1.0.0", isRelease: true });
+  });
+
+  it("answers 404 for a package the registry does not have, without retrying", async () => {
+    mocks.rpc.mockRejectedValue(new ApiResponseError("object not found", { message: "object not found" }, {}, 404));
+    const out = await versions({ package: "nosuchns/nosuchrepo" });
+    expect(out.status).toBe(404);
+    expect(out.body.message).toBe("Package not found");
+    expect(mocks.rpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("still retries the registry's own failures, and reports a persistent one as a generic 500", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("NODE_ENV", "production");
+    try {
+      mocks.rpc.mockRejectedValue(new ApiResponseError("unavailable", {}, {}, 503));
+      const pending = versions({ package: "airbyte/source-stripe" });
+      await vi.advanceTimersByTimeAsync(5_000);
+      const out = await pending;
+      expect(mocks.rpc).toHaveBeenCalledTimes(3);
+      expect(out.status).toBe(500);
+      expect(out.body).toMatchObject({ error: "internal_error" });
+      expect(JSON.stringify(out.body)).not.toContain("unavailable");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recovers when a retry succeeds after a registry failure", async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.rpc
+        .mockRejectedValueOnce(new ApiResponseError("unavailable", {}, {}, 503))
+        .mockResolvedValueOnce({ results: [{ name: "latest", last_updated: "2026-01-01" }] });
+      const pending = versions({ package: "airbyte/source-stripe" });
+      await vi.advanceTimersByTimeAsync(2_000);
+      const out = await pending;
+      expect(out.status).toBe(200);
+      expect(mocks.rpc).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("answers from the catalog for an external package without calling out", async () => {
