@@ -11,6 +11,9 @@ const api: Api = {
   url: inferUrl(__filename),
   GET: {
     auth: true,
+    // Every call stores a new 90-day CLI key, so a link on another site must not be able to trigger it. The only caller is the
+    // console page's "Authorize" button (a same-origin request).
+    mutates: true,
     types: {
       result: ApiKey,
     },
