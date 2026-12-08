@@ -1,14 +1,9 @@
 import { useAppConfig, useWorkspace, useWorkspaceRole } from "../../lib/context";
 import { get, useApi } from "../../lib/useApi";
 import { billingLockReason } from "../../lib/shared/role-gated-actions";
-import {
-  CatalogBackup,
-  restorableCatalog,
-  savedTableName,
-  streamsFromSyncOptions,
-} from "../../lib/shared/configured-streams";
+import { streamsFromSyncOptions } from "../../lib/shared/configured-streams";
 import { DestinationConfig, SelectedStreamSettings, ServiceConfig, SyncOptionsType } from "../../lib/schema";
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { z } from "zod";
 import { ConfigurationObjectLinkDbModel } from "../../prisma/schema";
 import { useRouter } from "next/router";
@@ -183,8 +178,6 @@ function SyncEditor({
   const [catalogError, setCatalogError] = useState<any>(undefined);
   // set when the catalog is not cached and this user cannot start the job that loads it: the configured streams are shown without it
   const [catalogMissing, setCatalogMissing] = useState<string | undefined>(undefined);
-  // the catalog on screen when a refresh starts, put back if the refresh fails
-  const catalogBeforeRefresh = useRef<CatalogBackup | undefined>(undefined);
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [refreshCatalog, setRefreshCatalog] = useState(0);
   const reloadStore = useStoreReload();
@@ -399,20 +392,6 @@ function SyncEditor({
       return;
     }
     let cancelled = false;
-    // a failed refresh puts the catalog that was on screen back, and reports the failure; a failed first load has none to restore
-    const failCatalog = (error: any) => {
-      // only the catalog of the source being edited now: on Create Sync the source can change while a refresh is running
-      const previous = restorableCatalog(catalogBeforeRefresh.current, service.id);
-      catalogBeforeRefresh.current = undefined;
-      if (previous) {
-        setCatalog(previous);
-        feedbackError(`Cannot refresh the catalog: ${typeof error === "string" ? error : error?.message ?? error}`, {
-          placement: "top",
-        });
-      } else {
-        setCatalogError(error);
-      }
-    };
     (async () => {
       console.log("Loading catalog for:", service.package, service.version);
       setLoadingCatalog(true);
@@ -425,12 +404,10 @@ function SyncEditor({
           return;
         }
         if (firstRes.noCatalog) {
-          catalogBeforeRefresh.current = undefined;
           setCatalogMissing(firstRes.error || "The connector catalog has not been loaded yet.");
         } else if (typeof firstRes.error !== "undefined") {
-          failCatalog(firstRes.error);
+          setCatalogError(firstRes.error);
         } else if (firstRes.ok) {
-          catalogBeforeRefresh.current = undefined;
           setCatalogMissing(undefined);
           setCatalog(firstRes.catalog);
         } else {
@@ -442,19 +419,18 @@ function SyncEditor({
             const resp = await rpc(`/api/${workspace.id}/sources/discover?serviceId=${service.id}`);
             if (!resp.pending) {
               if (typeof resp.error !== "undefined") {
-                failCatalog(resp.error);
+                setCatalogError(resp.error);
                 return;
               } else {
-                catalogBeforeRefresh.current = undefined;
                 setCatalog(resp.catalog);
                 return;
               }
             }
           }
-          failCatalog(`Cannot load catalog for ${service.package}:${service.version} error: Timeout`);
+          setCatalogError(`Cannot load catalog for ${service.package}:${service.version} error: Timeout`);
         }
       } catch (error) {
-        failCatalog(error);
+        setCatalogError(error);
       } finally {
         if (!cancelled) {
           setLoadingCatalog(false);
@@ -484,7 +460,6 @@ function SyncEditor({
             setRefreshCatalog(0);
             setCatalog(undefined);
             setCatalogMissing(undefined);
-            catalogBeforeRefresh.current = undefined;
             updateOptions({ streams: undefined });
           }}
         />
@@ -943,30 +918,27 @@ function SyncEditor({
                   }}
                 />
               </div>
-              <div className="flex flex-row justify-between items-center">
-                <div className="flex flex-row items-center gap-1">
-                  Table: <br />
-                  <Input
-                    size="middle"
-                    style={{ minWidth: "15rem" }}
-                    disabled={!streamsEditable || disabled}
-                    onChange={e => updateSelectedStream(name, "table_name", e.target.value)}
-                    placeholder={catalogMissing ? "Depends on the connector catalog" : undefined}
-                    value={
-                      catalogMissing
-                        ? // the default name depends on the catalog; only a name saved with the sync is known
-                          savedTableName(syncOptions, name)
-                        : nameTransformer(
-                            stream.table_name ||
-                              (syncOptions.tableNamePrefix
-                                ? syncOptions.tableNamePrefix.replaceAll("${SOURCE_NAMESPACE}", stream.namespace ?? "")
-                                : "") + tableName
-                          )
-                    }
-                  ></Input>
+              {/* the default table depends on the catalog (namespace, template, case setting), so it is not shown without it */}
+              {!catalogMissing && (
+                <div className="flex flex-row justify-between items-center">
+                  <div className="flex flex-row items-center gap-1">
+                    Table: <br />
+                    <Input
+                      size="middle"
+                      style={{ minWidth: "15rem" }}
+                      disabled={!streamsEditable || disabled}
+                      onChange={e => updateSelectedStream(name, "table_name", e.target.value)}
+                      value={nameTransformer(
+                        stream.table_name ||
+                          (syncOptions.tableNamePrefix
+                            ? syncOptions.tableNamePrefix.replaceAll("${SOURCE_NAMESPACE}", stream.namespace ?? "")
+                            : "") + tableName
+                      )}
+                    ></Input>
+                  </div>
+                  <div className="w-36"></div>
                 </div>
-                <div className="w-36"></div>
-              </div>
+              )}
             </div>
           ),
         });
@@ -1044,8 +1016,6 @@ function SyncEditor({
                         ghost
                         onClick={() => {
                           setLoadingCatalog(true);
-                          catalogBeforeRefresh.current =
-                            catalog && service ? { serviceId: service.id, catalog } : undefined;
                           setCatalog(undefined);
                           setCatalogMissing(undefined);
                           setRefreshCatalog(refreshCatalog + 1);

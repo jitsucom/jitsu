@@ -30,25 +30,3 @@ export function streamsFromSyncOptions(options: {
       };
     });
 }
-
-/**
- * The table shown for a stream when the catalog is missing. The default name depends on the catalog (the stream's namespace and
- * table name template), so only a name saved with the sync is known.
- */
-export function savedTableName(
-  options: {
-    streams?: Record<string, { table_name?: string } | undefined>;
-    disabledStreams?: Record<string, { table_name?: string } | undefined>;
-  },
-  streamKey: string
-): string {
-  return options.streams?.[streamKey]?.table_name ?? options.disabledStreams?.[streamKey]?.table_name ?? "";
-}
-
-/** A catalog that was on screen when a refresh started, and the source it belongs to. */
-export type CatalogBackup = { serviceId: string; catalog: any };
-
-/** The catalog to put back after a failed refresh: only the one that belongs to the source being edited now. */
-export function restorableCatalog(backup: CatalogBackup | undefined, serviceId: string | undefined): any | undefined {
-  return backup && backup.serviceId === serviceId ? backup.catalog : undefined;
-}
