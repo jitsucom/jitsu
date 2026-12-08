@@ -101,4 +101,31 @@ describe("expected refusals carry their own status", () => {
       );
     }
   });
+  it("answers 400 for a destination type that does not exist, with the name the caller used", async () => {
+    // `destinationType` is a free string in the base schema, so the unknown name is only found when the type's own
+    // schema is chosen. That is the caller's mistake, not an unexpected failure.
+    const a = await seedWorkspace();
+    await expect(
+      svc().create(
+        a.user,
+        a.workspace.id,
+        "destination",
+        { name: "x", destinationType: "no-such-destination" } as any,
+        {
+          generateId: true,
+        }
+      )
+    ).rejects.toMatchObject({ status: 400, message: "Unknown destination type 'no-such-destination'" });
+  });
+
+  it("keeps a very long destination type name out of the message", async () => {
+    const a = await seedWorkspace();
+    const error: any = await svc()
+      .create(a.user, a.workspace.id, "destination", { name: "x", destinationType: "z".repeat(5000) } as any, {
+        generateId: true,
+      })
+      .catch(e => e);
+    expect(error.status).toBe(400);
+    expect(error.message.length).toBeLessThan(200);
+  });
 });
