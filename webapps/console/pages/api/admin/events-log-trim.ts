@@ -90,20 +90,20 @@ export default createRoute()
       // Reading the primary key backwards supplies newest-first timestamps within
       // each actor/type. LIMIT BY maintains a separate counter for each error flag,
       // even when error and non-error rows are interleaved across read blocks.
-      if (!Number.isSafeInteger(eventsLogSize) || eventsLogSize < 1) {
-        throw new Error("EVENTS_LOG_SIZE must be a positive integer");
-      }
-      await clickhouse.command({
-        query: `insert into events_log_cutoff_staging
+      // A non-positive or fractional rank previously matched no rows, leaving staging empty.
+      if (Number.isSafeInteger(eventsLogSize) && eventsLogSize > 0) {
+        await clickhouse.command({
+          query: `insert into events_log_cutoff_staging
                   select actorId, type, toUInt8(level = 'error') as is_error, timestamp as cutoff
                   from events_log
                   order by actorId desc, type desc, timestamp desc
                   limit {offset:UInt64}, 1 by actorId, type, is_error
                   settings optimize_read_in_order = 1, read_in_order_use_buffering = 0,
                            max_threads = 2, max_block_size = 8192`,
-        query_params: { offset: eventsLogSize - 1 },
-        clickhouse_settings: { wait_end_of_query: 1 },
-      });
+          query_params: { offset: eventsLogSize - 1 },
+          clickhouse_settings: { wait_end_of_query: 1 },
+        });
+      }
       await clickhouse.command({
         query: `exchange tables events_log_cutoff_src and events_log_cutoff_staging${onCluster}`,
       });
