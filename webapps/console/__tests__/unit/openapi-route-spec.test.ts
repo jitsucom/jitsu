@@ -124,7 +124,17 @@ describe("buildRouteFragment", () => {
       summary: "Bad",
       errorResponses: { 200: "not an error" },
     };
-    expect(() => buildRouteFragment("/api/{workspaceId}/x", { GET: spec })).toThrow(/not a 4xx or 5xx/);
+    expect(() => buildRouteFragment("/api/{workspaceId}/x", { GET: spec })).toThrow(/not a canonical 4xx or 5xx/);
+  });
+
+  // The key becomes the OpenAPI response key, which must be the plain status code. Number() alone would accept these.
+  it.each(["0409", "409.0", " 409", "4e2", "+409"])("rejects the non-canonical error response key %j", key => {
+    const spec: StoredMethodSpec = {
+      query: z.object({ workspaceId: z.string() }),
+      summary: "Bad key",
+      errorResponses: { [key]: "conflict" } as any,
+    };
+    expect(() => buildRouteFragment("/api/{workspaceId}/x", { GET: spec })).toThrow(/not a canonical 4xx or 5xx/);
   });
 
   it("falls back to a default path schema for non-ZodObject queries", () => {

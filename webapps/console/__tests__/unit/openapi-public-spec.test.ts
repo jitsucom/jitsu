@@ -51,6 +51,13 @@ describe("OpenAPI: Reverse ETL syncs", () => {
     expect(description).toContain("Only mapped columns are sent");
   });
 
+  it("says a webhook sync cannot compose objects", () => {
+    const description = op("post")?.description ?? "";
+    // The schema exposes objectMappings for every provider, but the webhook stream refuses it with a 409.
+    expect(description).toContain("`data.objectMappings`");
+    expect(description).toContain("shape nested objects in the model SQL");
+  });
+
   it("documents the create body with an example the route itself accepts", () => {
     const body: any = (op("post")?.request as any)?.body?.content?.["application/json"];
     const example = body?.example;
@@ -90,6 +97,9 @@ describe("OpenAPI: tag descriptions", () => {
     expect(description).toContain("version column");
     // Selecting the column in the model is not enough: only mapped columns are sent.
     expect(description).toContain("in the sync's `data.mapping`");
+    // Without lookback, the saved position is the (cursor value, primary key) pair, so same-timestamp late rows can be missed.
+    expect(description).toContain("same cursor value");
+    expect(description).toContain("sorts after");
   });
 
   it("tag slugs and display names are unique", () => {

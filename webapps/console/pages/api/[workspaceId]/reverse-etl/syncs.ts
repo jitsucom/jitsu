@@ -50,7 +50,9 @@ export const route = createRoute()
       "- Webhook `data.mapping` is the identity over the model columns. Only mapped columns are sent: " +
       'list each column to send as `"column": "column"` ' +
       "(rename columns in the model SQL), include every primary-key column, use at most 200 columns, " +
-      "and name them with letters, digits and underscores, starting with a letter or underscore. An empty mapping is rejected.",
+      "and name them with letters, digits and underscores, starting with a letter or underscore. An empty mapping is rejected. " +
+      "The request schema also lists `data.objectMappings`, but a webhook sync does not support it and is rejected with 409: " +
+      "shape nested objects in the model SQL and map the resulting column.",
     tags: ["reverse-sync"],
     query,
     body: z.object({ requestId: z.string().uuid(), sync: ReverseSyncInput }).strict(),

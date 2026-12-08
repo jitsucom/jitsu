@@ -134,8 +134,12 @@ function buildSingleOperation(opts: {
   // responses above stay bodiless: their shapes are not uniform (one 401 path sends { error }).
   for (const [status, description] of Object.entries(spec.errorResponses ?? {})) {
     const code = Number(status);
-    if (!Number.isInteger(code) || code < 400 || code > 599) {
-      throw new Error(`errorResponses for ${method} ${path}: ${status} is not a 4xx or 5xx status`);
+    // The key is emitted as the OpenAPI response key, so it must already be the plain status code: Number() alone
+    // would also accept "0409", "409.0", " 409", "4e2" or "+409", and the document would carry that string as a key.
+    if (!Number.isInteger(code) || String(code) !== status || code < 400 || code > 599) {
+      throw new Error(
+        `errorResponses for ${method} ${path}: ${JSON.stringify(status)} is not a canonical 4xx or 5xx status code`
+      );
     }
     responses[status] = { description, content: { "application/json": { schema: apiErrorBody } } };
   }
