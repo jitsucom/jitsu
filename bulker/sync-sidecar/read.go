@@ -417,41 +417,74 @@ func (s *ReadSideCar) checkpointEligibleStreams() {
 		names = append(names, name)
 	}
 	sort.Strings(names) // stable order for the logs and the commits
-	// Two passes. A commit that replaces a table is made only when the checkpoint can be saved afterwards, and whether it
-	// can depends on the other commits of this pass: if an append stream's commit fails after a table was replaced, the
-	// table holds only the partial batch and the cursor stays where it was. So every commit that cannot lose data goes
-	// first, in name order, and the replacing commits follow once their failures are known. Deciding in one pass by name
-	// order made the outcome depend on whether the failing stream sorted before the replacing one.
-	var replacing []*ActiveStream
+	// The order of the commits matters, and two things pull in opposite directions.
+	//   - A commit that replaces a table is made only when the checkpoint can be saved afterwards, and whether it can depends
+	//     on the other commits of the pass: if an append stream's commit fails after a table was replaced, the table holds
+	//     only the partial batch and the cursor stays where it was. So the replacing commits come after the appends, whose
+	//     failures are then known.
+	//   - A replacing commit empties its table. If an append stream of this pass writes to the same table, committing the
+	//     append first would have it erased and the cursor saved over rows that are gone. A replacing stream that shares its
+	//     table with another stream therefore commits before it.
+	// Streams that cannot lose data go in name order in the middle, and the remaining replacing streams come last.
+	var replacingFirst, replacingLast []*ActiveStream
+	var others []*ActiveStream
 	for _, name := range names {
-		// A cancellation (SIGTERM) or a task-level error can arrive while one of these commits is in flight. The end of the
-		// run then aborts instead of committing, so the commits that have not started must not start either.
-		if s.cancelled.Load() || s.isCriticalError() {
-			return
-		}
 		stream := s.processedStreams[name]
 		if s.leftForOwnClose(stream) {
 			continue
 		}
-		// A commit that replaces a table is not made when the checkpoint cannot be saved afterwards: the table would hold
-		// only the partial batch if the run stops before the stream finishes, and no progress would be saved for it. The
-		// stream is committed at its own close then. A batch that reached the size limit is still committed, to bound memory.
+		// A batch that reached the size limit is still committed, to bound memory, whatever the checkpoint can do.
 		if stream != nil && stream.IsActive() && s.replacesData(stream) && stream.bufferedEventsCount < checkpointEventsLimit {
-			replacing = append(replacing, stream)
+			if s.sharesTableWithAnotherStream(stream) {
+				replacingFirst = append(replacingFirst, stream)
+			} else {
+				replacingLast = append(replacingLast, stream)
+			}
 			continue
 		}
-		s.checkpointIfNecessary(stream)
+		others = append(others, stream)
 	}
-	for _, stream := range replacing {
-		if s.cancelled.Load() || s.isCriticalError() {
+	// A cancellation (SIGTERM) or a task-level error can arrive while one of these commits is in flight. The end of the
+	// run then aborts instead of committing, so the commits that have not started must not start either.
+	interrupted := func() bool { return s.cancelled.Load() || s.isCriticalError() }
+	// A commit that replaces a table is not made when the checkpoint cannot be saved afterwards: the table would hold only
+	// the partial batch if the run stops before the stream finishes, and no progress would be saved for it. The stream is
+	// committed at its own close then. The answer is worked out again for each stream: a commit before it may have failed.
+	for _, stream := range replacingFirst {
+		if interrupted() {
 			return
 		}
-		// The answer is worked out again for each stream: a commit earlier in this pass may have failed.
-		if !s.checkpointCanAdvance() {
-			continue
+		if s.checkpointCanAdvance() {
+			s.checkpointIfNecessary(stream)
+		}
+	}
+	for _, stream := range others {
+		if interrupted() {
+			return
 		}
 		s.checkpointIfNecessary(stream)
 	}
+	for _, stream := range replacingLast {
+		if interrupted() {
+			return
+		}
+		if s.checkpointCanAdvance() {
+			s.checkpointIfNecessary(stream)
+		}
+	}
+}
+
+// sharesTableWithAnotherStream reports whether another stream of the run, with a writer open, writes to the same table.
+func (s *ReadSideCar) sharesTableWithAnotherStream(stream *ActiveStream) bool {
+	if stream.destinationTable == "" {
+		return false
+	}
+	for _, other := range s.processedStreams {
+		if other != stream && other != nil && other.bulkerStream != nil && other.destinationTable == stream.destinationTable {
+			return true
+		}
+	}
+	return false
 }
 
 // holdsSharedCheckpoint reports whether a shared checkpoint arriving now has to wait for the stream: it has records
@@ -787,6 +820,7 @@ func (s *ReadSideCar) openStream(streamName string) (*ActiveStream, error) {
 	}
 
 	jobId := fmt.Sprintf("%s_%s_%s", s.syncId, s.taskId, tableName)
+	stream.destinationTable = namespace + "." + tableName
 
 	var streamOptions []bulker.StreamOption
 	if s.deduplicate && len(str.GetPrimaryKeys()) > 0 {
@@ -1262,6 +1296,9 @@ type ActiveStream struct {
 	bulkerMode          bulker.BulkMode
 	bufferedEventsCount int
 	bufferedBytes       int
+	// destinationTable is the namespace and table the stream writes to, set when its writer is created. Two streams can be
+	// configured with the same table, and the order of their commits at a shared checkpoint then decides what survives.
+	destinationTable string
 	// commitCount is how many times this stream has committed its buffered records successfully. A held shared
 	// checkpoint uses it to know that the records it was waiting for have been committed (see holdSharedState).
 	commitCount  int
