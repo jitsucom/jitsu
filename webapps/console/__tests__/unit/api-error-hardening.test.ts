@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   session: vi.fn(),
   findFirst: vi.fn(),
+  rpc: vi.fn(),
 }));
 
 // The wrapper under test is the real one. Only what it reaches for around authentication is replaced: the session
@@ -11,6 +12,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("next-auth", () => ({ getServerSession: mocks.session }));
 vi.mock("../../lib/nextauth.config", () => ({ nextAuthConfig: { secret: "test" } }));
 vi.mock("../../lib/server/firebase-server", () => ({ isFirebaseEnabled: () => false, getFirebaseUser: vi.fn() }));
+vi.mock("juava", async () => ({ ...(await vi.importActual<object>("juava")), rpc: mocks.rpc }));
 vi.mock("../../lib/server/db", () => ({
   db: { prisma: () => ({ connectorPackage: { findFirst: mocks.findFirst }, userApiToken: {} }) },
 }));
@@ -67,6 +69,7 @@ const throwing = (e: unknown): Api => ({
 beforeEach(() => {
   mocks.session.mockReset().mockResolvedValue(null);
   mocks.findFirst.mockReset().mockResolvedValue(null);
+  mocks.rpc.mockReset().mockResolvedValue({ results: [{ name: "1.0.0", last_updated: "2026-01-01" }] });
 });
 afterEach(() => vi.unstubAllEnvs());
 
@@ -230,6 +233,57 @@ describe("connector package check", () => {
         expect((e as ApiError).message).not.toContain(pkg);
       }
     }
+  });
+});
+
+describe("/api/sources/versions", () => {
+  async function versions(query: Record<string, string>) {
+    const { default: handler } = await import("../../pages/api/sources/versions");
+    const out: Sent = { status: 200, body: undefined, headers: {} };
+    const res: any = {
+      setHeader: () => res,
+      status(c: number) {
+        out.status = c;
+        return res;
+      },
+      send(b: any) {
+        out.body = b;
+        return res;
+      },
+      json(b: any) {
+        out.body = b;
+        return res;
+      },
+    };
+    await handler({ method: "GET", url: "/api/sources/versions", headers: {}, query, cookies: {} } as any, res);
+    return out;
+  }
+
+  it.each([
+    ["a package that is not an image name", { package: "../../v2/users" }],
+    ["a query smuggled into the package", { package: "airbyte/source-stripe?page=9" }],
+    ["a type other than airbyte", { type: "docker", package: "airbyte/source-stripe" }],
+  ])("answers 400 for %s, before any lookup or outbound request", async (_name, query) => {
+    const out = await versions(query);
+    expect(out.status).toBe(400);
+    expect(mocks.findFirst).not.toHaveBeenCalled();
+    expect(mocks.rpc).not.toHaveBeenCalled();
+  });
+
+  it("still lists the versions of a legitimate airbyte package", async () => {
+    const out = await versions({ type: "airbyte", package: "airbyte/source-stripe" });
+    expect(out.status).toBe(200);
+    expect(mocks.rpc).toHaveBeenCalledTimes(1);
+    expect(mocks.rpc.mock.calls[0][0]).toBe(
+      "https://hub.docker.com/v2/repositories/airbyte/source-stripe/tags?page_size=200"
+    );
+    expect(out.body.versions[0]).toMatchObject({ name: "1.0.0", isRelease: true });
+  });
+
+  it("answers from the catalog for an external package without calling out", async () => {
+    const out = await versions({ package: "gcr.io/linear-public-registry/linear-airbyte-source" });
+    expect(out.status).toBe(200);
+    expect(mocks.rpc).not.toHaveBeenCalled();
   });
 });
 
