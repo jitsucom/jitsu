@@ -8,7 +8,8 @@ import { EditorField } from "../ConfigObjectEditor/EditorField";
 import { ServiceConfig } from "../../lib/schema";
 import { Select } from "antd";
 import { EditorButtons } from "../ConfigObjectEditor/EditorButtons";
-import { getConfigApi } from "../../lib/useApi";
+import { getConfigApi, useApi } from "../../lib/useApi";
+import { canEditNow } from "../../lib/shared/role-gated-actions";
 import { feedbackError } from "../../lib/ui";
 import { useAppConfig, useWorkspace, useWorkspaceRole } from "../../lib/context";
 import { useRouter } from "next/router";
@@ -43,6 +44,9 @@ export const ServiceEditor: React.FC<ServiceEditorProps> = props => {
   const workspace = useWorkspace();
   const role = useWorkspaceRole();
   const canEdit = role.editEntities;
+  const { data: userProperties } = useApi<{ admin: boolean }>(`/api/user/properties`);
+  // the source check is refused without editEntities and, in a workspace locked for billing, to anyone but a Jitsu admin
+  const canTest = canEditNow({ editEntities: canEdit, featuresEnabled: workspace.featuresEnabled, userProperties });
   const { push, query } = useRouter();
   const [obj, setObj] = useState<Partial<ServiceConfig>>({
     ...props.object,
@@ -392,9 +396,9 @@ export const ServiceEditor: React.FC<ServiceEditorProps> = props => {
           onDelete={onDelete}
           onCancel={() => onCancel(isTouched)}
           onSave={save}
-          // the server starts a source check for editors only, so an analyst gets no button that would end in a 403
+          // the server starts a source check for editors only (and not in a locked workspace), so no button that would end in a 403
           onTest={
-            canEdit
+            canTest
               ? async () => {
                   if (!validate()) {
                     return Promise.resolve({ ok: false, error: "Config validation failed" });

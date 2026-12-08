@@ -340,6 +340,10 @@ export class SyncService {
   ): Promise<SyncOpResult> {
     // reading the cached catalog is a read (the Saved State page of an analyst needs it); starting a discover job is not
     await verifyAccess(user, workspaceId);
+    // a refresh or a force is a request to start a job, whatever a cached or pending result says: refuse it before any is returned
+    if (opts.refresh || opts.force) {
+      await verifyAccessWithRole(user, workspaceId, "editEntities");
+    }
     const { url, authHeaders } = this.syncctl();
     try {
       const { service, storageKey } = await this.getServiceWithStorageKey(workspaceId, opts.serviceId);

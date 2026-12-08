@@ -16,3 +16,18 @@ export function streamsFromSavedState(state: Record<string, unknown> | undefined
     .sort()
     .map(name => ({ name, supported_sync_modes: [] }));
 }
+
+/**
+ * The line the Saved State page shows when the catalog is missing. When the state could not be read either, the page has
+ * nothing to draw, and it says so instead of claiming that nothing is saved.
+ */
+export function catalogMissingNotice(opts: {
+  message: string;
+  streamCount: number;
+  stateError: string | undefined;
+}): string {
+  if (opts.stateError) {
+    return `${opts.message} ${opts.stateError}`;
+  }
+  return `${opts.message} The saved state is shown without it.${opts.streamCount === 0 ? " No state is saved." : ""}`;
+}

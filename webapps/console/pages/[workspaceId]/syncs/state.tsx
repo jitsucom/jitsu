@@ -12,7 +12,7 @@ import { ConnectionTitle } from "../connections";
 import { feedbackError } from "../../../lib/ui";
 import { BackButton } from "../../../components/BackButton/BackButton";
 import { JitsuButton } from "../../../components/JitsuButton/JitsuButton";
-import { streamsFromSavedState } from "../../../lib/shared/saved-state-streams";
+import { catalogMissingNotice, streamsFromSavedState } from "../../../lib/shared/saved-state-streams";
 
 function StateEditor() {
   const router = useRouter();
@@ -46,6 +46,8 @@ function StateEditor() {
   const [catalogMissing, setCatalogMissing] = useState<string | undefined>(undefined);
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [loadingState, setLoadingState] = useState(true);
+  // set when the saved state could not be read: the page must not claim that nothing is saved
+  const [stateError, setStateError] = useState<string | undefined>(undefined);
 
   const [refreshCatalog, setRefreshCatalog] = useState(0);
 
@@ -82,14 +84,17 @@ function StateEditor() {
     (async () => {
       try {
         setLoadingState(true);
+        setStateError(undefined);
         const state = await rpc(`/api/${workspace.id}/sources/state?syncId=${router.query.id}`);
         if (state.ok) {
           setState(state.state);
           setEditedState({});
         } else {
+          setStateError("Failed to load state: " + state.error);
           feedbackError("Failed to load state: " + state.error, { placement: "top" });
         }
       } catch (error: any) {
+        setStateError("Failed to load state: " + error.message);
         feedbackError("Failed to load state: " + error.message, { placement: "top" });
       } finally {
         setLoadingState(false);
@@ -175,8 +180,7 @@ function StateEditor() {
             <>
               {catalogMissing && (
                 <div className={"p-3 border-b border-textDisabled text-sm text-textLight"}>
-                  {catalogMissing} The saved state is shown without it.
-                  {streams.length === 0 && " No state is saved."}
+                  {catalogMissingNotice({ message: catalogMissing, streamCount: streams.length, stateError })}
                 </div>
               )}
               {streams.map(stream => {

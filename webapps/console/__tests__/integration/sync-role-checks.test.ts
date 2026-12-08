@@ -289,6 +289,27 @@ describe.each(analyst)("$name", actor => {
     expect(hits).not.toContain("discover");
   });
 
+  // An editor's discover job can already be pending. A refresh is still a request to start a job, so the analyst is refused it
+  // as before, and not told that "the refresh is pending"; a plain read of the pending catalog stays open.
+  it("is refused a refresh while a discover job of an editor is pending, and still reads the pending catalog", async () => {
+    const a = await actor.make();
+    const { service } = await seedSync(a.workspaceId);
+    fakeSyncctl();
+    const editorUser = (await seedWorkspaceEditor(a.workspaceId)).user;
+    expect(
+      await sync().discoverStreams(editorUser, a.workspaceId, { serviceId: service.id, refresh: true })
+    ).toMatchObject({ ok: false, pending: true });
+    for (const opts of [{ refresh: true }, { force: true }]) {
+      expect(await failure(sync().discoverStreams(a.user, a.workspaceId, { serviceId: service.id, ...opts }))).toBe(
+        403
+      );
+    }
+    expect(await sync().discoverStreams(a.user, a.workspaceId, { serviceId: service.id })).toMatchObject({
+      ok: false,
+      pending: true,
+    });
+  });
+
   it("is refused by the Slack notification test, and no request leaves for the URL", async () => {
     const a = await actor.make();
     await seedSync(a.workspaceId);

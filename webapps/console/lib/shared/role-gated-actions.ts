@@ -14,18 +14,32 @@ export function isBillingLocked(featuresEnabled: readonly string[] | undefined):
  * `userProperties` is the answer of `GET /api/user/properties`, `{ admin }`: the session user the console holds (cookie,
  * OIDC or Firebase) carries no admin flag. While it is loading, or if it failed, the viewer is treated as no admin.
  */
-export function canStartFullSync(opts: {
+export function canStartFullSync(opts: ViewerAccess): boolean {
+  return canEditNow(opts);
+}
+
+/** What the console knows of the viewer: the role, the workspace flags and the answer of `GET /api/user/properties`. */
+export type ViewerAccess = {
   editEntities: boolean;
   featuresEnabled: readonly string[] | undefined;
   userProperties: { admin?: boolean } | undefined;
-}): boolean {
+};
+
+/**
+ * Whether the server accepts a call that `verifyAccessWithRole(.., "editEntities")` guards: the role allows it and, in a
+ * workspace locked for billing, the viewer is a Jitsu admin.
+ */
+export function canEditNow(opts: ViewerAccess): boolean {
   return opts.editEntities && (!!opts.userProperties?.admin || !isBillingLocked(opts.featuresEnabled));
 }
 
-/** The Slack test notification posts to a URL taken from the request, which the server allows to editors only. */
+/**
+ * The Slack test notification posts to a URL taken from the request, which the server allows to editors only, and not in a
+ * workspace locked for billing (the same `editEntities` check as a full sync).
+ */
 export function notificationTestAvailable(
   obj: { channel?: string; slackWebhookUrl?: string },
-  editEntities: boolean
+  access: ViewerAccess
 ): "manual" | false {
-  return editEntities && obj.channel === "slack" && !!obj.slackWebhookUrl ? "manual" : false;
+  return canEditNow(access) && obj.channel === "slack" && !!obj.slackWebhookUrl ? "manual" : false;
 }

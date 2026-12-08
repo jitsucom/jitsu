@@ -8,6 +8,7 @@ import { CustomWidgetProps } from "../../../components/ConfigObjectEditor/Editor
 import { Select, Tooltip } from "antd";
 import { BellIcon, MailIcon, Slack } from "lucide-react";
 import { rpc } from "juava";
+import { useApi } from "../../../lib/useApi";
 import { UserNotificationSettings } from "../../../components/UserNotificationSettings/UserNotificationSettings";
 import { useRouter } from "next/router";
 
@@ -111,6 +112,7 @@ const NotificationChannelList: React.FC<{}> = () => {
   const router = useRouter();
   const user = useUser();
   const role = useWorkspaceRole();
+  const { data: userProperties } = useApi<{ admin: boolean }>(`/api/user/properties`);
 
   const config: ConfigEditorProps<NotificationChannel> = {
     listColumns: [
@@ -191,8 +193,13 @@ const NotificationChannelList: React.FC<{}> = () => {
     type: "notification",
     listTitle: "Slack Notifications",
     explanation: "Notification Channel settings",
-    // the server allows the Slack test to editors only
-    testConnectionEnabled: obj => notificationTestAvailable(obj, role.editEntities),
+    // the server allows the Slack test to editors only, and not in a workspace locked for billing (but to a Jitsu admin)
+    testConnectionEnabled: obj =>
+      notificationTestAvailable(obj, {
+        editEntities: role.editEntities,
+        featuresEnabled: workspace.featuresEnabled,
+        userProperties,
+      }),
     testButtonLabel: "Send test notification",
     onTest: async obj => {
       try {
