@@ -27,7 +27,20 @@ describe("OpenAPI: Reverse ETL syncs", () => {
   it("states the limits a caller can otherwise only discover by failing", () => {
     const description = op("post")?.description ?? "";
     expect(description).toContain("`method` must be `POST`");
-    expect(description).toContain("only while the sync still exists with the same saved settings");
+  });
+
+  it("describes a replayed requestId against the sync's current saved settings", () => {
+    const description = op("post")?.description ?? "";
+    expect(description).toContain("checked against the sync's current saved settings");
+    // Editing the sync to match the request makes a replay succeed, which a caller relying on 409 must know.
+    expect(description).toContain("matches them");
+  });
+
+  it("warns that the save check is looser than the scheduler", () => {
+    const description = op("post")?.description ?? "";
+    expect(description).toContain("`H * * * *`");
+    expect(description).toContain("empty timezone");
+    expect(description).toContain("not valid for the scheduler");
   });
 
   it("documents the create body with an example the route itself accepts", () => {
@@ -61,9 +74,12 @@ describe("OpenAPI: tag descriptions", () => {
     const description = getTagInfo("model")?.description ?? "";
     expect(description).toContain("advances whenever a row changes");
     expect(description).toContain("updated_at");
-    // A timestamp cursor can re-read a window, so repeats are possible and must be ignored by the receiver.
+    // A timestamp cursor can re-read a window, so repeats are possible.
     expect(description).toContain("lookbackSeconds");
+    // The key identifies content, not an update: a state that returns to an earlier value reuses an old key.
     expect(description).toContain("idempotencyKey");
+    expect(description).toContain("identifies its content");
+    expect(description).toContain("version column");
   });
 
   it("tag slugs and display names are unique", () => {
