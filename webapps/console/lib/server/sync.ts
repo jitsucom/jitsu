@@ -1,5 +1,5 @@
 import { db } from "./db";
-import { ConfigurationObject, ConfigurationObjectLink } from "@prisma/client";
+import { ConfigurationObject, ConfigurationObjectLink, Prisma } from "@prisma/client";
 import { CronExpressionParser } from "cron-parser";
 import { LogFactory, randomId, requireDefined, rpc } from "juava";
 import { getServerLog } from "./log";
@@ -100,11 +100,22 @@ async function createOrUpdateTask({
     package: pkg,
     version: version,
   };
-  await db.prisma().source_task.upsert({
-    where: { task_id: taskId },
-    create: taskData,
-    update: omit(taskData, "task_id"),
-  });
+  // `task_id` is the primary key and the only link of a row to a workspace is its `sync_id`, so a row is never taken over by
+  // another sync: create it, and when it exists update it only if it belongs to this sync.
+  try {
+    await db.prisma().source_task.create({ data: taskData });
+  } catch (e) {
+    if (!(e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002")) {
+      throw e;
+    }
+    const updated = await db.prisma().source_task.updateMany({
+      where: { task_id: taskId, sync_id: syncId },
+      data: omit(taskData, "task_id", "sync_id"),
+    });
+    if (updated.count === 0) {
+      log.atWarn().log(`task ${taskId} belongs to another sync, not updated for sync ${syncId}`);
+    }
+  }
 }
 
 export async function checkQuota(opts: {
@@ -211,6 +222,7 @@ export async function scheduleSync({
   taskId?: string;
 }): Promise<ScheduleSyncResult> {
   const syncAuthKey = serverEnv.SYNCCTL_AUTH_KEY ?? "";
+  const suppliedTaskId = taskId;
   taskId = taskId || randomUUID();
   const syncURL = requireDefined(
     serverEnv.SYNCCTL_URL,
@@ -238,6 +250,19 @@ export async function scheduleSync({
         ok: false,
         error: `Sync ${syncIdOrModel} not found`,
       };
+    }
+    if (suppliedTaskId) {
+      // A task id from the caller must not belong to another sync: the row is keyed by the id alone.
+      const existing = await db.prisma().source_task.findUnique({
+        where: { task_id: suppliedTaskId },
+        select: { sync_id: true },
+      });
+      if (existing && existing.sync_id !== sync.id) {
+        log
+          .atWarn()
+          .log(`scheduleSync: task id ${suppliedTaskId} is used by another sync, refusing run of sync ${sync.id}`);
+        return { ok: false, error: "This task id is already in use. Omit it to get a new one." };
+      }
     }
     const service = sync.from;
     if (!service) {
