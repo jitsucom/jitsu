@@ -8,6 +8,7 @@ import { getServerLog } from "./log";
 import { getServerEnv } from "./serverEnv";
 import { getRequestHost } from "./origin";
 import { serialize } from "cookie";
+import { isFirebaseUserNotFound } from "./firebase-errors";
 
 const log = getServerLog("firebase-server");
 
@@ -254,7 +255,20 @@ export async function getFirebaseUser(req: NextApiRequest, checkRevoked?: boolea
     return undefined;
   }
 
-  const user = await firebase().auth().getUser(decodedIdToken.uid);
+  let user;
+  try {
+    user = await firebase().auth().getUser(decodedIdToken.uid);
+  } catch (e) {
+    // A token (or session cookie) outlives the account it was issued for. Firebase rejects the lookup for a deleted
+    // account, which is not an authenticated caller: no user (a 401), not a crash (a 500).
+    if (isFirebaseUserNotFound(e)) {
+      log
+        .atWarn()
+        .log(`Firebase account ${decodedIdToken.uid} no longer exists, rejecting its token (${authLogContext(req)})`);
+      return undefined;
+    }
+    throw e;
+  }
 
   const email = requireDefined(
     decodedIdToken.email,

@@ -11,6 +11,7 @@ import { db } from "../../../lib/server/db";
 import { SessionUser } from "../../../lib/schema";
 import { assertInteractiveAdminSession } from "../../../lib/server/admin-become";
 import { impersonationAuditLog } from "../../../lib/server/audit-log";
+import { orMissingUser } from "../../../lib/server/firebase-errors";
 
 async function check(user: SessionUser) {
   assertInteractiveAdminSession(user);
@@ -39,7 +40,8 @@ export default createRoute()
     assertNotLimitedKey(user);
     await check(user);
 
-    const firebaseUser = await firebase().auth().getUser(body.externalId);
+    // The admin's user list can be open while an account is deleted: that is a 404, not an unexpected failure.
+    const firebaseUser = await orMissingUser(() => firebase().auth().getUser(body.externalId), body.externalId);
     // `impersonatedBy` makes create-session cap the resulting session at one hour
     const token = await firebase().auth().createCustomToken(firebaseUser.uid, {
       internalId: firebaseUser.customClaims?.internalId,

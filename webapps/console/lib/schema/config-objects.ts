@@ -227,7 +227,11 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
     narrowSchema: obj => {
       const type = obj.destinationType;
       const destinationType = coreDestinationsMap[type];
-      assertDefined(destinationType, `Unknown destination type ${type}`);
+      if (!destinationType) {
+        // `destinationType` is a free string in the base schema, so a name no destination has reaches this check with
+        // the caller's request: a 400 that says so (a plain Error here is a generic 500 in production).
+        throw new ApiError(`Unknown destination type '${String(type).slice(0, 100)}'`, { status: 400 });
+      }
       return DestinationConfig.merge(destinationType.credentials);
     },
     onDelete: async (original: DestinationConfig, options) => {
