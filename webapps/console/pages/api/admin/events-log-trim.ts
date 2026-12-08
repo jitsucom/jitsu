@@ -2,7 +2,7 @@
  * Pre-existing implicit-`any` debt, exempted when the unsafe-any gate was
  * introduced for pages/api/admin (JITSU-158 action item 3). Fix the `any`
  * flows in this file, then remove this header - do not add new ones. */
-import { ClickHouseError, type ClickHouseSettings } from "@clickhouse/client";
+import type { ClickHouseSettings } from "@clickhouse/client";
 import { createRoute, getUser, verifyAdmin } from "../../../lib/api";
 import { stopwatch, getClickhouseConfig } from "juava";
 import { clickhouse, createConsoleClickHouseClient } from "../../../lib/server/clickhouse";
@@ -15,6 +15,43 @@ const log = getServerLog("events-log-trim");
 // The full ordered scan can take several minutes. Give its server-side deadline
 // time to return an error before the HTTP client gives up.
 const cutoffClient = createConsoleClickHouseClient(9 * 60_000);
+
+const cutoffScanSettings = {
+  optimize_read_in_order: 1,
+  read_in_order_use_buffering: 0,
+  max_threads: 2,
+  max_block_size: 8192,
+  max_execution_time: 480,
+};
+
+async function getCutoffScanSettings(): Promise<ClickHouseSettings> {
+  // External servers can lack a setting or restrict the values this user may set.
+  const result = await cutoffClient.query({
+    query: "SELECT name, value, min, max, readonly FROM system.settings WHERE name IN {names:Array(String)}",
+    query_params: { names: Object.keys(cutoffScanSettings) },
+    format: "JSONEachRow",
+  });
+  const profile = await result.json<{
+    name: keyof typeof cutoffScanSettings;
+    value: string;
+    min: string | null;
+    max: string | null;
+    readonly: number;
+  }>();
+  const settings: ClickHouseSettings = {};
+  for (const setting of profile) {
+    if (setting.readonly) continue;
+    let target = cutoffScanSettings[setting.name];
+    if (setting.max !== null) target = Math.min(target, Number(setting.max));
+    // A positive execution deadline supplied by the operator can be shorter.
+    if (setting.name === "max_execution_time" && Number(setting.value) > 0) {
+      target = Math.min(target, Number(setting.value));
+    }
+    if (setting.min !== null && target < Number(setting.min)) continue;
+    if (target !== Number(setting.value)) settings[setting.name] = target;
+  }
+  return settings;
+}
 
 const localIps = ["127.0.0.1", "0:0:0:0:0:0:0:1", "::1", "::ffff:127.0.0.1"];
 
@@ -97,33 +134,16 @@ export default createRoute()
       // even when error and non-error rows are interleaved across read blocks.
       // A non-positive or fractional rank previously matched no rows, leaving staging empty.
       if (Number.isSafeInteger(eventsLogSize) && eventsLogSize > 0) {
-        const insertCutoffs = (settings: ClickHouseSettings) =>
-          cutoffClient.command({
-            query: `insert into events_log_cutoff_staging
-                    select actorId, type, toUInt8(level = 'error') as is_error, timestamp as cutoff
-                    from events_log
-                    order by actorId desc, type desc, timestamp desc
-                    limit {offset:UInt64}, 1 by actorId, type, is_error
-                    settings optimize_read_in_order = 1, max_threads = 2, max_block_size = 8192,
-                             max_execution_time = 480, timeout_overflow_mode = 'throw'`,
-            query_params: { offset: eventsLogSize - 1 },
-            clickhouse_settings: { wait_end_of_query: 1, ...settings },
-          });
-        try {
-          await insertCutoffs({ read_in_order_use_buffering: 0 });
-        } catch (error) {
-          // Older servers reject this HTTP setting before executing the INSERT.
-          if (
-            !(
-              error instanceof ClickHouseError &&
-              error.code === "115" &&
-              error.message.includes("read_in_order_use_buffering")
-            )
-          ) {
-            throw error;
-          }
-          await insertCutoffs({});
-        }
+        await cutoffClient.command({
+          query: `insert into events_log_cutoff_staging
+                  select actorId, type, toUInt8(level = 'error') as is_error, timestamp as cutoff
+                  from events_log
+                  order by actorId desc, type desc, timestamp desc
+                  limit {offset:UInt64}, 1 by actorId, type, is_error
+                  settings timeout_overflow_mode = 'throw'`,
+          query_params: { offset: eventsLogSize - 1 },
+          clickhouse_settings: { ...(await getCutoffScanSettings()), wait_end_of_query: 1 },
+        });
       }
       await clickhouse.command({
         query: `exchange tables events_log_cutoff_src and events_log_cutoff_staging${onCluster}`,
