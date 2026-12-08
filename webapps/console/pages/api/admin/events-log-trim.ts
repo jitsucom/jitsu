@@ -147,21 +147,21 @@ export default createRoute()
             query_params: { offset: eventsLogSize - 1 },
             clickhouse_settings: { ...settings, wait_end_of_query: 1 },
           });
-        const settings = { ...(await getCutoffScanSettings()), timeout_overflow_mode: "throw" as const };
-        try {
-          await insertCutoffs(settings);
-        } catch (error) {
-          // A load balancer may route discovery and INSERT to different versions
-          // or profiles. These errors reject HTTP settings before any rows are written.
-          if (
-            !(
-              error instanceof ClickHouseError &&
-              ["115", "452"].includes(error.code) &&
-              Object.keys(settings).some(name => error.message.includes(name))
-            )
-          )
-            throw error;
-          await insertCutoffs({});
+        const settings: ClickHouseSettings = { ...(await getCutoffScanSettings()), timeout_overflow_mode: "throw" };
+        // A load balancer may route discovery and INSERT to different versions or profiles.
+        // Each retry removes an HTTP setting rejected before execution.
+        for (;;) {
+          try {
+            await insertCutoffs(settings);
+            break;
+          } catch (error) {
+            if (!(error instanceof ClickHouseError) || !["115", "452"].includes(error.code)) throw error;
+            const rejected = Object.keys(settings).find(name => error.message.includes(name));
+            if (!rejected) throw error;
+            delete settings[rejected];
+            // With a locked timeout mode, leave the deadline to the server profile.
+            if (rejected === "timeout_overflow_mode") delete settings.max_execution_time;
+          }
         }
       }
       await clickhouse.command({
