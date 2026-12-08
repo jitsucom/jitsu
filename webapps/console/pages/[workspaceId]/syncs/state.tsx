@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/router";
 import { useWorkspace, useWorkspaceRole } from "../../../lib/context";
 import { useApi } from "../../../lib/useApi";
+import { classifyDiscoverResponse } from "../../../lib/shared/discover-response";
 import { billingLockReason, canEditNow } from "../../../lib/shared/role-gated-actions";
 import { requireDefined, rpc } from "juava";
 import { useConfigObjectLinks, useConfigObjectList } from "../../../lib/store";
@@ -124,29 +125,26 @@ function StateEditor() {
         if (cancelled) {
           return;
         }
-        if (firstRes.noCatalog) {
-          setCatalogMissing(firstRes.error || "The connector catalog has not been loaded yet.");
-        } else if (typeof firstRes.error !== "undefined") {
-          setCatalogError(firstRes.error);
-        } else if (firstRes.ok) {
-          setCatalog(firstRes.catalog);
-        } else {
-          for (let i = 0; i < 600; i++) {
-            if (cancelled) {
-              return;
-            }
-            await new Promise(resolve => setTimeout(resolve, 2000));
-            const resp = await rpc(`/api/${workspace.id}/sources/discover?serviceId=${existingLink.fromId}`);
-            if (!resp.pending) {
-              if (typeof resp.error !== "undefined") {
-                setCatalogError(resp.error);
-                return;
-              } else {
-                setCatalog(resp.catalog);
-                return;
-              }
-            }
+        // the first answer and every poll mean the same things: the catalog, a failure, no catalog for this viewer, or still running
+        let outcome = classifyDiscoverResponse(firstRes);
+        for (let i = 0; outcome.kind === "pending" && i < 600; i++) {
+          if (cancelled) {
+            return;
           }
+          await new Promise(resolve => setTimeout(resolve, 2000));
+          const resp = await rpc(`/api/${workspace.id}/sources/discover?serviceId=${existingLink.fromId}`);
+          if (cancelled) {
+            return;
+          }
+          outcome = classifyDiscoverResponse(resp);
+        }
+        if (outcome.kind === "noCatalog") {
+          setCatalogMissing(outcome.message);
+        } else if (outcome.kind === "error") {
+          setCatalogError(outcome.error);
+        } else if (outcome.kind === "catalog") {
+          setCatalog(outcome.catalog);
+        } else {
           setCatalogError(`Cannot load catalog for ${existingLink.fromId} error: Timeout`);
         }
       } catch (error) {

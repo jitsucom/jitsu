@@ -115,4 +115,58 @@ describe("a manual run started with a task id", () => {
     expect(reads).toEqual([res.taskId]);
     expect(await task(res.taskId)).toMatchObject({ sync_id: callerSync.id, status: "RUNNING" });
   });
+
+  // syncctl (or the sidecar) can record the run before the console does: the console writes its row after the controller
+  // accepted the run. A run that has already ended by then keeps its status.
+  it.each(["FAILED", "SUCCESS", "CANCELLED"])(
+    "keeps the status %s that the controller recorded before the console wrote its row",
+    async ended => {
+      const owner = await seedWorkspace({ role: "owner" });
+      const link = await seedSync(owner.workspace.id);
+      server.use(
+        http.post("http://syncctl.test.local/read", async ({ request }) => {
+          const taskId = new URL(request.url).searchParams.get("taskId")!;
+          await deps().prisma.source_task.create({
+            data: {
+              task_id: taskId,
+              sync_id: link.id,
+              package: "airbyte/source-github",
+              version: "1.0.0",
+              status: ended,
+            },
+          });
+          return HttpResponse.json({ ok: true });
+        })
+      );
+
+      const res: any = await sync().runSync(owner.user, owner.workspace.id, { syncId: link.id }, REQ);
+
+      expect(res.ok).toBe(true);
+      expect(await task(res.taskId)).toMatchObject({ sync_id: link.id, status: ended });
+    }
+  );
+
+  it("still records the launch on a row that the controller inserted as RUNNING", async () => {
+    const owner = await seedWorkspace({ role: "owner" });
+    const link = await seedSync(owner.workspace.id);
+    server.use(
+      http.post("http://syncctl.test.local/read", async ({ request }) => {
+        const taskId = new URL(request.url).searchParams.get("taskId")!;
+        await deps().prisma.source_task.create({
+          data: {
+            task_id: taskId,
+            sync_id: link.id,
+            package: "airbyte/source-github",
+            version: "1.0.0",
+            status: "RUNNING",
+          },
+        });
+        return HttpResponse.json({ ok: true });
+      })
+    );
+
+    const res: any = await sync().runSync(owner.user, owner.workspace.id, { syncId: link.id }, REQ);
+
+    expect(await task(res.taskId)).toMatchObject({ sync_id: link.id, status: "RUNNING", description: "Started" });
+  });
 });

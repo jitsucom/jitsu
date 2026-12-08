@@ -2,6 +2,7 @@ import { useAppConfig, useWorkspace, useWorkspaceRole } from "../../lib/context"
 import { get, useApi } from "../../lib/useApi";
 import { billingLockReason } from "../../lib/shared/role-gated-actions";
 import { streamsFromSyncOptions } from "../../lib/shared/configured-streams";
+import { classifyDiscoverResponse } from "../../lib/shared/discover-response";
 import { DestinationConfig, SelectedStreamSettings, ServiceConfig, SyncOptionsType } from "../../lib/schema";
 import React, { useCallback, useEffect, useState } from "react";
 import { z } from "zod";
@@ -403,30 +404,27 @@ function SyncEditor({
         if (cancelled) {
           return;
         }
-        if (firstRes.noCatalog) {
-          setCatalogMissing(firstRes.error || "The connector catalog has not been loaded yet.");
-        } else if (typeof firstRes.error !== "undefined") {
-          setCatalogError(firstRes.error);
-        } else if (firstRes.ok) {
-          setCatalogMissing(undefined);
-          setCatalog(firstRes.catalog);
-        } else {
-          for (let i = 0; i < 600; i++) {
-            if (cancelled) {
-              return;
-            }
-            await new Promise(resolve => setTimeout(resolve, 2000));
-            const resp = await rpc(`/api/${workspace.id}/sources/discover?serviceId=${service.id}`);
-            if (!resp.pending) {
-              if (typeof resp.error !== "undefined") {
-                setCatalogError(resp.error);
-                return;
-              } else {
-                setCatalog(resp.catalog);
-                return;
-              }
-            }
+        // the first answer and every poll mean the same things: the catalog, a failure, no catalog for this viewer, or still running
+        let outcome = classifyDiscoverResponse(firstRes);
+        for (let i = 0; outcome.kind === "pending" && i < 600; i++) {
+          if (cancelled) {
+            return;
           }
+          await new Promise(resolve => setTimeout(resolve, 2000));
+          const resp = await rpc(`/api/${workspace.id}/sources/discover?serviceId=${service.id}`);
+          if (cancelled) {
+            return;
+          }
+          outcome = classifyDiscoverResponse(resp);
+        }
+        if (outcome.kind === "noCatalog") {
+          setCatalogMissing(outcome.message);
+        } else if (outcome.kind === "error") {
+          setCatalogError(outcome.error);
+        } else if (outcome.kind === "catalog") {
+          setCatalogMissing(undefined);
+          setCatalog(outcome.catalog);
+        } else {
           setCatalogError(`Cannot load catalog for ${service.package}:${service.version} error: Timeout`);
         }
       } catch (error) {

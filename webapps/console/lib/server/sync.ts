@@ -72,6 +72,9 @@ async function dbLog({
   });
 }
 
+/** the statuses of a task that has ended: nothing the console writes at launch replaces them */
+const ENDED_TASK_STATUSES = ["SUCCESS", "FAILED", "CANCELLED", "SKIPPED"];
+
 async function createOrUpdateTask({
   taskId,
   syncId,
@@ -108,12 +111,21 @@ async function createOrUpdateTask({
     if (!(e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002")) {
       throw e;
     }
+    // The controller (or the sidecar) can record the run before the console does, and a run that has already ended keeps its
+    // status: only a row that has not ended is updated.
     const updated = await db.prisma().source_task.updateMany({
-      where: { task_id: taskId, sync_id: syncId },
+      where: {
+        task_id: taskId,
+        sync_id: syncId,
+        status: { notIn: ENDED_TASK_STATUSES },
+      },
       data: omit(taskData, "task_id", "sync_id"),
     });
     if (updated.count === 0) {
-      log.atWarn().log(`task ${taskId} belongs to another sync, not updated for sync ${syncId}`);
+      const own = await db.prisma().source_task.findFirst({ where: { task_id: taskId, sync_id: syncId } });
+      if (!own) {
+        log.atWarn().log(`task ${taskId} belongs to another sync, not updated for sync ${syncId}`);
+      }
     }
   }
 }
