@@ -8,7 +8,16 @@ import { configObjectAuditLog } from "../../../../lib/server/audit-log";
 
 const query = z.object({ workspaceId: z.string() });
 export const route = createRoute()
-  .GET({ auth: true, query, result: z.array(ReverseSyncView) })
+  .GET({
+    auth: true,
+    summary: "List Reverse ETL syncs",
+    description:
+      "Lists the Reverse ETL syncs of the workspace. A sync reads the rows of a model (`fromId`) and delivers them to a destination (`toId`). " +
+      "Each item carries the saved options, the model and destination names, and the latest run.",
+    tags: ["reverse-sync"],
+    query,
+    result: z.array(ReverseSyncView),
+  })
   .handler(async ({ user, query: { workspaceId }, res }) => {
     await verifyAccessWithRole(user, workspaceId, "readEntities");
     res.setHeader("Cache-Control", "no-store");
@@ -17,9 +26,43 @@ export const route = createRoute()
   .POST({
     auth: true,
     mutates: true,
+    summary: "Create a Reverse ETL sync",
+    description:
+      "Creates a sync from a model to a destination. Create the model (`POST /api/{workspaceId}/config/model`) and the destination " +
+      "(`POST /api/{workspaceId}/config/destination`) first; `fromId` and `toId` are their ids. Reverse ETL must be enabled for the workspace.\n\n" +
+      "- `requestId` must be a new UUID. Sending the same `requestId` with the same body again returns the same sync and creates nothing; " +
+      "the same `requestId` with a different body is rejected with 409.\n" +
+      "- `data.schedule` is a five-field cron expression or one of `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`. " +
+      "`data.timezone` is an IANA timezone name and defaults to UTC. An invalid schedule or timezone is rejected with 409. " +
+      "Omit the schedule for a sync that only runs on demand, and send `data.disabled: true` to create the sync paused.\n" +
+      '- Webhook destinations: use `stream: "rows"` and `mode: "upsert"`, set `streamOptions.deliveryAttested: true` ' +
+      "(delivery is at-least-once), and give each sync its own destination; a destination already used by a sync cannot be reused. " +
+      "An `http://` destination URL also needs `streamOptions.allowInsecureHttp: true`.\n" +
+      '- Webhook `data.mapping` is the identity over the model columns: list each column to send as `"column": "column"` ' +
+      "(rename columns in the model SQL), include every primary-key column, use at most 200 columns, " +
+      "and name them with letters, digits and underscores, starting with a letter or underscore. An empty mapping is rejected.",
+    tags: ["reverse-sync"],
     query,
     body: z.object({ requestId: z.string().uuid(), sync: ReverseSyncInput }).strict(),
+    bodyExample: {
+      requestId: "3f1c7d0e-5b8a-4f0e-9a52-6d9d3c1b7a10",
+      sync: {
+        fromId: "orders-model",
+        toId: "orders-webhook",
+        data: {
+          name: "orders-to-webhook",
+          stream: "rows",
+          mode: "upsert",
+          mapping: { id: "id", status: "status", amount: "amount" },
+          streamOptions: { recordsPerRequest: 50, concurrency: 2, deliveryAttested: true },
+          schedule: "0 * * * *",
+          timezone: "Asia/Kolkata",
+          disabled: true,
+        },
+      },
+    },
     result: z.object({ id: z.string() }),
+    resultExample: { id: "retl-24654eb0d2e27f84905d2beef1dddcd6" },
   })
   .handler(async ({ user, query: { workspaceId }, body, req, res }) => {
     await verifyAccessWithRole(user, workspaceId, "editEntities");

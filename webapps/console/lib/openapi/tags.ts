@@ -57,6 +57,23 @@ export const tagInfos: TagInfo[] = [
     externalDocs: { url: `${DOCS_BASE}/api/sync`, description: "Sync API in Jitsu docs" },
   },
   {
+    slug: "model",
+    // Not "Models": Scalar renders its own "Models" section (the schema list) and the two would collide in the sidebar.
+    name: "Reverse ETL models",
+    description:
+      "A **model** is a single read-only `SELECT` (CTEs allowed) on a warehouse destination: Postgres, ClickHouse (HTTP or HTTPS), BigQuery, Snowflake, Redshift or MySQL, with a supported login method. " +
+      "It selects the rows that a Reverse ETL sync delivers to another destination, and names the primary key column(s) that identify a row. " +
+      "An optional cursor column limits later runs to changed rows. Create a model with `POST /api/{workspaceId}/config/model`; " +
+      "the sync that uses it is created under *Reverse ETL syncs*.",
+  },
+  {
+    slug: "reverse-sync",
+    name: "Reverse ETL syncs",
+    description:
+      "A **Reverse ETL sync** sends the rows of a model from your warehouse to a destination, on a schedule or on demand. " +
+      "Create the model and the destination first (both through the Configuration endpoints), then create the sync that links them.",
+  },
+  {
     slug: "link",
     name: "Connections",
     description:
