@@ -72,8 +72,11 @@ async function dbLog({
   });
 }
 
-/** the statuses of a task that has ended: nothing the console writes at launch replaces them */
-const ENDED_TASK_STATUSES = ["SUCCESS", "FAILED", "CANCELLED", "SKIPPED"];
+/**
+ * The statuses of a task that has not ended. The console's write at launch replaces only these, as the sidecar's own updates do
+ * (they match `status = 'RUNNING'`); any other status (SUCCESS, FAILED, PARTIAL, TIME_EXCEEDED, CANCELLED, SKIPPED) is a result.
+ */
+const IN_FLIGHT_TASK_STATUSES = ["RUNNING", "PENDING", "WAITING"];
 
 async function createOrUpdateTask({
   taskId,
@@ -111,19 +114,20 @@ async function createOrUpdateTask({
     if (!(e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002")) {
       throw e;
     }
-    // The controller (or the sidecar) can record the run before the console does, and a run that has already ended keeps its
-    // status: only a row that has not ended is updated.
+    // The controller (or the sidecar) can record the run before the console does. A run that has already ended keeps its result;
+    // only a row that is still in flight is updated.
     const updated = await db.prisma().source_task.updateMany({
-      where: {
-        task_id: taskId,
-        sync_id: syncId,
-        status: { notIn: ENDED_TASK_STATUSES },
-      },
+      where: { task_id: taskId, sync_id: syncId, status: { in: IN_FLIGHT_TASK_STATUSES } },
       data: omit(taskData, "task_id", "sync_id"),
     });
     if (updated.count === 0) {
-      const own = await db.prisma().source_task.findFirst({ where: { task_id: taskId, sync_id: syncId } });
-      if (!own) {
+      // The row has ended, or belongs to another sync. The sidecar inserts the row of a run that ended first without an
+      // initiator, and the controller's later write skips a row that is not RUNNING, so the console records who started it.
+      const own = await db.prisma().source_task.updateMany({
+        where: { task_id: taskId, sync_id: syncId },
+        data: { started_by: startedBy },
+      });
+      if (own.count === 0) {
         log.atWarn().log(`task ${taskId} belongs to another sync, not updated for sync ${syncId}`);
       }
     }

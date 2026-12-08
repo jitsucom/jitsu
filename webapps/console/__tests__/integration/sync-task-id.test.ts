@@ -118,7 +118,7 @@ describe("a manual run started with a task id", () => {
 
   // syncctl (or the sidecar) can record the run before the console does: the console writes its row after the controller
   // accepted the run. A run that has already ended by then keeps its status.
-  it.each(["FAILED", "SUCCESS", "CANCELLED"])(
+  it.each(["FAILED", "SUCCESS", "CANCELLED", "PARTIAL", "TIME_EXCEEDED"])(
     "keeps the status %s that the controller recorded before the console wrote its row",
     async ended => {
       const owner = await seedWorkspace({ role: "owner" });
@@ -168,5 +168,34 @@ describe("a manual run started with a task id", () => {
     const res: any = await sync().runSync(owner.user, owner.workspace.id, { syncId: link.id }, REQ);
 
     expect(await task(res.taskId)).toMatchObject({ sync_id: link.id, status: "RUNNING", description: "Started" });
+  });
+
+  // The sidecar inserts the row of a run that ended first without an initiator, and the controller's later write skips a row that
+  // is not RUNNING: the console is the only writer that knows who started a manual run.
+  it("fills in who started the run on a row that ended first, and keeps its result", async () => {
+    const owner = await seedWorkspace({ role: "owner" });
+    const link = await seedSync(owner.workspace.id);
+    server.use(
+      http.post("http://syncctl.test.local/read", async ({ request }) => {
+        const taskId = new URL(request.url).searchParams.get("taskId")!;
+        await deps().prisma.source_task.create({
+          data: {
+            task_id: taskId,
+            sync_id: link.id,
+            package: "airbyte/source-github",
+            version: "1.0.0",
+            status: "FAILED",
+            description: "stream issues failed",
+          },
+        });
+        return HttpResponse.json({ ok: true });
+      })
+    );
+
+    const res: any = await sync().runSync(owner.user, owner.workspace.id, { syncId: link.id }, REQ);
+
+    const row = await task(res.taskId);
+    expect(row).toMatchObject({ status: "FAILED", description: "stream issues failed" });
+    expect(row.started_by).toMatchObject({ trigger: "manual" });
   });
 });
