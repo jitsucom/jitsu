@@ -2,6 +2,7 @@
  * Pre-existing implicit-`any` debt, exempted when the unsafe-any gate was
  * introduced for pages/api/admin (JITSU-158 action item 3). Fix the `any`
  * flows in this file, then remove this header - do not add new ones. */
+import { ClickHouseError, type ClickHouseSettings } from "@clickhouse/client";
 import { createRoute, getUser, verifyAdmin } from "../../../lib/api";
 import { stopwatch, getClickhouseConfig } from "juava";
 import { clickhouse, createConsoleClickHouseClient } from "../../../lib/server/clickhouse";
@@ -96,17 +97,33 @@ export default createRoute()
       // even when error and non-error rows are interleaved across read blocks.
       // A non-positive or fractional rank previously matched no rows, leaving staging empty.
       if (Number.isSafeInteger(eventsLogSize) && eventsLogSize > 0) {
-        await cutoffClient.command({
-          query: `insert into events_log_cutoff_staging
-                  select actorId, type, toUInt8(level = 'error') as is_error, timestamp as cutoff
-                  from events_log
-                  order by actorId desc, type desc, timestamp desc
-                  limit {offset:UInt64}, 1 by actorId, type, is_error
-                  settings optimize_read_in_order = 1, read_in_order_use_buffering = 0,
-                           max_threads = 2, max_block_size = 8192, max_execution_time = 480`,
-          query_params: { offset: eventsLogSize - 1 },
-          clickhouse_settings: { wait_end_of_query: 1 },
-        });
+        const insertCutoffs = (settings: ClickHouseSettings) =>
+          cutoffClient.command({
+            query: `insert into events_log_cutoff_staging
+                    select actorId, type, toUInt8(level = 'error') as is_error, timestamp as cutoff
+                    from events_log
+                    order by actorId desc, type desc, timestamp desc
+                    limit {offset:UInt64}, 1 by actorId, type, is_error
+                    settings optimize_read_in_order = 1, max_threads = 2, max_block_size = 8192,
+                             max_execution_time = 480, timeout_overflow_mode = 'throw'`,
+            query_params: { offset: eventsLogSize - 1 },
+            clickhouse_settings: { wait_end_of_query: 1, ...settings },
+          });
+        try {
+          await insertCutoffs({ read_in_order_use_buffering: 0 });
+        } catch (error) {
+          // Older servers reject this HTTP setting before executing the INSERT.
+          if (
+            !(
+              error instanceof ClickHouseError &&
+              error.code === "115" &&
+              error.message.includes("read_in_order_use_buffering")
+            )
+          ) {
+            throw error;
+          }
+          await insertCutoffs({});
+        }
       }
       await clickhouse.command({
         query: `exchange tables events_log_cutoff_src and events_log_cutoff_staging${onCluster}`,
