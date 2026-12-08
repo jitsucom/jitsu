@@ -32,6 +32,15 @@ describe("the taskId parameter of sources/run in the published spec", () => {
     expect(runParameter("taskId").description).toMatch(/returned/i);
   });
 
+  // `source_task` is keyed by the task id, so an id of an earlier run of the same sync still finds that run: a client that
+  // polls with a reused id would read the old run's result as the result of the new one.
+  it("says that an id sent by the caller cannot identify the new run, and may find an earlier one", () => {
+    const description: string = runParameter("taskId").description;
+    expect(description).toMatch(/cannot identify the (new|launched) run/i);
+    expect(description).toMatch(/earlier run/i);
+    expect(description).not.toMatch(/finds no task/i);
+  });
+
   it("leaves the other parameters alone", () => {
     expect(runParameter("syncId").deprecated).toBeUndefined();
     expect(runParameter("syncId").required).toBe(true);
