@@ -420,14 +420,16 @@ func (s *ReadSideCar) checkpointEligibleStreams() {
 	// The order of the commits matters, and two things pull in opposite directions.
 	//   - A commit that replaces a table is made only when the checkpoint can be saved afterwards, and whether it can depends
 	//     on the other commits of the pass: if an append stream's commit fails after a table was replaced, the table holds
-	//     only the partial batch and the cursor stays where it was. So the replacing commits come after the appends, whose
-	//     failures are then known.
+	//     only the partial batch and the cursor stays where it was. So a replacing commit comes after the appends whose
+	//     failures it has to wait for.
 	//   - A replacing commit empties its table. If an append stream of this pass writes to the same table, committing the
 	//     append first would have it erased and the cursor saved over rows that are gone. A replacing stream that shares its
-	//     table with another stream therefore commits before it.
-	// Streams that cannot lose data go in name order in the middle, and the remaining replacing streams come last.
-	var replacingFirst, replacingLast []*ActiveStream
-	var others []*ActiveStream
+	//     table with another stream therefore commits before the appends on that table, and only those.
+	// So: appends that share no table with a replacing stream go first, in name order. Then each replacing stream that shares
+	// a table, followed by the appends on its table. The remaining replacing streams come last. An append that shares the
+	// table fails after the replacement only in the narrow case no order can avoid: the table was replaced and holds the
+	// partial batch, and the cursor is not saved.
+	var replacingShared, replacingAlone, appendsOnSharedTable, unrelatedAppends []*ActiveStream
 	for _, name := range names {
 		stream := s.processedStreams[name]
 		if s.leftForOwnClose(stream) {
@@ -436,13 +438,36 @@ func (s *ReadSideCar) checkpointEligibleStreams() {
 		// A batch that reached the size limit is still committed, to bound memory, whatever the checkpoint can do.
 		if stream != nil && stream.IsActive() && s.replacesData(stream) && stream.bufferedEventsCount < checkpointEventsLimit {
 			if s.sharesTableWithAnotherStream(stream) {
-				replacingFirst = append(replacingFirst, stream)
+				replacingShared = append(replacingShared, stream)
 			} else {
-				replacingLast = append(replacingLast, stream)
+				replacingAlone = append(replacingAlone, stream)
 			}
+		}
+	}
+	replacedTables := map[string]bool{}
+	for _, stream := range replacingShared {
+		replacedTables[stream.destinationTable] = true
+	}
+	isReplacing := func(stream *ActiveStream) bool {
+		for _, list := range [][]*ActiveStream{replacingShared, replacingAlone} {
+			for _, r := range list {
+				if r == stream {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, name := range names {
+		stream := s.processedStreams[name]
+		if s.leftForOwnClose(stream) || isReplacing(stream) {
 			continue
 		}
-		others = append(others, stream)
+		if stream != nil && stream.destinationTable != "" && replacedTables[stream.destinationTable] {
+			appendsOnSharedTable = append(appendsOnSharedTable, stream)
+		} else {
+			unrelatedAppends = append(unrelatedAppends, stream)
+		}
 	}
 	// A cancellation (SIGTERM) or a task-level error can arrive while one of these commits is in flight. The end of the
 	// run then aborts instead of committing, so the commits that have not started must not start either.
@@ -450,26 +475,33 @@ func (s *ReadSideCar) checkpointEligibleStreams() {
 	// A commit that replaces a table is not made when the checkpoint cannot be saved afterwards: the table would hold only
 	// the partial batch if the run stops before the stream finishes, and no progress would be saved for it. The stream is
 	// committed at its own close then. The answer is worked out again for each stream: a commit before it may have failed.
-	for _, stream := range replacingFirst {
+	commit := func(stream *ActiveStream, replacing bool) bool {
 		if interrupted() {
-			return
+			return false
 		}
-		if s.checkpointCanAdvance() {
+		if !replacing || s.checkpointCanAdvance() {
 			s.checkpointIfNecessary(stream)
 		}
+		return true
 	}
-	for _, stream := range others {
-		if interrupted() {
+	for _, stream := range unrelatedAppends {
+		if !commit(stream, false) {
 			return
 		}
-		s.checkpointIfNecessary(stream)
 	}
-	for _, stream := range replacingLast {
-		if interrupted() {
+	for _, stream := range replacingShared {
+		if !commit(stream, true) {
 			return
 		}
-		if s.checkpointCanAdvance() {
-			s.checkpointIfNecessary(stream)
+	}
+	for _, stream := range appendsOnSharedTable {
+		if !commit(stream, false) {
+			return
+		}
+	}
+	for _, stream := range replacingAlone {
+		if !commit(stream, true) {
+			return
 		}
 	}
 }

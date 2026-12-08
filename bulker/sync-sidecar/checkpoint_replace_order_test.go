@@ -156,3 +156,71 @@ func TestReplaceTableIsCommittedAfterAnAppendCommitThatSucceeds(t *testing.T) {
 		t.Fatalf("checkpoint rows saved = %d, want 1 after both commits succeeded", saved)
 	}
 }
+
+// A replacing stream shares its table with an append stream (orders), and an unrelated append stream writes to another
+// table (events) and fails. The replacement must wait for the unrelated failure: the order that puts a table-sharing
+// replacement before everything else would replace `orders` first and only then learn that the checkpoint cannot be
+// saved. The append to the shared table is harmless either way and still goes through. When nothing fails, the
+// replacement goes before the append on its own table and after the unrelated one.
+func TestSharedTableReplacementWaitsForAnUnrelatedAppendFailure(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a real postgres")
+	}
+	if !dockerAvailable() {
+		t.Skip("docker not available")
+	}
+	dsn, _ := startPostgres(t)
+	pool, err := pg.NewPGPool(dsn, pg.WithStatementTimeout(10*time.Second))
+	if err != nil {
+		t.Fatalf("could not build pool: %v", err)
+	}
+	defer pool.Close()
+	ctx := context.Background()
+	for _, ddl := range []string{sourceStateDDL, sourceTaskDDL} {
+		if _, err := pool.Exec(ctx, ddl); err != nil {
+			t.Fatalf("could not create a table: %v", err)
+		}
+	}
+	for i, tc := range []struct {
+		name       string
+		unrelated  error
+		wantOrder  []string
+		wantSaved  int
+		wantErrSet bool
+	}{
+		{name: "unrelated append fails", unrelated: errors.New("destination rejected the batch"), wantOrder: []string{"c_events", "b_orders"}, wantSaved: 0, wantErrSet: true},
+		{name: "nothing fails", wantOrder: []string{"c_events", "a_orders", "b_orders"}, wantSaved: 1},
+	} {
+		syncID := "sync-three-" + string(rune('a'+i))
+		t.Run(tc.name, func(t *testing.T) {
+			var completed []string
+			open := func(name string, mode bulker.BulkMode, table string, err error) *ActiveStream {
+				st := NewActiveStream(name, "incremental", mode)
+				st.destinationTable = table
+				if e := st.Begin(&orderedStream{name: name, log: &completed, err: err}); e != nil {
+					t.Fatal(e)
+				}
+				st.bufferedEventsCount = 1
+				return st
+			}
+			a := open("a_orders", bulker.ReplaceTable, "public.orders", nil)
+			b := open("b_orders", bulker.Batch, "public.orders", nil)
+			c := open("c_events", bulker.Batch, "public.events", tc.unrelated)
+			s := &ReadSideCar{
+				AbstractSideCar:  &AbstractSideCar{logLevel: "FATAL", dbLogLevel: "FATAL", syncId: syncID, taskId: "task-" + syncID, dbpool: pool, eventsLogService: noopEventsLog{}},
+				processedStreams: map[string]*ActiveStream{"a_orders": a, "b_orders": b, "c_events": c},
+				lastStream:       c,
+			}
+			s.processState(&StateRow{Type: "GLOBAL", GlobalState: &GlobalState{SharedState: map[string]any{"cursor": "c1"}}})
+			var saved int
+			_ = pool.QueryRow(ctx, "select count(*) from source_state where sync_id = $1", syncID).Scan(&saved)
+			t.Logf("commits attempted, in order: %v | unrelated stream error set: %t | checkpoint rows saved: %d", completed, c.Error != "", saved)
+			if !reflect.DeepEqual(completed, tc.wantOrder) {
+				t.Fatalf("commits = %v, want %v", completed, tc.wantOrder)
+			}
+			if saved != tc.wantSaved {
+				t.Fatalf("checkpoint rows saved = %d, want %d", saved, tc.wantSaved)
+			}
+		})
+	}
+}
