@@ -10,7 +10,12 @@ import { nextAuthConfig } from "./nextauth.config";
 import { inferTokenTypeFromId, SessionUser } from "./schema";
 import { db } from "./server/db";
 import { isMaintenanceActive, isReadOnly } from "./server/maintenance";
-import { prepareZodObjectForDeserialization, safeParseWithDate } from "./zod";
+import {
+  escapeControlCharacters,
+  prepareZodObjectForDeserialization,
+  safeParseWithDate,
+  validationIssues,
+} from "./zod";
 import { ApiError } from "./shared/errors";
 import { getServerLog } from "./server/log";
 import { runWithRequestContext } from "./server/request-context";
@@ -438,39 +443,42 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
           return;
         }
       }
+      // The body, the parser's message about it and the issues zod reports can all carry what the caller sent, which may be
+      // a password or a connector credential. A failed request says where and what kind of failure, never the value:
+      // neither the response nor the log gets the body.
+      const parseBody = () => {
+        try {
+          return parseIfNeeded(req.body);
+        } catch {
+          throw new ApiError(`Body of ${req.method} ${req.url} is not valid JSON`, { status: 400 });
+        }
+      };
       let body = undefined;
       if (req.body && handler.types?.body) {
         const parseResult = handler.types?.body.safeParse(
-          req.body ? prepareZodObjectForDeserialization(parseIfNeeded(req.body)) : undefined
+          req.body ? prepareZodObjectForDeserialization(parseBody()) : undefined
         );
 
         if (!parseResult.success) {
           throw new ApiError(`Can't parse request body for ${req.method} ${req.url}`, {
+            status: 400,
             responseObject: {
-              zodError: parseResult.error,
-              body: tryJson(req.body),
+              zodError: validationIssues(parseResult.error),
             },
           });
         }
         body = parseResult.data;
       } else if (req.body) {
-        try {
-          body = parseIfNeeded(req.body);
-        } catch (e) {
-          throw new ApiError(`Body ${req.method} ${req.url} is not a JSON object: ${getErrorMessage(e)}`, {
-            responseObject: {
-              body: req.body,
-            },
-          });
-        }
+        body = parseBody();
       }
       let query: any = undefined;
       if (handler.types?.query) {
         const parseResult = safeParseWithDate(handler.types?.query, req.query);
         if (!parseResult.success) {
           throw new ApiError(`Can't parse request query for ${req.method} ${req.url}`, {
+            status: 400,
             responseObject: {
-              zodError: parseResult.error,
+              zodError: validationIssues(parseResult.error),
             },
           });
         }
@@ -498,7 +506,7 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
             );
           throw new ApiError(`Response for ${req.method} ${req.url} doesn't match required schema`, {
             responseObject: {
-              zodError: parseResult.error,
+              zodError: validationIssues(parseResult.error),
             },
           });
         }
@@ -520,12 +528,18 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
           log
             .atError()
             .withCause(e)
-            .log(`Request for ${req.method} ${req.url} failed - ${JSON.stringify(e.responseObject)}`);
+            .log(
+              `Request for ${req.method} ${req.url} failed - ${escapeControlCharacters(
+                JSON.stringify(e.responseObject)
+              )}`
+            );
         } else {
           log
             .atError()
             .log(
-              `Request for ${req.method} ${req.url} failed - ${JSON.stringify(e.responseObject)}: ${errorBody.message}`
+              `Request for ${req.method} ${req.url} failed - ${escapeControlCharacters(
+                JSON.stringify(e.responseObject)
+              )}: ${errorBody.message}`
             );
         }
         res.status(status).send(errorBody);
