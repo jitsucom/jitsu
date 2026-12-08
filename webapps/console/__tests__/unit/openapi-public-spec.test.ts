@@ -20,6 +20,7 @@ describe("OpenAPI: Reverse ETL syncs", () => {
   it("declares the 409 that create can return, and not on list", () => {
     const post: any = op("post")?.responses;
     expect(post["409"]?.description).toContain("Conflict");
+    expect(post["409"]?.content?.["application/json"]?.schema?.shape?.message).toBeDefined();
     expect((op("get")?.responses as any)["409"]).toBeUndefined();
   });
 
@@ -60,6 +61,9 @@ describe("OpenAPI: tag descriptions", () => {
     const description = getTagInfo("model")?.description ?? "";
     expect(description).toContain("advances whenever a row changes");
     expect(description).toContain("updated_at");
+    // A timestamp cursor can re-read a window, so repeats are possible and must be ignored by the receiver.
+    expect(description).toContain("lookbackSeconds");
+    expect(description).toContain("idempotencyKey");
   });
 
   it("tag slugs and display names are unique", () => {

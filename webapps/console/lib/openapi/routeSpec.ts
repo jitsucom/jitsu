@@ -12,6 +12,9 @@ const httpMethodToOpenApi: Record<HttpMethodType, RouteConfig["method"]> = {
   OPTIONS: "options",
 };
 
+/** Body of an ApiError response (see the error handler in lib/api.ts): the message, plus route-specific extras. */
+const apiErrorBody = z.object({ message: z.string().describe("What went wrong") }).passthrough();
+
 export function extractPathParams(path: string): string[] {
   const params: string[] = [];
   const re = /\{([^}]+)\}/g;
@@ -127,12 +130,14 @@ function buildSingleOperation(opts: {
   responses["400"] = { description: "Bad request" };
   responses["500"] = { description: "Internal server error" };
   // Route-specific errors (for example a 409 conflict). An explicit entry replaces the default for that status.
+  // They are thrown as ApiError, which the handler sends as { message, ... }, so these carry that body. The default
+  // responses above stay bodiless: their shapes are not uniform (one 401 path sends { error }).
   for (const [status, description] of Object.entries(spec.errorResponses ?? {})) {
     const code = Number(status);
     if (!Number.isInteger(code) || code < 400 || code > 599) {
       throw new Error(`errorResponses for ${method} ${path}: ${status} is not a 4xx or 5xx status`);
     }
-    responses[status] = { description };
+    responses[status] = { description, content: { "application/json": { schema: apiErrorBody } } };
   }
 
   const requestBody = spec.body

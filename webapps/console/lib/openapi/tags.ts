@@ -65,6 +65,8 @@ export const tagInfos: TagInfo[] = [
       "It selects the rows that a Reverse ETL sync delivers to another destination, and names the primary key column(s) that identify a row. " +
       "An optional cursor column makes later runs send only rows whose cursor value is past the last saved position. " +
       "Use a column that advances whenever a row changes, such as `updated_at`; a change that does not advance it is not sent again. " +
+      "A timestamp cursor can also set `lookbackSeconds`, which re-reads rows from that many seconds before the saved position, " +
+      "so a row can be sent again even if it did not change: the receiving endpoint must ignore repeats using each record's `idempotencyKey`. " +
       "Create a model with `POST /api/{workspaceId}/config/model`; " +
       "the sync that uses it is created under *Reverse ETL syncs*.",
   },

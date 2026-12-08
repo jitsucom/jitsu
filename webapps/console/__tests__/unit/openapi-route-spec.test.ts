@@ -90,7 +90,9 @@ describe("buildRouteFragment", () => {
       errorResponses: { 409: "Conflict: already exists" },
     };
     const responses: any = buildRouteFragment("/api/{workspaceId}/things", { POST: spec }).routes[0].responses;
-    expect(responses["409"]).toEqual({ description: "Conflict: already exists" });
+    expect(responses["409"].description).toBe("Conflict: already exists");
+    // ApiError responses are sent as { message, ... }, so a declared error carries that body.
+    expect(responses["409"].content["application/json"].schema.shape.message).toBeDefined();
     for (const code of ["200", "400", "401", "403", "500"]) expect(responses[code]).toBeDefined();
   });
 
@@ -102,7 +104,18 @@ describe("buildRouteFragment", () => {
       errorResponses: { 400: "Invalid thing" },
     };
     const responses: any = buildRouteFragment("/api/{workspaceId}/things", { POST: spec }).routes[0].responses;
-    expect(responses["400"]).toEqual({ description: "Invalid thing" });
+    expect(responses["400"].description).toBe("Invalid thing");
+  });
+
+  it("leaves the default error responses without a body", () => {
+    const spec: StoredMethodSpec = {
+      auth: true,
+      query: z.object({ workspaceId: z.string() }),
+      summary: "Create thing",
+    };
+    const responses: any = buildRouteFragment("/api/{workspaceId}/things", { POST: spec }).routes[0].responses;
+    // Their shapes differ (one 401 path sends { error }), so only declared errors get a typed body.
+    for (const code of ["400", "401", "403", "500"]) expect(responses[code].content).toBeUndefined();
   });
 
   it("rejects error responses that are not 4xx or 5xx", () => {
