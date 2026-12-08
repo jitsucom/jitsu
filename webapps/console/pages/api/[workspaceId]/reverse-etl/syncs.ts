@@ -30,13 +30,16 @@ export const route = createRoute()
     description:
       "Creates a sync from a model to a destination. Create the model (`POST /api/{workspaceId}/config/model`) and the destination " +
       "(`POST /api/{workspaceId}/config/destination`) first; `fromId` and `toId` are their ids. Reverse ETL must be enabled for the workspace.\n\n" +
-      "- `requestId` must be a new UUID. Sending the same `requestId` with the same body again returns the same sync and creates nothing; " +
-      "the same `requestId` with a different body is rejected with 409.\n" +
+      "- `requestId` must be a new UUID. It makes a retry after a network error safe: sending the same `requestId` with the same body again " +
+      "returns the same sync and creates nothing. This holds only while the sync still exists with the same saved settings; " +
+      "after it is edited (for example enabled or rescheduled) or deleted, the same `requestId` is rejected with 409, " +
+      "and so is the same `requestId` with a different body.\n" +
       "- `data.schedule` is a five-field cron expression or one of `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`. " +
       "`data.timezone` is an IANA timezone name and defaults to UTC. An invalid schedule or timezone is rejected with 409. " +
       "Omit the schedule for a sync that only runs on demand, and send `data.disabled: true` to create the sync paused.\n" +
       '- Webhook destinations: use `stream: "rows"` and `mode: "upsert"`, set `streamOptions.deliveryAttested: true` ' +
       "(delivery is at-least-once), and give each sync its own destination; a destination already used by a sync cannot be reused. " +
+      "The webhook destination's `method` must be `POST` (its default); any other method is rejected with 409. " +
       "An `http://` destination URL also needs `streamOptions.allowInsecureHttp: true`.\n" +
       '- Webhook `data.mapping` is the identity over the model columns: list each column to send as `"column": "column"` ' +
       "(rename columns in the model SQL), include every primary-key column, use at most 200 columns, " +
@@ -63,6 +66,9 @@ export const route = createRoute()
     },
     result: z.object({ id: z.string() }),
     resultExample: { id: "retl-24654eb0d2e27f84905d2beef1dddcd6" },
+    errorResponses: {
+      409: "Conflict: the model or destination is not in this workspace, the destination already serves another sync, the settings fail the destination's checks (mapping, webhook method or options, schedule, timezone), or the requestId was already used with different settings",
+    },
   })
   .handler(async ({ user, query: { workspaceId }, body, req, res }) => {
     await verifyAccessWithRole(user, workspaceId, "editEntities");

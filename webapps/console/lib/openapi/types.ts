@@ -34,6 +34,8 @@ export type StoredMethodSpec = {
   tags?: string[];
   bodyExample?: any;
   resultExample?: any;
+  /** Extra error responses by HTTP status (see `RouteMethodSpec.errorResponses`). */
+  errorResponses?: Record<number, string>;
   expand?: ExpandSpec;
 };
 

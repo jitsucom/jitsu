@@ -126,6 +126,14 @@ function buildSingleOperation(opts: {
   }
   responses["400"] = { description: "Bad request" };
   responses["500"] = { description: "Internal server error" };
+  // Route-specific errors (for example a 409 conflict). An explicit entry replaces the default for that status.
+  for (const [status, description] of Object.entries(spec.errorResponses ?? {})) {
+    const code = Number(status);
+    if (!Number.isInteger(code) || code < 400 || code > 599) {
+      throw new Error(`errorResponses for ${method} ${path}: ${status} is not a 4xx or 5xx status`);
+    }
+    responses[status] = { description };
+  }
 
   const requestBody = spec.body
     ? {

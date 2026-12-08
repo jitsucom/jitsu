@@ -17,6 +17,18 @@ describe("OpenAPI: Reverse ETL syncs", () => {
     expect(op("post")?.tags).toEqual(["reverse-sync"]);
   });
 
+  it("declares the 409 that create can return, and not on list", () => {
+    const post: any = op("post")?.responses;
+    expect(post["409"]?.description).toContain("Conflict");
+    expect((op("get")?.responses as any)["409"]).toBeUndefined();
+  });
+
+  it("states the limits a caller can otherwise only discover by failing", () => {
+    const description = op("post")?.description ?? "";
+    expect(description).toContain("`method` must be `POST`");
+    expect(description).toContain("only while the sync still exists with the same saved settings");
+  });
+
   it("documents the create body with an example the route itself accepts", () => {
     const body: any = (op("post")?.request as any)?.body?.content?.["application/json"];
     const example = body?.example;
@@ -42,6 +54,12 @@ describe("OpenAPI: tag descriptions", () => {
     const info = getTagInfo(slug);
     expect(info?.name).toBeTruthy();
     expect(info?.description.length).toBeGreaterThan(40);
+  });
+
+  it("the model tag says a cursor must advance when a row changes", () => {
+    const description = getTagInfo("model")?.description ?? "";
+    expect(description).toContain("advances whenever a row changes");
+    expect(description).toContain("updated_at");
   });
 
   it("tag slugs and display names are unique", () => {

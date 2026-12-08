@@ -81,6 +81,39 @@ describe("buildRouteFragment", () => {
     }
   });
 
+  it("declares route-specific error responses next to the defaults", () => {
+    const spec: StoredMethodSpec = {
+      auth: true,
+      query: z.object({ workspaceId: z.string() }),
+      result: z.object({ ok: z.boolean() }),
+      summary: "Create thing",
+      errorResponses: { 409: "Conflict: already exists" },
+    };
+    const responses: any = buildRouteFragment("/api/{workspaceId}/things", { POST: spec }).routes[0].responses;
+    expect(responses["409"]).toEqual({ description: "Conflict: already exists" });
+    for (const code of ["200", "400", "401", "403", "500"]) expect(responses[code]).toBeDefined();
+  });
+
+  it("lets an explicit error response replace the default description for that status", () => {
+    const spec: StoredMethodSpec = {
+      auth: true,
+      query: z.object({ workspaceId: z.string() }),
+      summary: "Create thing",
+      errorResponses: { 400: "Invalid thing" },
+    };
+    const responses: any = buildRouteFragment("/api/{workspaceId}/things", { POST: spec }).routes[0].responses;
+    expect(responses["400"]).toEqual({ description: "Invalid thing" });
+  });
+
+  it("rejects error responses that are not 4xx or 5xx", () => {
+    const spec: StoredMethodSpec = {
+      query: z.object({ workspaceId: z.string() }),
+      summary: "Bad",
+      errorResponses: { 200: "not an error" },
+    };
+    expect(() => buildRouteFragment("/api/{workspaceId}/x", { GET: spec })).toThrow(/not a 4xx or 5xx/);
+  });
+
   it("falls back to a default path schema for non-ZodObject queries", () => {
     const spec: StoredMethodSpec = {
       auth: false,

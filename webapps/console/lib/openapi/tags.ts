@@ -63,7 +63,9 @@ export const tagInfos: TagInfo[] = [
     description:
       "A **model** is a single read-only `SELECT` (CTEs allowed) on a warehouse destination: Postgres, ClickHouse (HTTP or HTTPS), BigQuery, Snowflake, Redshift or MySQL, with a supported login method. " +
       "It selects the rows that a Reverse ETL sync delivers to another destination, and names the primary key column(s) that identify a row. " +
-      "An optional cursor column limits later runs to changed rows. Create a model with `POST /api/{workspaceId}/config/model`; " +
+      "An optional cursor column makes later runs send only rows whose cursor value is past the last saved position. " +
+      "Use a column that advances whenever a row changes, such as `updated_at`; a change that does not advance it is not sent again. " +
+      "Create a model with `POST /api/{workspaceId}/config/model`; " +
       "the sync that uses it is created under *Reverse ETL syncs*.",
   },
   {
