@@ -1,0 +1,277 @@
+import { EventEmitter } from "node:events";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({
+  session: vi.fn(),
+  findFirst: vi.fn(),
+}));
+
+// The wrapper under test is the real one. Only what it reaches for around authentication is replaced: the session
+// lookup (nobody is signed in), Firebase (off) and the database (a connector package lookup that finds nothing).
+vi.mock("next-auth", () => ({ getServerSession: mocks.session }));
+vi.mock("../../lib/nextauth.config", () => ({ nextAuthConfig: { secret: "test" } }));
+vi.mock("../../lib/server/firebase-server", () => ({ isFirebaseEnabled: () => false, getFirebaseUser: vi.fn() }));
+vi.mock("../../lib/server/db", () => ({
+  db: { prisma: () => ({ connectorPackage: { findFirst: mocks.findFirst }, userApiToken: {} }) },
+}));
+
+import { createRoute, nextJsApiHandler, type Api } from "../../lib/api";
+import { ApiError } from "../../lib/shared/errors";
+import { assertConnectorPackage, isValidPackageId } from "../../lib/server/connector-package";
+import { buildOpenApiSpec } from "../../lib/openapi/buildSpec";
+import { z } from "zod";
+
+type Sent = { status: number; body: any; headers: Record<string, string> };
+
+function call(api: Api, opts: { method?: string; headers?: Record<string, string>; query?: any } = {}): Promise<Sent> {
+  const req: any = {
+    method: opts.method ?? "GET",
+    url: "/api/test",
+    headers: opts.headers ?? {},
+    query: opts.query ?? {},
+    cookies: {},
+    body: undefined,
+  };
+  return new Promise<Sent>(resolve => {
+    const sent: Sent = { status: 200, body: undefined, headers: {} };
+    const res: any = Object.assign(new EventEmitter(), {
+      setHeader: (k: string, v: string) => (sent.headers[k.toLowerCase()] = v),
+      status(code: number) {
+        sent.status = code;
+        return res;
+      },
+      json(b: any) {
+        sent.body = b;
+        resolve(sent);
+        return res;
+      },
+      send(b: any) {
+        sent.body = b;
+        resolve(sent);
+        return res;
+      },
+    });
+    void nextJsApiHandler(api)(req, res);
+  });
+}
+
+const throwing = (e: unknown): Api => ({
+  GET: {
+    auth: false,
+    handle: async () => {
+      throw e;
+    },
+  },
+});
+
+beforeEach(() => {
+  mocks.session.mockReset().mockResolvedValue(null);
+  mocks.findFirst.mockReset().mockResolvedValue(null);
+});
+afterEach(() => vi.unstubAllEnvs());
+
+describe("unexpected failures in production", () => {
+  beforeEach(() => vi.stubEnv("NODE_ENV", "production"));
+
+  const leaky = new Error("connect ECONNREFUSED 10.4.7.2:5432 at /srv/console/lib/server/db.ts:88");
+
+  it("returns a generic message and a reference, and nothing from the exception", async () => {
+    const r = await call(throwing(leaky), { headers: { "x-request-id": "req-abc-123" } });
+    expect(r.status).toBe(500);
+    expect(r.body).toEqual({
+      error: "internal_error",
+      message: "Internal server error. Reference: req-abc-123",
+      requestId: "req-abc-123",
+    });
+    const text = JSON.stringify(r.body);
+    for (const leak of [
+      "ECONNREFUSED",
+      "10.4.7.2",
+      "/srv/console",
+      "db.ts",
+      "stack",
+      "stackArray",
+      "details",
+      " at ",
+    ]) {
+      expect(text).not.toContain(leak);
+    }
+  });
+
+  it("treats an ApiError answering 500 the same way, and drops its response object", async () => {
+    const e = new ApiError("Response for GET /api/x doesn't match required schema", {
+      responseObject: { zodError: { issues: [{ path: ["secretField"] }] } },
+    });
+    const r = await call(throwing(e), { headers: { "x-request-id": "req-1" } });
+    expect(r.status).toBe(500);
+    expect(Object.keys(r.body).sort()).toEqual(["error", "message", "requestId"]);
+    expect(JSON.stringify(r.body)).not.toContain("secretField");
+    expect(JSON.stringify(r.body)).not.toContain("stack");
+  });
+
+  it("echoes the request id only when it looks like an id", async () => {
+    const hostile = '<img src=x onerror="alert(1)"> ' + "a".repeat(300);
+    const r = await call(throwing(leaky), { headers: { "x-request-id": hostile } });
+    expect(JSON.stringify(r.body)).not.toContain("onerror");
+    expect(r.body.requestId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(r.body.message).toBe(`Internal server error. Reference: ${r.body.requestId}`);
+  });
+
+  it("generates a reference when the request has no id header", async () => {
+    const r = await call(throwing(leaky));
+    expect(r.body.requestId).toBeTruthy();
+    expect(r.body.message).toContain(r.body.requestId);
+  });
+
+  it.each([
+    [400, "Invalid package"],
+    [401, "Authorization Required"],
+    [403, "User u1 doesn't have access to workspace w1"],
+    [404, "Workspace w1 not found"],
+  ])("keeps a deliberate %i answer and its message", async (status, message) => {
+    const r = await call(throwing(new ApiError(message, { status, responseObject: { workspaceId: "w1" } })));
+    expect(r.status).toBe(status);
+    expect(r.body).toMatchObject({ message, workspaceId: "w1" });
+    expect(r.body.stack).toBeUndefined();
+    expect(r.body.requestId).toBeUndefined();
+  });
+});
+
+describe("outside production", () => {
+  it("still returns the stack, so a developer sees the failure without opening the log", async () => {
+    vi.stubEnv("NODE_ENV", "test");
+    const r = await call(throwing(new Error("boom")));
+    expect(r.status).toBe(500);
+    expect(r.body.error).toBe("boom");
+    expect(r.body.details).toContain("boom");
+  });
+});
+
+describe("invalid and anonymous requests are not 500", () => {
+  beforeEach(() => vi.stubEnv("NODE_ENV", "production"));
+
+  it("rejects an anonymous request to a protected route with 401, without running the handler", async () => {
+    const handle = vi.fn(async () => ({ ok: true }));
+    const r = await call({ GET: { auth: true, handle } });
+    expect(r.status).toBe(401);
+    expect(handle).not.toHaveBeenCalled();
+  });
+
+  it("answers 400 for a query that fails validation", async () => {
+    const route = createRoute()
+      .GET({ auth: false, query: z.object({ package: z.string() }) })
+      .handler(async () => ({ ok: true }));
+    const handler = route.toNextApiHandler();
+    const sent = await new Promise<Sent>(resolve => {
+      const out: Sent = { status: 200, body: undefined, headers: {} };
+      const res: any = {
+        setHeader: () => {},
+        status(c: number) {
+          out.status = c;
+          return res;
+        },
+        send(b: any) {
+          out.body = b;
+          resolve(out);
+        },
+        json(b: any) {
+          out.body = b;
+          resolve(out);
+        },
+      };
+      void handler({ method: "GET", url: "/api/x", headers: {}, query: {}, cookies: {} } as any, res);
+    });
+    expect(sent.status).toBe(400);
+  });
+});
+
+describe("connector package check", () => {
+  it.each([
+    "airbyte/source-stripe",
+    "jitsucom/source-firebase",
+    "gcr.io/linear-public-registry/linear-airbyte-source",
+    "source-x",
+  ])("accepts %s", id => {
+    expect(isValidPackageId(id)).toBe(true);
+  });
+
+  it.each([
+    "",
+    "..",
+    "a/../b",
+    "airbyte/../../v2/users",
+    "airbyte/source-stripe?x=1",
+    "airbyte/source-stripe#frag",
+    "airbyte/source-stripe%2f..",
+    "airbyte//source-stripe",
+    "/airbyte/source-stripe",
+    "airbyte/source-stripe/",
+    "http://169.254.169.254/x",
+    "airbyte/source stripe",
+    "airbyte\\source",
+    "AIRBYTE/source",
+    "a/b/c/d/e",
+    "a".repeat(256),
+  ])("rejects %j", id => {
+    expect(isValidPackageId(id)).toBe(false);
+  });
+
+  it("answers 400 for a type other than airbyte and for a bad package, never an unexpected error", () => {
+    for (const [type, pkg] of [
+      ["docker", "airbyte/source-stripe"],
+      ["airbyte", "../x"],
+    ]) {
+      try {
+        assertConnectorPackage(type, pkg);
+        expect.unreachable("should have thrown");
+      } catch (e) {
+        expect(e).toBeInstanceOf(ApiError);
+        expect((e as ApiError).status).toBe(400);
+        expect((e as ApiError).message).not.toContain(pkg);
+      }
+    }
+  });
+});
+
+describe("test-error route", () => {
+  async function run(env: string) {
+    vi.stubEnv("NODE_ENV", env);
+    const { default: handler } = await import("../../pages/api/make-error");
+    const out: any = { status: 200, body: undefined };
+    const res: any = {
+      status(c: number) {
+        out.status = c;
+        return res;
+      },
+      setHeader: () => res,
+      send(b: any) {
+        out.body = b;
+        return res;
+      },
+    };
+    const outcome = await Promise.resolve(handler({} as any, res)).then(
+      () => "returned",
+      () => "threw"
+    );
+    return { ...out, outcome };
+  }
+
+  it("is a 404 in production and never throws", async () => {
+    const r = await run("production");
+    expect(r).toMatchObject({ status: 404, outcome: "returned" });
+  });
+
+  it("still throws outside production, where it is used to test error handling", async () => {
+    expect((await run("development")).outcome).toBe("threw");
+  });
+});
+
+describe("public API description", () => {
+  it("lists no admin, internal or test route", () => {
+    const paths = Object.keys(buildOpenApiSpec().paths ?? {});
+    expect(paths.length).toBeGreaterThan(0);
+    for (const p of paths) {
+      expect(p).not.toMatch(/\/admin\b|make-error|\/auth\/|\/oauth\/|sync-quota|domains|\/mcp/);
+    }
+  });
+});
