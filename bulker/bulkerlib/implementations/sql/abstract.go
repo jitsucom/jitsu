@@ -70,6 +70,38 @@ type AbstractSQLStream struct {
 	startTime time.Time
 }
 
+// ToSameCaseTransformer is the case conversion the Normalize Names option applies to table, namespace and column names:
+// uppercase for Snowflake, lowercase for every other SQL destination.
+func ToSameCaseTransformer(bulkerType string) func(string) string {
+	if bulkerType == SnowflakeBulkerTypeId {
+		return strings.ToUpper
+	}
+	return strings.ToLower
+}
+
+// ResolvedTable returns the namespace and table a stream created with these names, and with Normalize Names on or off,
+// writes to: the same conversion newAbstractStream applies, followed by the adapter's own rules for identifiers. Two
+// streams whose resolved tables are equal write to the same table whatever their configured spelling. ok is false for a
+// destination that does not resolve names this way (files, webhooks); the names are returned unchanged then.
+func ResolvedTable(b bulker.Bulker, namespace, tableName string, toSameCase bool) (resolvedNamespace, resolvedTable string, ok bool) {
+	adapter, isAdapter := b.(interface {
+		TableName(rawTableName string) string
+		NamespaceName(namespace string) string
+	})
+	if !isAdapter {
+		return namespace, tableName, false
+	}
+	transform := func(s string) string { return s }
+	if toSameCase {
+		transform = ToSameCaseTransformer(b.Type())
+	}
+	resolvedTable = adapter.TableName(transform(tableName))
+	if namespace != "" {
+		resolvedNamespace = adapter.NamespaceName(transform(namespace))
+	}
+	return resolvedNamespace, resolvedTable, true
+}
+
 func newAbstractStream(id string, p SQLAdapter, tableName string, mode bulker.BulkMode, streamOptions ...bulker.StreamOption) (*AbstractSQLStream, error) {
 	ps := AbstractSQLStream{id: id, sqlAdapter: p, stringifyObjects: p.StringifyObjects(), tableName: p.TableName(tableName), mode: mode}
 	ps.options = bulker.StreamOptions{}
@@ -77,11 +109,7 @@ func newAbstractStream(id string, p SQLAdapter, tableName string, mode bulker.Bu
 		ps.options.Add(option)
 	}
 	if bulker.ToSameCaseOption.Get(&ps.options) {
-		if p.Type() == SnowflakeBulkerTypeId {
-			ps.nameTransformer = strings.ToUpper
-		} else {
-			ps.nameTransformer = strings.ToLower
-		}
+		ps.nameTransformer = ToSameCaseTransformer(p.Type())
 		ps.nameTransformerUsed = true
 		ps.tableName = p.TableName(ps.nameTransformer(tableName))
 	} else {

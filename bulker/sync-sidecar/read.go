@@ -506,6 +506,18 @@ func (s *ReadSideCar) checkpointEligibleStreams() {
 	}
 }
 
+// destinationTableFor returns the identity of the table a stream writes to: the namespace and table as the destination
+// resolves them (Normalize Names, the adapter's identifier rules), so that two spellings of one table compare equal. A
+// destination that does not resolve names this way keeps the names as configured.
+func (s *ReadSideCar) destinationTableFor(namespace, tableName string) string {
+	if s.blk != nil {
+		if ns, table, ok := sql.ResolvedTable(s.blk, namespace, tableName, s.toSameCase); ok {
+			return ns + "." + table
+		}
+	}
+	return namespace + "." + tableName
+}
+
 // sharesTableWithAnotherStream reports whether another stream of the run, with a writer open, writes to the same table.
 func (s *ReadSideCar) sharesTableWithAnotherStream(stream *ActiveStream) bool {
 	if stream.destinationTable == "" {
@@ -852,7 +864,7 @@ func (s *ReadSideCar) openStream(streamName string) (*ActiveStream, error) {
 	}
 
 	jobId := fmt.Sprintf("%s_%s_%s", s.syncId, s.taskId, tableName)
-	stream.destinationTable = namespace + "." + tableName
+	stream.destinationTable = s.destinationTableFor(namespace, tableName)
 
 	var streamOptions []bulker.StreamOption
 	if s.deduplicate && len(str.GetPrimaryKeys()) > 0 {
