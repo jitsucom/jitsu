@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { streamsFromSyncOptions } from "../../lib/shared/configured-streams";
+import { restorableCatalog, savedTableName, streamsFromSyncOptions } from "../../lib/shared/configured-streams";
 
 // The sync editor draws one row per stream of the connector catalog. A viewer who cannot start the discover job gets no catalog
 // on a cold cache, and the editor then lists the streams the sync is configured with, read-only.
@@ -42,5 +42,41 @@ describe("the streams of the sync editor without a catalog", () => {
     });
     expect(streams).toHaveLength(1);
     expect(streams[0]?.supported_sync_modes).toEqual(["incremental"]);
+  });
+});
+
+// The default table of a stream depends on the catalog (its namespace and table name template), and the stream key saved with
+// the sync is only `<namespace>.<name>`. Without the catalog the editor shows a saved name and nothing else.
+describe("the table shown without a catalog", () => {
+  it("is the name saved with the sync, enabled or disabled stream", () => {
+    const options = {
+      streams: { "public.users": { table_name: "people" } },
+      disabledStreams: { issues: { table_name: "gh_issues" } },
+    };
+    expect(savedTableName(options, "public.users")).toBe("people");
+    expect(savedTableName(options, "issues")).toBe("gh_issues");
+  });
+
+  it("is empty when no name is saved, never a name built from the key", () => {
+    expect(savedTableName({ streams: { "public.users": {} } }, "public.users")).toBe("");
+    expect(savedTableName({}, "public.users")).toBe("");
+  });
+});
+
+// A refresh clears the catalog on screen and puts it back if the refresh fails. On Create Sync the source can change meanwhile.
+describe("the catalog put back after a failed refresh", () => {
+  const backup = { serviceId: "source-a", catalog: { streams: [{ name: "a" }] } };
+
+  it("is the one that was on screen, for the same source", () => {
+    expect(restorableCatalog(backup, "source-a")).toBe(backup.catalog);
+  });
+
+  it("is nothing when the source changed meanwhile", () => {
+    expect(restorableCatalog(backup, "source-b")).toBeUndefined();
+    expect(restorableCatalog(backup, undefined)).toBeUndefined();
+  });
+
+  it("is nothing when no refresh was started", () => {
+    expect(restorableCatalog(undefined, "source-a")).toBeUndefined();
   });
 });

@@ -1,7 +1,12 @@
 import { useAppConfig, useWorkspace, useWorkspaceRole } from "../../lib/context";
 import { get, useApi } from "../../lib/useApi";
-import { billingLockReason, canEditNow } from "../../lib/shared/role-gated-actions";
-import { streamsFromSyncOptions } from "../../lib/shared/configured-streams";
+import { billingLockReason } from "../../lib/shared/role-gated-actions";
+import {
+  CatalogBackup,
+  restorableCatalog,
+  savedTableName,
+  streamsFromSyncOptions,
+} from "../../lib/shared/configured-streams";
 import { DestinationConfig, SelectedStreamSettings, ServiceConfig, SyncOptionsType } from "../../lib/schema";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { z } from "zod";
@@ -179,7 +184,7 @@ function SyncEditor({
   // set when the catalog is not cached and this user cannot start the job that loads it: the configured streams are shown without it
   const [catalogMissing, setCatalogMissing] = useState<string | undefined>(undefined);
   // the catalog on screen when a refresh starts, put back if the refresh fails
-  const catalogBeforeRefresh = useRef<any>(undefined);
+  const catalogBeforeRefresh = useRef<CatalogBackup | undefined>(undefined);
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [refreshCatalog, setRefreshCatalog] = useState(0);
   const reloadStore = useStoreReload();
@@ -396,7 +401,8 @@ function SyncEditor({
     let cancelled = false;
     // a failed refresh puts the catalog that was on screen back, and reports the failure; a failed first load has none to restore
     const failCatalog = (error: any) => {
-      const previous = catalogBeforeRefresh.current;
+      // only the catalog of the source being edited now: on Create Sync the source can change while a refresh is running
+      const previous = restorableCatalog(catalogBeforeRefresh.current, service.id);
       catalogBeforeRefresh.current = undefined;
       if (previous) {
         setCatalog(previous);
@@ -477,6 +483,8 @@ function SyncEditor({
             setSrvId(v);
             setRefreshCatalog(0);
             setCatalog(undefined);
+            setCatalogMissing(undefined);
+            catalogBeforeRefresh.current = undefined;
             updateOptions({ streams: undefined });
           }}
         />
@@ -943,12 +951,18 @@ function SyncEditor({
                     style={{ minWidth: "15rem" }}
                     disabled={!streamsEditable || disabled}
                     onChange={e => updateSelectedStream(name, "table_name", e.target.value)}
-                    value={nameTransformer(
-                      stream.table_name ||
-                        (syncOptions.tableNamePrefix
-                          ? syncOptions.tableNamePrefix.replaceAll("${SOURCE_NAMESPACE}", stream.namespace ?? "")
-                          : "") + tableName
-                    )}
+                    placeholder={catalogMissing ? "Depends on the connector catalog" : undefined}
+                    value={
+                      catalogMissing
+                        ? // the default name depends on the catalog; only a name saved with the sync is known
+                          savedTableName(syncOptions, name)
+                        : nameTransformer(
+                            stream.table_name ||
+                              (syncOptions.tableNamePrefix
+                                ? syncOptions.tableNamePrefix.replaceAll("${SOURCE_NAMESPACE}", stream.namespace ?? "")
+                                : "") + tableName
+                          )
+                    }
                   ></Input>
                 </div>
                 <div className="w-36"></div>
@@ -1030,7 +1044,8 @@ function SyncEditor({
                         ghost
                         onClick={() => {
                           setLoadingCatalog(true);
-                          catalogBeforeRefresh.current = catalog;
+                          catalogBeforeRefresh.current =
+                            catalog && service ? { serviceId: service.id, catalog } : undefined;
                           setCatalog(undefined);
                           setCatalogMissing(undefined);
                           setRefreshCatalog(refreshCatalog + 1);
