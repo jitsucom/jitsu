@@ -38,7 +38,7 @@ async function getCutoffScanSettings(): Promise<ClickHouseSettings> {
     max: string | null;
     readonly: number;
   }>();
-  const settings: ClickHouseSettings = {};
+  const settings: Record<string, number> = {};
   for (const setting of profile) {
     if (setting.readonly) continue;
     let target = cutoffScanSettings[setting.name];
