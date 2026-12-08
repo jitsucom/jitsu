@@ -69,4 +69,36 @@ describe("expected refusals carry their own status", () => {
       )
     ).rejects.toMatchObject({ status: 403, message: expect.stringContaining("Can't create provisioned destination") });
   });
+  it("does not return the saved secrets when an update fails validation", async () => {
+    // On an update the object that is validated is the stored config merged with the patch, so it holds secrets that a
+    // normal read masks. The 400 names the fields that failed; it does not hand the object back.
+    const a = await seedWorkspace();
+    const { id } = await svc().create(
+      a.user,
+      a.workspace.id,
+      "destination",
+      {
+        name: "Redshift",
+        destinationType: "redshift",
+        authenticationMethod: "password",
+        host: "test.redshift.amazonaws.com",
+        username: "reader",
+        password: "STORED-SECRET-PASSWORD-123",
+        database: "test",
+        region: "us-east-1",
+      },
+      { generateId: true }
+    );
+    for (const patch of [{ region: 12345 }, { name: 5 }]) {
+      const error: any = await svc()
+        .update(a.user, a.workspace.id, "destination", id, patch as any)
+        .catch(e => e);
+      expect(error).toMatchObject({ status: 400, message: "Failed to validate schema of destination" });
+      expect(error.responseObject.object).toBeUndefined();
+      expect(error.responseObject.error.issues.length).toBeGreaterThan(0);
+      expect(JSON.stringify({ message: error.message, responseObject: error.responseObject })).not.toContain(
+        "STORED-SECRET-PASSWORD-123"
+      );
+    }
+  });
 });

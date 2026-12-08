@@ -173,7 +173,8 @@ describe("invalid and anonymous requests are not 500", () => {
   ] as [string, Api][])("answers 400 for a body that is not JSON, on a route %s", async (_name, api) => {
     const r = await call(api, { method: "POST", body: "{not json" });
     expect(r.status).toBe(400);
-    expect(r.body.message).toContain("is not a JSON object");
+    expect(r.body.message).toBe("Body POST /api/test is not valid JSON");
+    expect(r.body.body).toBeUndefined();
   });
 
   it("still accepts a JSON body sent as a string on a route with a body schema", async () => {

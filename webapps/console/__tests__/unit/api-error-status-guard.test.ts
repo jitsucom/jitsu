@@ -139,3 +139,20 @@ describe("ApiError without a status", () => {
     expect(sample.map(s => /\bstatus\b/.test(s.code))).toEqual([true, false]);
   });
 });
+
+describe("ApiError response objects", () => {
+  it("do not hand back what the caller submitted", () => {
+    // A validation error says which fields failed (`zodError`, `error.issues`). Returning the submitted object or body as
+    // well can return a saved secret (an update validates the stored config merged with the patch) or a password that
+    // is then written to the log, which prints the response object.
+    const echoing = ["lib", "pages"]
+      .flatMap(dir => sourceFiles(join(ROOT, dir)))
+      .flatMap(file =>
+        apiErrorCalls(readFileSync(file, "utf8"))
+          .filter(call => call.code.includes("responseObject"))
+          .filter(call => /\b(object|body|config|payload|input)\s*:/.test(call.code.split("responseObject")[1]))
+          .map(call => `${relative(ROOT, file)}:${call.line}`)
+      );
+    expect(echoing).toEqual([]);
+  });
+});
