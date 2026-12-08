@@ -9,7 +9,7 @@ import { firebase, isFirebaseEnabled } from "../../../lib/server/firebase-server
 import { SessionUser } from "../../../lib/schema";
 import { NextApiRequest, NextApiResponse } from "next";
 import { getServerLog } from "../../../lib/server/log";
-import { ApiError, requireFound } from "../../../lib/shared/errors";
+import { ApiError } from "../../../lib/shared/errors";
 import { unexpectedFailure } from "../../../lib/server/error-response";
 
 const log = getServerLog("api/admin/users");
@@ -56,12 +56,19 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const users: any[] = [];
 
     if (externalId) {
-      const u = requireFound(
-        await firebase()
+      let u;
+      try {
+        u = await firebase()
           .auth()
-          .getUser(externalId as string),
-        `User ${externalId} does not exist`
-      );
+          .getUser(externalId as string);
+      } catch (e: any) {
+        // Firebase rejects for a uid it does not know; it never returns an empty record. Only that is a missing user:
+        // any other failure of the SDK is ours and stays a generic 500.
+        if (e?.code === "auth/user-not-found") {
+          throw new ApiError(`User ${externalId} does not exist`, { status: 404 });
+        }
+        throw e;
+      }
       users.push(usr(u, true));
     } else {
       let nextPageToken: string | undefined = undefined;

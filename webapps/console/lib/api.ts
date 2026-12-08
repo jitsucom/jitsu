@@ -440,7 +440,11 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
         }
       }
       let body = undefined;
-      if (req.body) {
+      // A route with a body schema checks the body whenever one was sent, so a JSON `null`, `0` or `false` gets the 400
+      // for the fields it lacks and does not reach the handler as `undefined`. No body at all (`undefined`, or the empty
+      // string some clients send) is left as it was, because routes without a required body are called that way.
+      const bodySent = !!req.body || (!!handler.types?.body && req.body !== undefined && req.body !== "");
+      if (bodySent) {
         // Parsed before looking at the schema: a body that is not JSON is the caller's mistake on every route, with or
         // without a body schema.
         //
