@@ -108,7 +108,7 @@ export class SyncService {
   async runSync(
     user: SessionUser,
     workspaceId: string,
-    opts: { syncId: string; fullSync?: boolean; ignoreRunning?: boolean; taskId?: string },
+    opts: { syncId: string; fullSync?: boolean; ignoreRunning?: boolean },
     req: NextApiRequest
   ): Promise<ScheduleSyncResult> {
     // running a sync is allowed for analysts by design, but a full sync drops every saved cursor first, and a run that ignores
@@ -126,7 +126,6 @@ export class SyncService {
       syncIdOrModel: opts.syncId,
       fullSync: !!opts.fullSync,
       ignoreRunning: !!opts.ignoreRunning,
-      taskId: opts.taskId,
     });
   }
 

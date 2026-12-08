@@ -4,9 +4,10 @@ import { server } from "./support/msw";
 import { deps, seedWorkspace } from "./support/harness";
 import { SyncService } from "../../lib/server/sync-service";
 
-// A manual run takes an optional `taskId` from the caller. `source_task.task_id` is the primary key and the row's only link
-// to a workspace is its `sync_id`, so a run started with the task id of another workspace's sync used to upsert that row:
-// the other workspace lost the task from its history and the row was tied to the caller's sync (JITSU-287 review).
+// `source_task.task_id` is the primary key and the row's only link to a workspace is its `sync_id`. A manual run used to take
+// an optional `taskId` from the caller: a run started with the task id of another workspace's sync upserted that row (the
+// other workspace lost the task from its history), and two concurrent runs with one id both started, with one row between
+// them (JITSU-287 review). The console now ignores a task id from the caller and generates its own.
 
 const sync = () => new SyncService({ prisma: deps().prisma, pgPool: deps().pgPool, clickhouse: deps().clickhouse });
 const REQ = { headers: {} } as any;
@@ -55,8 +56,8 @@ async function seedTask(syncId: string, taskId: string) {
 
 const task = (taskId: string) => deps().prisma.source_task.findUniqueOrThrow({ where: { task_id: taskId } });
 
-describe("a run started with a task id", () => {
-  it("is refused when the task belongs to another sync, and that task is left alone", async () => {
+describe("a manual run started with a task id", () => {
+  it("ignores the id: the controller gets a fresh one, and another sync's task is left alone", async () => {
     const reads = fakeSyncctl();
     const owner = await seedWorkspace({ role: "owner" });
     const ownerSync = await seedSync(owner.workspace.id);
@@ -65,43 +66,42 @@ describe("a run started with a task id", () => {
     const caller = await seedWorkspace({ role: "analyst" });
     const callerSync = await seedSync(caller.workspace.id);
 
-    const res: any = await sync().runSync(caller.user, caller.workspace.id, { syncId: callerSync.id, taskId }, REQ);
+    const res: any = await sync().runSync(
+      caller.user,
+      caller.workspace.id,
+      { syncId: callerSync.id, taskId } as any,
+      REQ
+    );
 
-    expect(res.ok).toBe(false);
-    expect(res.error).toMatch(/task id/i);
-    expect(reads).toEqual([]);
+    expect(res.ok).toBe(true);
+    expect(res.taskId).not.toBe(taskId);
+    expect(reads).toEqual([res.taskId]);
     expect(await task(taskId)).toMatchObject({
       sync_id: ownerSync.id,
       status: "SUCCESS",
       description: "finished run of the owner",
     });
+    expect(await task(res.taskId)).toMatchObject({ sync_id: callerSync.id, status: "RUNNING" });
   });
 
-  it("starts with an id that no task uses yet, and records it for the caller's sync", async () => {
+  it("gives two concurrent runs with the same id one task each", async () => {
     const reads = fakeSyncctl();
-    const caller = await seedWorkspace({ role: "analyst" });
-    const callerSync = await seedSync(caller.workspace.id);
-    const taskId = `fresh-${callerSync.id}`;
+    const a = await seedWorkspace({ role: "owner" });
+    const b = await seedWorkspace({ role: "owner" });
+    const syncA = await seedSync(a.workspace.id);
+    const syncB = await seedSync(b.workspace.id);
+    const taskId = `shared-${syncA.id}`;
 
-    const res: any = await sync().runSync(caller.user, caller.workspace.id, { syncId: callerSync.id, taskId }, REQ);
+    const [ra, rb]: any[] = await Promise.all([
+      sync().runSync(a.user, a.workspace.id, { syncId: syncA.id, taskId } as any, REQ),
+      sync().runSync(b.user, b.workspace.id, { syncId: syncB.id, taskId } as any, REQ),
+    ]);
 
-    expect(res.ok).toBe(true);
-    expect(reads).toEqual([taskId]);
-    expect(await task(taskId)).toMatchObject({ sync_id: callerSync.id, status: "RUNNING" });
-  });
-
-  it("may reuse the id of a task of its own sync", async () => {
-    const reads = fakeSyncctl();
-    const caller = await seedWorkspace({ role: "editor" });
-    const callerSync = await seedSync(caller.workspace.id);
-    const taskId = `own-${callerSync.id}`;
-    await seedTask(callerSync.id, taskId);
-
-    const res: any = await sync().runSync(caller.user, caller.workspace.id, { syncId: callerSync.id, taskId }, REQ);
-
-    expect(res.ok).toBe(true);
-    expect(reads).toEqual([taskId]);
-    expect(await task(taskId)).toMatchObject({ sync_id: callerSync.id, status: "RUNNING" });
+    expect([ra.ok, rb.ok]).toEqual([true, true]);
+    expect(ra.taskId).not.toBe(rb.taskId);
+    expect(new Set(reads)).toEqual(new Set([ra.taskId, rb.taskId]));
+    expect(await task(ra.taskId)).toMatchObject({ sync_id: syncA.id });
+    expect(await task(rb.taskId)).toMatchObject({ sync_id: syncB.id });
   });
 
   it("gets a fresh id of its own when none is given", async () => {
@@ -112,7 +112,7 @@ describe("a run started with a task id", () => {
     const res: any = await sync().runSync(caller.user, caller.workspace.id, { syncId: callerSync.id }, REQ);
 
     expect(res.ok).toBe(true);
-    expect(reads).toHaveLength(1);
-    expect(reads[0]).toBe(res.taskId);
+    expect(reads).toEqual([res.taskId]);
+    expect(await task(res.taskId)).toMatchObject({ sync_id: callerSync.id, status: "RUNNING" });
   });
 });

@@ -1,5 +1,6 @@
 import { WorkspacePageLayout } from "../../../components/PageLayout/WorkspacePageLayout";
-import { useAppConfig, useUserSafe, useWorkspace, useWorkspaceRole, WorkspaceContext } from "../../../lib/context";
+import { useAppConfig, useWorkspace, useWorkspaceRole, WorkspaceContext } from "../../../lib/context";
+import { useApi } from "../../../lib/useApi";
 import { canStartFullSync } from "../../../lib/shared/role-gated-actions";
 import { get } from "../../../lib/useApi";
 import { DestinationConfig, ServiceConfig } from "../../../lib/schema";
@@ -135,12 +136,12 @@ function SyncsTable({ links, services, destinations }: RemoteEntitiesProps) {
   const [loading, setLoading] = React.useState(false);
   const [tasksLoading, setTasksLoading] = React.useState(true);
   const role = useWorkspaceRole();
-  const user = useUserSafe();
+  const { data: userProperties } = useApi<{ admin: boolean }>(`/api/user/properties`);
   // a full sync needs editEntities and, in a workspace locked for billing, a Jitsu admin (as the server decides it)
   const fullSyncAllowed = canStartFullSync({
     editEntities: role.editEntities,
     featuresEnabled: workspace.featuresEnabled,
-    admin: !!(user as any)?.admin,
+    userProperties,
   });
 
   const [sorting, setSorting] = useQueryStringState<SortingSettings>("sorting", {

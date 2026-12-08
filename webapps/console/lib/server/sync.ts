@@ -210,7 +210,6 @@ export async function scheduleSync({
   req,
   fullSync,
   ignoreRunning,
-  taskId,
 }: {
   workspaceId: string;
   syncIdOrModel: string | SyncDatabaseModel;
@@ -219,11 +218,10 @@ export async function scheduleSync({
   req: NextApiRequest;
   fullSync?: boolean;
   ignoreRunning?: boolean;
-  taskId?: string;
 }): Promise<ScheduleSyncResult> {
   const syncAuthKey = serverEnv.SYNCCTL_AUTH_KEY ?? "";
-  const suppliedTaskId = taskId;
-  taskId = taskId || randomUUID();
+  // always generated here: a task id from a caller could name another sync's task (`source_task` is keyed by it alone)
+  const taskId = randomUUID();
   const syncURL = requireDefined(
     serverEnv.SYNCCTL_URL,
     `env SYNCCTL_URL is not set. Sync Controller is required to run sources`
@@ -250,19 +248,6 @@ export async function scheduleSync({
         ok: false,
         error: `Sync ${syncIdOrModel} not found`,
       };
-    }
-    if (suppliedTaskId) {
-      // A task id from the caller must not belong to another sync: the row is keyed by the id alone.
-      const existing = await db.prisma().source_task.findUnique({
-        where: { task_id: suppliedTaskId },
-        select: { sync_id: true },
-      });
-      if (existing && existing.sync_id !== sync.id) {
-        log
-          .atWarn()
-          .log(`scheduleSync: task id ${suppliedTaskId} is used by another sync, refusing run of sync ${sync.id}`);
-        return { ok: false, error: "This task id is already in use. Omit it to get a new one." };
-      }
     }
     const service = sync.from;
     if (!service) {

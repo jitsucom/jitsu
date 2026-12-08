@@ -14,25 +14,45 @@ describe("the billing lock", () => {
   });
 });
 
+// `GET /api/user/properties` answers `{ admin: boolean }`. It is where the console learns that the viewer is a Jitsu admin: the
+// session user (cookie, OIDC, Firebase) carries no such field.
 describe("the Full Sync action", () => {
+  const editor = { editEntities: true, featuresEnabled: ["syncs"] };
+
   it("is available to an editor in a workspace that is not locked", () => {
-    expect(canStartFullSync({ editEntities: true, featuresEnabled: ["syncs"] })).toBe(true);
+    expect(canStartFullSync({ ...editor, userProperties: { admin: false } })).toBe(true);
+  });
+
+  it("is available while the user properties are still loading, in a workspace that is not locked", () => {
+    expect(canStartFullSync({ ...editor, userProperties: undefined })).toBe(true);
   });
 
   it("is not available without editEntities", () => {
-    expect(canStartFullSync({ editEntities: false, featuresEnabled: ["syncs"] })).toBe(false);
+    expect(canStartFullSync({ ...editor, editEntities: false, userProperties: { admin: false } })).toBe(false);
   });
 
   it("is not available to an editor in a workspace locked for billing", () => {
-    expect(canStartFullSync({ editEntities: true, featuresEnabled: ["syncs", "readonly"] })).toBe(false);
+    expect(
+      canStartFullSync({ editEntities: true, featuresEnabled: ["syncs", "readonly"], userProperties: { admin: false } })
+    ).toBe(false);
+  });
+
+  it("is not available in a locked workspace while the user properties are loading or failed", () => {
+    expect(canStartFullSync({ editEntities: true, featuresEnabled: ["readonly"], userProperties: undefined })).toBe(
+      false
+    );
   });
 
   it("stays available to a Jitsu admin in a locked workspace, as it does on the server", () => {
-    expect(canStartFullSync({ editEntities: true, featuresEnabled: ["readonly"], admin: true })).toBe(true);
+    expect(
+      canStartFullSync({ editEntities: true, featuresEnabled: ["readonly"], userProperties: { admin: true } })
+    ).toBe(true);
   });
 
-  it("is not available to an analyst, admin or not, unless the role allows it", () => {
-    expect(canStartFullSync({ editEntities: false, featuresEnabled: ["readonly"], admin: true })).toBe(false);
+  it("is not available without editEntities, admin or not", () => {
+    expect(
+      canStartFullSync({ editEntities: false, featuresEnabled: ["readonly"], userProperties: { admin: true } })
+    ).toBe(false);
   });
 });
 
