@@ -104,9 +104,11 @@ export function parseObject(type: string, obj: any): any {
   assertDefined(configType, `Unknown config object type ${type}`);
   const parseResult = safeParseWithDate(configType.schema, obj);
   if (!parseResult.success) {
+    // The field-level issues, not the object: on an update `obj` is the stored config merged with the patch, so it holds
+    // the saved secrets that a normal read masks.
     throw new ApiError(`Failed to validate schema of ${type}`, {
       status: 400,
-      responseObject: { object: obj, error: parseResult.error },
+      responseObject: { error: parseResult.error },
     });
   }
   const topLevelObject = parseResult.data;
@@ -115,7 +117,7 @@ export function parseObject(type: string, obj: any): any {
   if (!narrowParseResult.success) {
     throw new ApiError(`Failed to validate schema of ${type}`, {
       status: 400,
-      responseObject: { object: obj, error: narrowParseResult.error },
+      responseObject: { error: narrowParseResult.error },
     });
   }
   return narrowParseResult.data;

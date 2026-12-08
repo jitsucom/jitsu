@@ -443,16 +443,15 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
       if (req.body) {
         // Parsed before looking at the schema: a body that is not JSON is the caller's mistake on every route, with or
         // without a body schema.
+        //
+        // What the caller sent stays out of the response and out of the log line the handler writes for it (it prints the
+        // response object): the body may be a password or a connector credential, and the parser's own message quotes
+        // the start of the text it choked on. The failure says where, not what.
         let parsedBody: any;
         try {
           parsedBody = parseIfNeeded(req.body);
-        } catch (e) {
-          throw new ApiError(`Body ${req.method} ${req.url} is not a JSON object: ${getErrorMessage(e)}`, {
-            status: 400,
-            responseObject: {
-              body: req.body,
-            },
-          });
+        } catch {
+          throw new ApiError(`Body ${req.method} ${req.url} is not valid JSON`, { status: 400 });
         }
         if (handler.types?.body) {
           const parseResult = handler.types.body.safeParse(prepareZodObjectForDeserialization(parsedBody));
@@ -462,7 +461,6 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
               status: 400,
               responseObject: {
                 zodError: parseResult.error,
-                body: tryJson(req.body),
               },
             });
           }
