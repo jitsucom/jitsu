@@ -177,6 +177,34 @@ describe("invalid and anonymous requests are not 500", () => {
     expect(r.body.body).toBeUndefined();
   });
 
+  it.each([null, 0, false])("answers 400 for a body of %j on a route with a body schema", async value => {
+    const handle = vi.fn(async () => ({ ok: true }));
+    const api: Api = { POST: { auth: false, types: { body: z.object({ email: z.string() }) }, handle } };
+    const r = await call(api, { method: "POST", body: value });
+    expect(r.status).toBe(400);
+    expect(r.body.message).toContain("Can't parse request body");
+    expect(handle).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, ""])("leaves a request with no body (%j) as it was, so the handler still runs", async value => {
+    const handle = vi.fn(async ({ body }: { body: unknown }) => ({ got: body ?? null }));
+    const withSchema: Api = {
+      POST: { auth: false, types: { body: z.object({ email: z.string() }).optional() }, handle: handle as any },
+    };
+    const withoutSchema: Api = { POST: { auth: false, handle: handle as any } };
+    expect((await call(withSchema, { method: "POST", body: value })).status).toBe(200);
+    expect((await call(withoutSchema, { method: "POST", body: value })).status).toBe(200);
+    expect(handle).toHaveBeenCalledTimes(2);
+  });
+
+  it("still passes a JSON null to a route without a body schema as no body", async () => {
+    const handle = vi.fn(async ({ body }: { body: unknown }) => ({
+      got: body === undefined ? "undefined" : "defined",
+    }));
+    const r = await call({ POST: { auth: false, handle: handle as any } }, { method: "POST", body: null });
+    expect(r).toMatchObject({ status: 200, body: { got: "undefined" } });
+  });
+
   it("still accepts a JSON body sent as a string on a route with a body schema", async () => {
     const api: Api = {
       POST: {

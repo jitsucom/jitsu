@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
   getUser: vi.fn(),
   verifyAdmin: vi.fn(),
   listUsers: vi.fn(),
+  sdkGetUser: vi.fn(),
   checkQuota: vi.fn(),
 }));
 
@@ -15,7 +16,7 @@ vi.mock("../../lib/api", async () => {
 });
 vi.mock("../../lib/server/firebase-server", () => ({
   isFirebaseEnabled: () => true,
-  firebase: () => ({ auth: () => ({ listUsers: mocks.listUsers, getUser: vi.fn() }) }),
+  firebase: () => ({ auth: () => ({ listUsers: mocks.listUsers, getUser: mocks.sdkGetUser }) }),
   getFirebaseUser: vi.fn(),
 }));
 vi.mock("../../lib/nextauth.config", () => ({ nextAuthConfig: { secret: "test" } }));
@@ -81,6 +82,35 @@ describe("/api/admin/users", () => {
     const out = await get();
     expect(out.status).toBe(403);
     expect(mocks.listUsers).not.toHaveBeenCalled();
+  });
+
+  it("answers 404 for a Firebase user that does not exist, and keeps other Firebase failures generic", async () => {
+    mocks.getUser.mockResolvedValue({ internalId: "u1" });
+    mocks.verifyAdmin.mockResolvedValue(undefined);
+    vi.stubEnv("NODE_ENV", "production");
+    const get = async () => {
+      const { default: handler } = await import("../../pages/api/admin/users");
+      const { res, out } = response();
+      await handler({ query: { externalId: "deleted-uid" }, headers: {} } as any, res);
+      return out;
+    };
+
+    // firebase-admin rejects for a uid it does not know; it never returns an empty record
+    mocks.sdkGetUser.mockRejectedValueOnce(
+      Object.assign(new Error("There is no user record corresponding to the provided identifier."), {
+        code: "auth/user-not-found",
+      })
+    );
+    const missing = await get();
+    expect(missing).toMatchObject({ status: 404, body: { error: "User deleted-uid does not exist" } });
+
+    mocks.sdkGetUser.mockRejectedValueOnce(
+      Object.assign(new Error("credential file /etc/firebase/key.json is unreadable"), { code: "auth/internal-error" })
+    );
+    const broken = await get();
+    expect(broken.status).toBe(500);
+    expect(broken.body).toMatchObject({ error: "internal_error" });
+    expect(JSON.stringify(broken.body)).not.toContain("/etc/firebase");
   });
 
   it("hides an unexpected failure behind a reference in production, and keeps it in development", async () => {
