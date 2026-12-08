@@ -87,25 +87,21 @@ export default createRoute()
     let cutoffsRecomputed = false;
     try {
       await clickhouse.command({ query: `truncate table events_log_cutoff_staging${onCluster}` });
-      // Use a window row_number to find the EVENTS_LOG_SIZE-th newest timestamp
-      // per entity rather than groupArray()+sort: groupArray materializes every
-      // group's full timestamp array before HAVING filters (≈all live rows in
-      // memory — measured ~5 GiB on the prod table), whereas row_number streams
-      // and only emits the boundary row (≈7x less memory). Entities with fewer
-      // than EVENTS_LOG_SIZE rows never reach that rank, so they get no cutoff.
+      // Reading the primary key backwards supplies newest-first timestamps within
+      // each actor/type. LIMIT BY maintains a separate counter for each error flag,
+      // even when error and non-error rows are interleaved across read blocks.
+      if (!Number.isSafeInteger(eventsLogSize) || eventsLogSize < 1) {
+        throw new Error("EVENTS_LOG_SIZE must be a positive integer");
+      }
       await clickhouse.command({
         query: `insert into events_log_cutoff_staging
-                  select actorId, type, is_error, cutoff
-                  from (
-                    select actorId,
-                           type,
-                           toUInt8(level = 'error') as is_error,
-                           timestamp as cutoff,
-                           row_number() over (partition by actorId, type, level = 'error'
-                                              order by timestamp desc) as rn
-                    from events_log
-                  )
-                  where rn = ${eventsLogSize}`,
+                  select actorId, type, toUInt8(level = 'error') as is_error, timestamp as cutoff
+                  from events_log
+                  order by actorId desc, type desc, timestamp desc
+                  limit {offset:UInt64}, 1 by actorId, type, is_error
+                  settings optimize_read_in_order = 1, read_in_order_use_buffering = 0,
+                           max_threads = 2, max_block_size = 8192`,
+        query_params: { offset: eventsLogSize - 1 },
         clickhouse_settings: { wait_end_of_query: 1 },
       });
       await clickhouse.command({
