@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  billingLockReason,
   canEditNow,
   canStartFullSync,
   isBillingLocked,
@@ -105,5 +106,20 @@ describe("an action that needs editEntities now", () => {
     expect(
       canEditNow({ ...base, editEntities: false, featuresEnabled: ["readonly"], userProperties: { admin: true } })
     ).toBe(false);
+  });
+});
+
+// A control that is off only because of the billing lock says so, instead of looking broken.
+describe("the reason a control is off in a locked workspace", () => {
+  const base = { editEntities: true, featuresEnabled: ["readonly"], userProperties: { admin: false } };
+
+  it("names the billing lock for an editor in a locked workspace", () => {
+    expect(billingLockReason(base) ?? "").toMatch(/read-only .*billing/i);
+  });
+
+  it("says nothing when the viewer can edit, is an admin, or is not allowed by role anyway", () => {
+    expect(billingLockReason({ ...base, featuresEnabled: ["syncs"] })).toBeUndefined();
+    expect(billingLockReason({ ...base, userProperties: { admin: true } })).toBeUndefined();
+    expect(billingLockReason({ ...base, editEntities: false })).toBeUndefined();
   });
 });

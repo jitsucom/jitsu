@@ -2,6 +2,8 @@ import { WorkspacePageLayout } from "../../../components/PageLayout/WorkspacePag
 import React, { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/router";
 import { useWorkspace, useWorkspaceRole } from "../../../lib/context";
+import { useApi } from "../../../lib/useApi";
+import { billingLockReason, canEditNow } from "../../../lib/shared/role-gated-actions";
 import { requireDefined, rpc } from "juava";
 import { useConfigObjectLinks, useConfigObjectList } from "../../../lib/store";
 import { Button } from "antd";
@@ -19,7 +21,12 @@ function StateEditor() {
   const links = useConfigObjectLinks({ withData: true });
   const workspace = useWorkspace();
   const role = useWorkspaceRole();
-  const canEdit = role.editEntities;
+  const { data: userProperties } = useApi<{ admin: boolean }>(`/api/user/properties`);
+  // the server refuses to overwrite or reset a saved state without editEntities and, in a workspace locked for billing, to anyone
+  // but a Jitsu admin
+  const editAccess = { editEntities: role.editEntities, featuresEnabled: workspace.featuresEnabled, userProperties };
+  const canEdit = canEditNow(editAccess);
+  const lockReason = billingLockReason(editAccess);
 
   const existingLink = requireDefined(
     router.query.id ? links.find(link => link.id === router.query.id) : undefined,
@@ -267,6 +274,7 @@ function StateEditor() {
                     <div className={"flex flex-col justify-between gap-2"}>
                       <JitsuButton
                         requiredPermission={"editEntities"}
+                        disabledReason={lockReason}
                         style={{ width: 82 }}
                         //ghost={!stateShown[name]}
                         size={"small"}
@@ -286,6 +294,7 @@ function StateEditor() {
                           disabled={editedState[name] === state[name]}
                           ghost
                           requiredPermission={"editEntities"}
+                          disabledReason={lockReason}
                           size={"small"}
                           onClick={async () => {
                             const saved = await saveState(name, editedState[name]);

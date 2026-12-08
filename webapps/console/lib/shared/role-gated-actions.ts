@@ -43,3 +43,10 @@ export function notificationTestAvailable(
 ): "manual" | false {
   return canEditNow(access) && obj.channel === "slack" && !!obj.slackWebhookUrl ? "manual" : false;
 }
+
+/** Why a control that needs `editEntities` is off for a viewer whose role allows it: the workspace is locked for billing. */
+export function billingLockReason(access: ViewerAccess): string | undefined {
+  return access.editEntities && !canEditNow(access)
+    ? "The workspace is read-only because of a billing issue. Resolve it on the billing page to edit."
+    : undefined;
+}
