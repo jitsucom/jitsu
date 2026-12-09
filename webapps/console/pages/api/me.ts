@@ -6,6 +6,7 @@ import { getServerLog } from "../../lib/server/log";
 import { getUserPreferenceService } from "../../lib/server/user-preferences";
 import { SessionUser } from "../../lib/schema";
 import { getServerEnv } from "../../lib/server/serverEnv";
+import { FirebaseLookupError } from "../../lib/server/firebase-server";
 
 const log = getServerLog("me");
 
@@ -85,7 +86,16 @@ async function getLastWorkspace(user: SessionUser) {
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   const [hostname] = getRequestHost(req).split(":");
   handleCors(hostname, req.headers.origin, res);
-  const user = await getUser(res, req, true);
+  // Callers are other apps that only read "signed in or not". A failed Firebase account lookup is answered the way it was before
+  // the revocation check moved out of the SDK: not signed in, instead of an unhandled 500. The failure is logged. Only that
+  // lookup gets this: an API key is resolved through the database, and an outage there stays an error.
+  const user = await getUser(res, req).catch(err => {
+    if (!(err instanceof FirebaseLookupError)) {
+      throw err;
+    }
+    log.atWarn().withCause(err).log("Could not resolve the session user, answering not signed in");
+    return undefined;
+  });
   if (!user) {
     res.send({ auth: false });
   } else {

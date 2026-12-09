@@ -7,7 +7,9 @@ import { getErrorMessage, getSingleton, requireDefined, Singleton } from "juava"
 import { getServerLog } from "./log";
 import { getServerEnv } from "./serverEnv";
 import { getRequestHost } from "./origin";
+import { loggableUrl } from "./loggable-url";
 import { serialize } from "cookie";
+import { impersonationState } from "../shared/impersonation";
 
 const log = getServerLog("firebase-server");
 
@@ -179,10 +181,12 @@ export function countAuthCookies(req: NextApiRequest): number {
 /**
  * Request context for auth-failure logs — enough to correlate a 401 with the
  * request without cross-referencing the gateway access logs, plus the
- * duplicate-cookie signal. Contains no secrets.
+ * duplicate-cookie signal. Contains no secrets: the path is logged without its query string.
  */
 function authLogContext(req: NextApiRequest): string {
-  return `method=${req.method} path=${req.url} host=${getRequestHost(req)} jitsuAuthCookies=${countAuthCookies(req)}`;
+  return `method=${req.method} path=${loggableUrl(req.url)} host=${getRequestHost(
+    req
+  )} jitsuAuthCookies=${countAuthCookies(req)}`;
 }
 
 export async function linkFirebaseUser(firebaseId: string, internalId: string) {
@@ -217,7 +221,42 @@ export function isUnverifiedPasswordAccount(decoded: admin.auth.DecodedIdToken):
   return decoded.firebase?.sign_in_provider === "password" && decoded.email_verified !== true;
 }
 
-export async function getFirebaseUser(req: NextApiRequest, checkRevoked?: boolean): Promise<SessionUser | undefined> {
+/**
+ * The account lookup of getFirebaseUser failed for a reason other than a missing account (a timeout, a transport error, an
+ * outage). A distinct type, so that a caller which answers "not signed in" for it (/api/me) does not depend on how the Admin
+ * SDK spells its error codes, and does not catch failures that come from elsewhere, such as the database.
+ */
+export class FirebaseLookupError extends Error {
+  constructor(readonly original: unknown) {
+    super(`Firebase account lookup failed: ${getErrorMessage(original)}`, { cause: original });
+    this.name = "FirebaseLookupError";
+  }
+}
+
+/**
+ * JITSU-297: why a verified Firebase session must still be refused, from the user record. Signing out calls
+ * revokeRefreshTokens, which sets tokensValidAfterTime; a session cookie or ID token is valid only if its auth_time is not
+ * older than that, and only while the account is enabled. The Admin SDK's own `checkRevoked` makes exactly this comparison,
+ * but fetches the user record a second time; getFirebaseUser fetches it anyway, so the rule is applied to that record.
+ * Fails closed when a revocation exists and the token has no auth_time.
+ */
+export function sessionRejection(
+  decoded: Pick<admin.auth.DecodedIdToken, "auth_time">,
+  user: Pick<admin.auth.UserRecord, "disabled" | "tokensValidAfterTime">
+): "disabled" | "revoked" | undefined {
+  if (user.disabled) {
+    return "disabled";
+  }
+  if (user.tokensValidAfterTime) {
+    const validSince = new Date(user.tokensValidAfterTime).getTime();
+    if (typeof decoded.auth_time !== "number" || decoded.auth_time * 1000 < validSince) {
+      return "revoked";
+    }
+  }
+  return undefined;
+}
+
+export async function getFirebaseUser(req: NextApiRequest): Promise<SessionUser | undefined> {
   const authToken = getFirebaseToken(req);
   if (!authToken) {
     // No bearer token and no auth cookie. This is routine for any anonymous hit
@@ -236,7 +275,7 @@ export async function getFirebaseUser(req: NextApiRequest, checkRevoked?: boolea
       ? await firebase().auth().verifyIdToken(authToken.idToken)
       : await firebase()
           .auth()
-          .verifySessionCookie(authToken.cookieToken as string, checkRevoked);
+          .verifySessionCookie(authToken.cookieToken as string);
   } catch (e) {
     // Context lets a single line explain the 401 (which route, host) and flags
     // the duplicate-cookie case (jitsuAuthCookies>1) that makes a stale copy win.
@@ -254,7 +293,34 @@ export async function getFirebaseUser(req: NextApiRequest, checkRevoked?: boolea
     return undefined;
   }
 
-  const user = await firebase().auth().getUser(decodedIdToken.uid);
+  let user: admin.auth.UserRecord;
+  try {
+    user = await firebase().auth().getUser(decodedIdToken.uid);
+  } catch (e: any) {
+    // An unexpired cookie of a deleted account still verifies. It is a signed-out request, as /api/me answered before the
+    // lookup moved out of the SDK's own verification; any other failure of the lookup stays an error.
+    if (e?.code === "auth/user-not-found") {
+      log.atWarn().log(`Firebase account ${decodedIdToken.uid} not found, treating the session as signed out`);
+      return undefined;
+    }
+    throw new FirebaseLookupError(e);
+  }
+
+  // JITSU-297: signing out or disabling the account ends the session on every route, not only where the SDK flag was passed
+  const rejection = sessionRejection(decodedIdToken, user);
+  if (rejection) {
+    log.atWarn().log(`Rejecting ${rejection} Firebase session of ${decodedIdToken.uid} (${authLogContext(req)})`);
+    return undefined;
+  }
+
+  // An admin "become" session lasts one hour from its sign-in. create-session caps the cookie it mints, but a cookie or an
+  // ID token that outlives that hour (a refresh token keeps minting ID tokens) is refused here on every request. Logging out
+  // of such a session does not revoke the account's tokens, because that would sign the customer out everywhere.
+  const imp = impersonationState(decodedIdToken);
+  if (imp.impersonated && imp.expired) {
+    log.atWarn().log(`Rejecting expired impersonation session of ${decodedIdToken.uid} (${authLogContext(req)})`);
+    return undefined;
+  }
 
   const email = requireDefined(
     decodedIdToken.email,
@@ -269,5 +335,7 @@ export async function getFirebaseUser(req: NextApiRequest, checkRevoked?: boolea
     internalId: decodedIdToken.internalId,
     externalUsername: email,
     authType: "firebase",
+    // the claim admin/become puts on the custom token; it is on the ID token and on the session cookie made from it
+    impersonatedBy: typeof decodedIdToken.impersonatedBy === "string" ? decodedIdToken.impersonatedBy : undefined,
   };
 }
