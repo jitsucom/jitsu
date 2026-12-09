@@ -168,8 +168,16 @@ export const getConfigObjectTypeNonStrict = (type: string): ConfigObjectType | u
   Object.prototype.hasOwnProperty.call(configObjectTypes, type) ? configObjectTypes[type] : undefined;
 
 export const getConfigObjectType: (type: string) => Required<ConfigObjectType> = type => {
-  const configType = configObjectTypes[type];
-  assertDefined(configType, `Unknown config object type ${type}`);
+  // Own names only, like the lookup above: the type usually comes from a URL, and `constructor` or `toString` must not
+  // resolve a function from the prototype and crash later. A name that is not a type is the caller's mistake: a 400 that
+  // lists the types (the wording the config service's own check uses), whichever caller reaches this first.
+  const configType = getConfigObjectTypeNonStrict(type);
+  if (!configType) {
+    throw new ApiError(
+      `Unknown resource type '${String(type).slice(0, 100)}'. Known types: ${getAllConfigObjectTypeNames().join(", ")}`,
+      { status: 400 }
+    );
+  }
   //This crazy type really means "give me all optional properties, for which we need provide a default values"
   const defaults: Required<Pick<ConfigObjectType, OptionalKeys<ConfigObjectType>>> = {
     narrowSchema: function (obj, originalSchema): ZodType<any, ZodTypeDef, any> {
