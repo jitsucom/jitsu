@@ -81,7 +81,9 @@ export class DebugService {
     let body = opts.config;
     let testedExisting: { config: any } | null = null;
     if (!body) {
-      const id = requireDefined(opts.id, "either `config` or `id` must be provided");
+      // The caller sent neither: a request that cannot be answered, which is theirs to correct.
+      if (!opts.id) throw new ApiError("either `config` or `id` must be provided", { status: 400 });
+      const id = opts.id;
       const existing = await this.prisma.configurationObject.findFirst({
         where: { id, workspaceId, type, deleted: false },
       });
