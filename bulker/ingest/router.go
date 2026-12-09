@@ -242,7 +242,7 @@ func (r *Router) CorsMiddleware(c *gin.Context) {
 		c.Header("Access-Control-Allow-Origin", "*")
 		c.Header("Access-Control-Allow-Methods", "GET,POST,HEAD,OPTIONS")
 		// x-jitsu-custom - in case client want to add some custom payload via header
-		c.Header("Access-Control-Allow-Headers", "x-enable-debug, x-write-key, authorization, content-type, x-ip-policy, cache-control, x-jitsu-custom")
+		c.Header("Access-Control-Allow-Headers", "x-enable-debug, x-write-key, authorization, content-type, x-ip-policy, cache-control, x-jitsu-custom, x-retry-count")
 		c.Header("Access-Control-Max-Age", "86400")
 		c.AbortWithStatus(http.StatusOK)
 		return
@@ -250,7 +250,7 @@ func (r *Router) CorsMiddleware(c *gin.Context) {
 		c.Header("Access-Control-Allow-Origin", "*")
 		c.Header("Access-Control-Allow-Methods", "GET,POST,HEAD,OPTIONS")
 		// x-jitsu-custom - in case client want to add some custom payload via header
-		c.Header("Access-Control-Allow-Headers", "x-enable-debug, x-write-key, authorization, content-type, x-ip-policy, cache-control, x-jitsu-custom")
+		c.Header("Access-Control-Allow-Headers", "x-enable-debug, x-write-key, authorization, content-type, x-ip-policy, cache-control, x-jitsu-custom, x-retry-count")
 		c.Header("Access-Control-Max-Age", "86400")
 	}
 	c.Next()
