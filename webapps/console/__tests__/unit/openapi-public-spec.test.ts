@@ -47,8 +47,15 @@ describe("OpenAPI: Reverse ETL syncs", () => {
   it("warns that the save check is looser than the scheduler", () => {
     const description = op("post")?.description ?? "";
     expect(description).toContain("`H * * * *`");
-    expect(description).toContain("empty timezone");
     expect(description).toContain("not valid for the scheduler");
+  });
+
+  it("does not call an empty timezone invalid: the sync controller treats it as UTC", () => {
+    const description = op("post")?.description ?? "";
+    // bulker/sync-controller/repository.go replaces an empty timezone with Etc/UTC before the CronJob is built.
+    expect(description).not.toContain("an empty timezone");
+    expect(description).not.toContain("never send an empty string");
+    expect(description).toContain("an empty string is also treated as UTC");
   });
 
   it("names the Kubernetes cron dialect, including the weekday numbering", () => {
