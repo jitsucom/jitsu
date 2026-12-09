@@ -24,9 +24,11 @@ func TestHPAMaxByDeployment(t *testing.T) {
 	}
 	op := &Operator{clientset: client, config: c, Service: appbase.NewServiceBase("test")}
 	desired := map[string]*DeploymentData{}
+	existing := map[string]*DeploymentData{}
 	for _, id := range []string{"heavy", "other"} {
 		d := &DeploymentData{DeploymentID: id, FunctionsClass: FunctionsClassPremium}
 		desired[id] = d
+		existing[id] = d
 		if err := op.createOrUpdateHPA(ctx, d); err != nil {
 			t.Fatal(err)
 		}
@@ -47,12 +49,12 @@ func TestHPAMaxByDeployment(t *testing.T) {
 	reconcile := func(wantWrites int) {
 		t.Helper()
 		client.ClearActions()
-		if err := op.reconcileHPAMaxOverrides(ctx, desired); err != nil {
+		if err := op.reconcileHPALimits(ctx, desired, existing); err != nil {
 			t.Fatal(err)
 		}
 		writes := 0
 		for _, a := range client.Actions() {
-			if a.GetVerb() == "list" {
+			if a.GetVerb() == "list" || a.GetVerb() == "get" {
 				continue
 			}
 			if a.GetVerb() != "update" || a.GetResource().Resource != "horizontalpodautoscalers" {
@@ -77,6 +79,30 @@ func TestHPAMaxByDeployment(t *testing.T) {
 	c.maxReplicasByDeployment["other"] = 1
 	reconcile(1)
 	check("other", 80, false)
+	reconcile(0)
+
+	// The old premium deployment remains live while its replacement rolls out.
+	c.maxReplicasByDeployment["heavy"] = 96
+	reconcile(1)
+	delete(desired, "heavy")
+	delete(c.maxReplicasByDeployment, "heavy")
+	reconcile(1)
+	check("heavy", 80, false)
+	reconcile(0)
+
+	// The remaining HPA still has its old floor. Apply the new class minimum
+	// before evaluating a ceiling between the old and new floors.
+	c.MinReplicasPremium = 8
+	c.maxReplicasByDeployment["other"] = 6
+	reconcile(1)
+	check("other", 80, false)
+	h, err := hpas.Get(ctx, "other"+hpaSuffix, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *h.Spec.MinReplicas != 8 || h.Spec.Behavior.ScaleUp.Policies[0].Value != 16 {
+		t.Fatalf("unexpected floor or scale-up policy: %+v", h.Spec)
+	}
 	reconcile(0)
 }
 

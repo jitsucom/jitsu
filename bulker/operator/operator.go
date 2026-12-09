@@ -320,7 +320,7 @@ func (o *Operator) reconcile() {
 	}
 
 	if o.config.HPAEnabled {
-		if err := o.reconcileHPAMaxOverrides(ctx, desiredDeployments); err != nil {
+		if err := o.reconcileHPALimits(ctx, desiredDeployments, existingDeployments); err != nil {
 			logging.Errorf("Failed to reconcile HPA maximum overrides: %v", err)
 		}
 	}
@@ -1460,12 +1460,7 @@ func (o *Operator) buildDeploymentFromData(data *DeploymentData) *appsv1.Deploym
 		}
 	}
 
-	replicas := o.config.MinReplicas
-	if data.FunctionsClass == FunctionsClassPremium {
-		replicas = o.config.MinReplicasPremium
-	} else if data.FunctionsClass == FunctionsClassFree {
-		replicas = o.config.MinReplicasFree
-	}
+	replicas := o.config.minReplicasForClass(data.FunctionsClass)
 	volumes := make([]corev1.Volume, 0)
 	volumeMounts := make([]corev1.VolumeMount, 0)
 
@@ -1825,7 +1820,7 @@ func (o *Operator) buildDeploymentFromData(data *DeploymentData) *appsv1.Deploym
 
 // HPA-only changes must take effect even when the pod template hash is unchanged.
 // The annotation lets a later operator restore the global maximum after removal.
-func (o *Operator) reconcileHPAMaxOverrides(ctx context.Context, desired map[string]*DeploymentData) error {
+func (o *Operator) reconcileHPALimits(ctx context.Context, desired, existing map[string]*DeploymentData) error {
 	hpas, err := o.clientset.AutoscalingV2().HorizontalPodAutoscalers(o.config.KubernetesNamespace).List(ctx, metav1.ListOptions{
 		LabelSelector: labelApp + "=" + appName,
 	})
@@ -1835,11 +1830,25 @@ func (o *Operator) reconcileHPAMaxOverrides(ctx context.Context, desired map[str
 	for i := range hpas.Items {
 		hpa := &hpas.Items[i]
 		id, ok := strings.CutSuffix(hpa.Name, hpaSuffix)
-		if !ok || desired[id] == nil {
+		if !ok {
 			continue
 		}
 		overridden := hpa.Annotations[annotationHPAMaxOverride] != ""
 		_, configured := o.config.maxReplicasByDeployment[id]
+		if data := desired[id]; data != nil {
+			// Reconcile the class floor and its scale-up policy together, even if
+			// only the premium minimum changed and the pod template is current.
+			if hpa.Spec.MinReplicas == nil || *hpa.Spec.MinReplicas != o.config.minReplicasForClass(data.FunctionsClass) {
+				if err := o.createOrUpdateHPA(ctx, data); err != nil {
+					o.Errorf("Failed to reconcile HPA limits for %s: %v", id, err)
+				}
+				continue
+			}
+		} else if existing[id] == nil || !overridden || configured {
+			// During handoff the old deployment can keep serving. Clear a
+			// removed override, but leave its other scaling settings alone.
+			continue
+		}
 		if !overridden && !configured {
 			continue
 		}
@@ -1853,6 +1862,17 @@ func (o *Operator) reconcileHPAMaxOverrides(ctx context.Context, desired map[str
 		}
 	}
 	return nil
+}
+
+func (c *Config) minReplicasForClass(class string) int32 {
+	switch class {
+	case FunctionsClassPremium:
+		return c.MinReplicasPremium
+	case FunctionsClassFree:
+		return c.MinReplicasFree
+	default:
+		return c.MinReplicas
+	}
 }
 
 func (c *Config) setHPAMaxReplicas(id string, hpa *autoscalingv2.HorizontalPodAutoscaler) {
@@ -1893,15 +1913,7 @@ func (o *Operator) createOrUpdateHPA(ctx context.Context, data *DeploymentData) 
 		labels[labelWorkspaceID] = data.DeploymentID
 	}
 
-	var minReplicas int32
-	switch data.FunctionsClass {
-	case FunctionsClassPremium:
-		minReplicas = o.config.MinReplicasPremium
-	case FunctionsClassFree:
-		minReplicas = o.config.MinReplicasFree
-	default:
-		minReplicas = o.config.MinReplicas
-	}
+	minReplicas := o.config.minReplicasForClass(data.FunctionsClass)
 	scaleDownStabilization := o.config.HPAScaleDownStabilizationSeconds
 	scaleUpStabilization := o.config.HPAScaleUpStabilizationSeconds
 
