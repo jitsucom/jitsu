@@ -80,6 +80,16 @@ describe("/api/admin/become", () => {
     expect(sdk.createCustomToken).not.toHaveBeenCalled();
   });
 
+  it("answers 400 for an id that cannot name an account", async () => {
+    sdk.getUser.mockRejectedValue(sdkError("auth/invalid-uid"));
+    const r = await become("z".repeat(129));
+    expect(r).toMatchObject({
+      status: 400,
+      body: { message: "User id must be a non-empty string of at most 128 characters" },
+    });
+    expect(sdk.createCustomToken).not.toHaveBeenCalled();
+  });
+
   it("keeps any other Firebase failure a generic 500 that does not reveal it", async () => {
     sdk.getUser.mockRejectedValue(
       sdkError("auth/internal-error", "credential file /etc/firebase/key.json is unreadable")

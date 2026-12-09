@@ -105,6 +105,17 @@ describe("/api/admin/users", () => {
     expect(missing).toMatchObject({ status: 404, body: { error: "User deleted-uid does not exist" } });
 
     mocks.sdkGetUser.mockRejectedValueOnce(
+      Object.assign(new Error("The uid must be a non-empty string with at most 128 characters."), {
+        code: "auth/invalid-uid",
+      })
+    );
+    const malformed = await get();
+    expect(malformed).toMatchObject({
+      status: 400,
+      body: { error: "User id must be a non-empty string of at most 128 characters" },
+    });
+
+    mocks.sdkGetUser.mockRejectedValueOnce(
       Object.assign(new Error("credential file /etc/firebase/key.json is unreadable"), { code: "auth/internal-error" })
     );
     const broken = await get();
