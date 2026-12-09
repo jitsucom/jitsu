@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import { randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
 import { ConfigObjectsService } from "../../lib/server/config-objects-service";
+import { DebugService } from "../../lib/server/debug-service";
+import { http, HttpResponse } from "msw";
+import { server } from "./support/msw";
 
 // JITSU-321: a refusal the caller can act on has its own status. In production the response of an unexpected 500 is
 // generic, so a refusal left at the default 500 would reach the user as "Internal server error" (and count as a 5xx).
@@ -202,6 +205,29 @@ describe("expected refusals carry their own status", () => {
       expect(after[0].hash).toBe(original.hash);
       expect(after[1].hash).toBeTruthy();
       expect(after[1].hash).not.toBe("secret-2");
+    });
+  });
+  describe("testing a configuration of an unknown type", () => {
+    // `type` comes from the URL of /api/{workspaceId}/config/{type}/test. Every other path checks it first; this one used
+    // to reach the lookup unchecked, which made a plain Error (or, for an inherited name, a TypeError) a generic 500.
+    const debug = () => new DebugService({ prisma: deps().prisma });
+
+    it.each(["no-such-type", "constructor", "toString", "__proto__"])("answers 400 for the type %s", async type => {
+      const a = await seedWorkspace();
+      await expect(
+        debug().testConnection(a.user, a.workspace.id, type, { config: { name: "x" } })
+      ).rejects.toMatchObject({
+        status: 400,
+        message: expect.stringContaining(`Unknown resource type '${type}'. Known types:`),
+      });
+    });
+
+    it("still tests a configuration of a real type", async () => {
+      const a = await seedWorkspace();
+      // a real type passes the lookup and goes on to the bulker's connection test, which MSW answers
+      server.use(http.post("http://bulker.test.local/test", () => HttpResponse.json({ ok: true })));
+      const result = await debug().testConnection(a.user, a.workspace.id, "stream", { config: { name: "site" } });
+      expect(result).toMatchObject({ ok: true });
     });
   });
 });
