@@ -272,11 +272,7 @@ async function getUserFromOidcSession(req: NextApiRequest, res?: NextApiResponse
   }
 }
 
-export async function getUser(
-  res: NextApiResponse,
-  req: NextApiRequest,
-  checkRevoked?: boolean
-): Promise<SessionUser | undefined> {
+export async function getUser(res: NextApiResponse, req: NextApiRequest): Promise<SessionUser | undefined> {
   const bearerToken = getAuthBearerToken(req);
   if (bearerToken) {
     const [keyId, secret] = bearerToken.split(":");
@@ -342,7 +338,7 @@ export async function getUser(
   }
 
   if (isFirebaseEnabled()) {
-    return await getFirebaseUser(req, checkRevoked);
+    return await getFirebaseUser(req);
   }
   const session = await getServerSession(req, res, nextAuthConfig);
   return session ? getUserFromSession(session) : undefined;

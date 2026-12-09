@@ -24,6 +24,9 @@ export const SessionUser = z.object({
   tokenWorkspaceId: z.string().nullish().optional(),
   // Set only when authType === "bearer" and the key has a role limit.
   tokenRole: z.string().nullish().optional(),
+  // Set only when authType === "firebase" and an admin signed in as this user through "become": the admin's internal id.
+  // The session belongs to the admin's browser, the account to the customer, so ending it must not end the customer's own.
+  impersonatedBy: z.string().nullish().optional(),
 });
 export type SessionUser = z.infer<typeof SessionUser>;
 
