@@ -8,7 +8,7 @@ import {
   parseObject,
   withSchemaDefaults,
 } from "../schema/config-objects";
-import { containsMaskedSecrets, unmaskSecretsFromOriginal } from "../schema/secrets";
+import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal } from "../schema/secrets";
 import { getCoreDestinationTypeNonStrict, MASKED_SECRET } from "../schema/destinations";
 import { isPlatformAdmin, verifyAccess, verifyAccessWithRole } from "../api";
 import { prepareZodObjectForDeserialization } from "../zod";
@@ -264,7 +264,8 @@ export class ConfigObjectsService {
           object = unmaskSecretsFromOriginal(
             object,
             clonesOriginal.config as any,
-            withSchemaDefaults(type, clonesOriginal.config)
+            withSchemaDefaults(type, clonesOriginal.config),
+            await serviceTargetKindsOf(clonesOriginal.config)
           );
         }
       }

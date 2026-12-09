@@ -397,6 +397,128 @@ describe("other kinds of connection targets", () => {
       });
     });
 
+    // JITSU-285: the spec decides. A connector spec has no marker for the connection target (no `format: uri` anywhere in production), so a free-form string
+    // counts as a target unless the spec says it is a date or a closed list or its name is a reviewed harmless one.
+    const FREE_FORM_SPEC = {
+      store_front: { type: "string" },
+      security_protocol: { type: "string", enum: ["PLAINTEXT", "SSL"] },
+      start_date: { type: "string", format: "date" },
+      client_id: { type: "string" },
+      api_key: { type: "string", airbyte_secret: true },
+    };
+    const FREE_FORM_CREDENTIALS = {
+      store_front: "shop.customer.com",
+      security_protocol: "PLAINTEXT",
+      start_date: "2024-01-01",
+      client_id: "c1",
+      api_key: "real-key",
+    };
+
+    it("refuses a changed free-form field whose name no rule has seen, and lets a date, a closed list and an identifier change", async () => {
+      const { user, workspace, id, stored } = await seedSpecService(FREE_FORM_SPEC, FREE_FORM_CREDENTIALS);
+      for (const credentials of [
+        { store_front: "attacker.example", api_key: MASKED_SECRET },
+        { store_front: "attacker.example" },
+      ]) {
+        await expect(svc().update(user, workspace.id, "service", id, { credentials })).rejects.toMatchObject({
+          status: 400,
+          message: expect.stringMatching(/credentials\.store_front changed/),
+        });
+      }
+      expect(await stored()).toMatchObject({ credentials: FREE_FORM_CREDENTIALS });
+      await svc().update(user, workspace.id, "service", id, {
+        credentials: { security_protocol: "SSL", start_date: "2025-01-01", client_id: "c2", api_key: MASKED_SECRET },
+      });
+      expect(await stored()).toMatchObject({
+        credentials: { ...FREE_FORM_CREDENTIALS, security_protocol: "SSL", start_date: "2025-01-01", client_id: "c2" },
+      });
+    });
+
+    it("accepts a changed free-form field when the secret is entered again", async () => {
+      const { user, workspace, id, stored } = await seedSpecService(FREE_FORM_SPEC, FREE_FORM_CREDENTIALS);
+      await svc().update(user, workspace.id, "service", id, {
+        credentials: { store_front: "other.customer.com", api_key: "typed-again" },
+      });
+      expect(await stored()).toMatchObject({
+        credentials: { store_front: "other.customer.com", api_key: "typed-again" },
+      });
+    });
+
+    it("applies the same rule when a service is cloned with masked secrets", async () => {
+      const { user, workspace, id, stored } = await seedSpecService(FREE_FORM_SPEC, FREE_FORM_CREDENTIALS);
+      const original = await stored();
+      const clone = (credentials: Record<string, any>) =>
+        svc().create(
+          user,
+          workspace.id,
+          "service",
+          {
+            name: "copy",
+            protocol: "airbyte",
+            package: original.package,
+            version: original.version,
+            cloneId: id,
+            credentials,
+          },
+          { generateId: true }
+        );
+      await expect(
+        clone({ ...FREE_FORM_CREDENTIALS, store_front: "attacker.example", api_key: MASKED_SECRET })
+      ).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/credentials\.store_front changed/) });
+      const ok = await clone({ ...FREE_FORM_CREDENTIALS, client_id: "c9", api_key: MASKED_SECRET });
+      const copy = (await deps().prisma.configurationObject.findUniqueOrThrow({ where: { id: ok.id } })).config as any;
+      expect(copy.credentials).toMatchObject({ client_id: "c9", api_key: "real-key" });
+    });
+
+    // Reviews of 7 Dec 2026. A closed list of HOSTS is a choice of where the saved key goes (Qonto: its host or a Stoplight mock). And a stored config that omits a
+    // field the connector gives a default gets that default added by the editor to the submission of any edit, which is not a change.
+    it("refuses another endpoint from a closed list of hosts with the stored key, and accepts it when the key is entered again", async () => {
+      const credentials = { endpoint: "https://thirdparty.qonto.com", api_key: "real-key" };
+      const { user, workspace, id, stored } = await seedSpecService(
+        {
+          endpoint: { type: "string", enum: ["https://thirdparty.qonto.com", "https://stoplight.io/mocks/qonto/api"] },
+          api_key: { type: "string", airbyte_secret: true },
+        },
+        credentials
+      );
+      for (const patch of [
+        { credentials: { endpoint: "https://stoplight.io/mocks/qonto/api", api_key: MASKED_SECRET } },
+        { credentials: { endpoint: "https://stoplight.io/mocks/qonto/api" } },
+      ]) {
+        await expect(svc().update(user, workspace.id, "service", id, patch)).rejects.toMatchObject({
+          status: 400,
+          message: expect.stringMatching(/credentials\.endpoint changed/),
+        });
+      }
+      expect(await stored()).toMatchObject({ credentials });
+      await svc().update(user, workspace.id, "service", id, {
+        credentials: { endpoint: "https://stoplight.io/mocks/qonto/api", api_key: "typed-again" },
+      });
+      expect(await stored()).toMatchObject({
+        credentials: { endpoint: "https://stoplight.io/mocks/qonto/api", api_key: "typed-again" },
+      });
+    });
+
+    it("renames a service whose stored config omits a defaulted field the editor fills in, and still refuses another value for it", async () => {
+      const { user, workspace, id, stored } = await seedSpecService(
+        { ...FREE_FORM_SPEC, shop_domain: { type: "string", default: "shop.default.com" } },
+        FREE_FORM_CREDENTIALS
+      );
+      await svc().update(user, workspace.id, "service", id, {
+        name: "renamed",
+        credentials: { shop_domain: "shop.default.com", api_key: MASKED_SECRET },
+      });
+      expect(await stored()).toMatchObject({
+        name: "renamed",
+        credentials: { ...FREE_FORM_CREDENTIALS, shop_domain: "shop.default.com" },
+      });
+      await expect(
+        svc().update(user, workspace.id, "service", id, {
+          credentials: { shop_domain: "attacker.example", api_key: MASKED_SECRET },
+        })
+      ).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/credentials\.shop_domain changed/) });
+    });
+
     it("allows another package when the credentials are entered again, and a new version without them", async () => {
       const { user, workspace, id, stored } = await seedService();
       await svc().update(user, workspace.id, "service", id, {
