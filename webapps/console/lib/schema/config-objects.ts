@@ -111,6 +111,11 @@ export async function handleLinkedConnections(
   }
 }
 
+/**
+ * Parses a config object. A config that does not validate is a 400 that carries the validation issues and nothing else:
+ * the object is never echoed, because on an update it is the stored config merged with the patch, so it holds the stored
+ * secrets, and the API handler sends the response object to the caller and writes it to the logs (JITSU-280).
+ */
 export function parseObject(type: string, obj: any): any {
   const configType = getConfigObjectType(type);
   assertDefined(configType, `Unknown config object type ${type}`);

@@ -47,7 +47,7 @@ function isTrueish(v: any) {
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   try {
-    const user = await getUser(res, req, true);
+    const user = await getUser(res, req);
     if (!user) {
       res.status(401).send({ error: "Authorization Required" });
       return;
