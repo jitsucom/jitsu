@@ -230,4 +230,56 @@ describe("expected refusals carry their own status", () => {
       expect(result).toMatchObject({ ok: true });
     });
   });
+  describe("creating a configuration object with an id that is taken", () => {
+    // The public create endpoint takes the id from the caller and writes it as the primary key. A retry of a create that
+    // succeeded hits the unique constraint, which in production used to read as a generic 500: indistinguishable from an
+    // outage, when the caller only needs to know the object is already there.
+    const taken = "A configuration object with this id already exists";
+
+    it.each([
+      ["function", { name: "f", code: "export default async () => {}" }],
+      ["domain", { name: "retry-{n}.example.com" }],
+      ["stream", { name: "site", domains: [] }],
+    ])("answers 409 when a %s is created twice with the same id", async (type, data) => {
+      const a = await seedWorkspace();
+      const id = `dup${randomId(8).toLowerCase()}`;
+      const body = (n: number) => JSON.parse(JSON.stringify(data).replace("{n}", `${n}-${id}`));
+      await svc().create(a.user, a.workspace.id, type, { ...body(1), id });
+      await expect(svc().create(a.user, a.workspace.id, type, { ...body(2), id })).rejects.toMatchObject({
+        status: 409,
+        message: taken,
+      });
+    });
+
+    it("answers 409 for an id used in another workspace, and says nothing about whose it is", async () => {
+      const a = await seedWorkspace();
+      const b = await seedWorkspace();
+      const id = `other${randomId(8).toLowerCase()}`;
+      await svc().create(a.user, a.workspace.id, "function", { id, name: "f", code: "x" });
+      let error: any;
+      await svc()
+        .create(b.user, b.workspace.id, "function", { id, name: "g", code: "y" })
+        .catch(e => (error = e));
+      expect(error).toMatchObject({ status: 409, message: taken });
+      expect(JSON.stringify(error.message)).not.toContain(a.workspace.id);
+    });
+  });
+  describe("testing a connection with no configuration and no id", () => {
+    const debug = () => new DebugService({ prisma: deps().prisma });
+
+    it("answers 400 that says what to send", async () => {
+      const a = await seedWorkspace();
+      await expect(debug().testConnection(a.user, a.workspace.id, "destination", {})).rejects.toMatchObject({
+        status: 400,
+        message: "either `config` or `id` must be provided",
+      });
+    });
+
+    it("still answers 404 for an id that does not exist", async () => {
+      const a = await seedWorkspace();
+      await expect(
+        debug().testConnection(a.user, a.workspace.id, "destination", { id: "no-such-id" })
+      ).rejects.toMatchObject({ status: 404 });
+    });
+  });
 });
