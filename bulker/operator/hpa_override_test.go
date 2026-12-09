@@ -130,6 +130,17 @@ func TestHPAMaxByDeployment(t *testing.T) {
 	desired["other"] = &DeploymentData{DeploymentID: "other", FunctionsClass: FunctionsClassDedicated}
 	reconcile(0)
 	check("other", 80, false)
+	c.maxReplicasByDeployment["other"] = 96
+	reconcile(1)
+	check("other", 96, true)
+	delete(c.maxReplicasByDeployment, "other")
+	reconcile(1)
+	check("other", 80, false)
+	h, err = hpas.Get(ctx, "other"+hpaSuffix, metav1.GetOptions{})
+	if err != nil || *h.Spec.MinReplicas != 8 {
+		t.Fatalf("serving floor changed during handoff: %v", err)
+	}
+	reconcile(0)
 }
 
 func TestInvalidHPAMaxByDeployment(t *testing.T) {

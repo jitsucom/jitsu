@@ -1836,12 +1836,11 @@ func (o *Operator) reconcileHPALimits(ctx context.Context, desired, existing map
 		overridden := hpa.Annotations[annotationHPAMaxOverride] != ""
 		_, configured := o.config.maxReplicasByDeployment[id]
 		floorChanged := false
-		if data := desired[id]; data != nil {
-			// The deployment update may have failed. Its normal update path
-			// reconciles the HPA after the new class has been applied.
-			if live := existing[id]; live != nil && live.FunctionsClass != data.FunctionsClass {
-				continue
-			}
+		data, live := desired[id], existing[id]
+		// A class update can fail before the Deployment changes. In that case
+		// keep using the serving HPA floor, just as we do during handoff.
+		servingOldClass := data == nil || (live != nil && live.FunctionsClass != data.FunctionsClass)
+		if !servingOldClass {
 			// Reconcile the class floor and its scale-up policy together, even if
 			// only the premium minimum changed and the pod template is current.
 			floor := o.config.minReplicasForClass(data.FunctionsClass)
@@ -1853,7 +1852,7 @@ func (o *Operator) reconcileHPALimits(ctx context.Context, desired, existing map
 				}
 				hpa.Spec.Behavior.ScaleUp = o.config.hpaScaleUp(floor)
 			}
-		} else if existing[id] == nil || !overridden || configured {
+		} else if data == nil && (live == nil || !overridden || configured) {
 			// During handoff the old deployment can keep serving. Clear a
 			// removed override, but leave its other scaling settings alone.
 			continue
@@ -1863,7 +1862,7 @@ func (o *Operator) reconcileHPALimits(ctx context.Context, desired, existing map
 		}
 		previous := hpa.Spec.MaxReplicas
 		o.config.setHPAMaxReplicas(id, hpa)
-		if desired[id] == nil && hpa.Spec.MinReplicas != nil {
+		if servingOldClass && hpa.Spec.MinReplicas != nil {
 			// Kubernetes requires max >= min. Keep the retiring deployment's
 			// live floor if the new global maximum is lower.
 			hpa.Spec.MaxReplicas = max(hpa.Spec.MaxReplicas, *hpa.Spec.MinReplicas)
