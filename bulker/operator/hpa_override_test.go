@@ -54,7 +54,7 @@ func TestHPAMaxByDeployment(t *testing.T) {
 		}
 		writes := 0
 		for _, a := range client.Actions() {
-			if a.GetVerb() == "list" || a.GetVerb() == "get" {
+			if a.GetVerb() == "list" {
 				continue
 			}
 			if a.GetVerb() != "update" || a.GetResource().Resource != "horizontalpodautoscalers" {
@@ -90,20 +90,46 @@ func TestHPAMaxByDeployment(t *testing.T) {
 	check("heavy", 80, false)
 	reconcile(0)
 
+	desired["heavy"] = existing["heavy"]
+	c.maxReplicasByDeployment["heavy"] = 96
+	reconcile(1)
+	delete(desired, "heavy")
+	delete(c.maxReplicasByDeployment, "heavy")
+	delete(c.maxReplicasByDeployment, "other")
+	c.HPAMaxReplicas = 3
+	reconcile(1)
+	check("heavy", c.MinReplicasPremium, false)
+	c.HPAMaxReplicas = 80
+
 	// The remaining HPA still has its old floor. Apply the new class minimum
 	// before evaluating a ceiling between the old and new floors.
+	h, err := hpas.Get(ctx, "other"+hpaSuffix, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Annotations["example.com/owner"] = "ops"
+	if _, err = hpas.Update(ctx, h, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	c.MinReplicasPremium = 8
 	c.maxReplicasByDeployment["other"] = 6
 	reconcile(1)
 	check("other", 80, false)
-	h, err := hpas.Get(ctx, "other"+hpaSuffix, metav1.GetOptions{})
+	h, err = hpas.Get(ctx, "other"+hpaSuffix, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if h.Annotations["example.com/owner"] != "ops" {
+		t.Fatal("lost unrelated HPA annotation")
 	}
 	if *h.Spec.MinReplicas != 8 || h.Spec.Behavior.ScaleUp.Policies[0].Value != 16 {
 		t.Fatalf("unexpected floor or scale-up policy: %+v", h.Spec)
 	}
 	reconcile(0)
+	// A class change that has not reached the deployment must not lower its HPA.
+	desired["other"] = &DeploymentData{DeploymentID: "other", FunctionsClass: FunctionsClassDedicated}
+	reconcile(0)
+	check("other", 80, false)
 }
 
 func TestInvalidHPAMaxByDeployment(t *testing.T) {

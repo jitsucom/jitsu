@@ -1835,30 +1835,44 @@ func (o *Operator) reconcileHPALimits(ctx context.Context, desired, existing map
 		}
 		overridden := hpa.Annotations[annotationHPAMaxOverride] != ""
 		_, configured := o.config.maxReplicasByDeployment[id]
+		floorChanged := false
 		if data := desired[id]; data != nil {
+			// The deployment update may have failed. Its normal update path
+			// reconciles the HPA after the new class has been applied.
+			if live := existing[id]; live != nil && live.FunctionsClass != data.FunctionsClass {
+				continue
+			}
 			// Reconcile the class floor and its scale-up policy together, even if
 			// only the premium minimum changed and the pod template is current.
-			if hpa.Spec.MinReplicas == nil || *hpa.Spec.MinReplicas != o.config.minReplicasForClass(data.FunctionsClass) {
-				if err := o.createOrUpdateHPA(ctx, data); err != nil {
-					o.Errorf("Failed to reconcile HPA limits for %s: %v", id, err)
+			floor := o.config.minReplicasForClass(data.FunctionsClass)
+			floorChanged = hpa.Spec.MinReplicas == nil || *hpa.Spec.MinReplicas != floor
+			if floorChanged {
+				hpa.Spec.MinReplicas = &floor
+				if hpa.Spec.Behavior == nil {
+					hpa.Spec.Behavior = &autoscalingv2.HorizontalPodAutoscalerBehavior{}
 				}
-				continue
+				hpa.Spec.Behavior.ScaleUp = o.config.hpaScaleUp(floor)
 			}
 		} else if existing[id] == nil || !overridden || configured {
 			// During handoff the old deployment can keep serving. Clear a
 			// removed override, but leave its other scaling settings alone.
 			continue
 		}
-		if !overridden && !configured {
+		if !floorChanged && !overridden && !configured {
 			continue
 		}
 		previous := hpa.Spec.MaxReplicas
 		o.config.setHPAMaxReplicas(id, hpa)
-		if hpa.Spec.MaxReplicas == previous && overridden == (hpa.Annotations[annotationHPAMaxOverride] != "") {
+		if desired[id] == nil && hpa.Spec.MinReplicas != nil {
+			// Kubernetes requires max >= min. Keep the retiring deployment's
+			// live floor if the new global maximum is lower.
+			hpa.Spec.MaxReplicas = max(hpa.Spec.MaxReplicas, *hpa.Spec.MinReplicas)
+		}
+		if !floorChanged && hpa.Spec.MaxReplicas == previous && overridden == (hpa.Annotations[annotationHPAMaxOverride] != "") {
 			continue
 		}
 		if _, err := o.clientset.AutoscalingV2().HorizontalPodAutoscalers(o.config.KubernetesNamespace).Update(ctx, hpa, metav1.UpdateOptions{}); err != nil {
-			o.Errorf("Failed to update HPA maximum for %s: %v", id, err)
+			o.Errorf("Failed to update HPA bounds for %s: %v", id, err)
 		}
 	}
 	return nil
@@ -1872,6 +1886,15 @@ func (c *Config) minReplicasForClass(class string) int32 {
 		return c.MinReplicasFree
 	default:
 		return c.MinReplicas
+	}
+}
+
+func (c *Config) hpaScaleUp(minimum int32) *autoscalingv2.HPAScalingRules {
+	policy := autoscalingv2.MaxChangePolicySelect
+	return &autoscalingv2.HPAScalingRules{
+		StabilizationWindowSeconds: &c.HPAScaleUpStabilizationSeconds,
+		SelectPolicy:               &policy,
+		Policies:                   []autoscalingv2.HPAScalingPolicy{{Type: autoscalingv2.PodsScalingPolicy, Value: 2 * minimum, PeriodSeconds: 15}},
 	}
 }
 
@@ -1915,15 +1938,9 @@ func (o *Operator) createOrUpdateHPA(ctx context.Context, data *DeploymentData) 
 
 	minReplicas := o.config.minReplicasForClass(data.FunctionsClass)
 	scaleDownStabilization := o.config.HPAScaleDownStabilizationSeconds
-	scaleUpStabilization := o.config.HPAScaleUpStabilizationSeconds
 
 	scaleDownPodValue := int32(1)
 	scaleDownPeriod := int32(60)
-
-	scaleUpPodValue := minReplicas * 2
-	scaleUpPeriod := int32(15)
-
-	selectPolicyMax := autoscalingv2.MaxChangePolicySelect
 
 	hpa := &autoscalingv2.HorizontalPodAutoscaler{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1952,17 +1969,7 @@ func (o *Operator) createOrUpdateHPA(ctx context.Context, data *DeploymentData) 
 						},
 					},
 				},
-				ScaleUp: &autoscalingv2.HPAScalingRules{
-					StabilizationWindowSeconds: &scaleUpStabilization,
-					SelectPolicy:               &selectPolicyMax,
-					Policies: []autoscalingv2.HPAScalingPolicy{
-						{
-							Type:          autoscalingv2.PodsScalingPolicy,
-							Value:         scaleUpPodValue,
-							PeriodSeconds: scaleUpPeriod,
-						},
-					},
-				},
+				ScaleUp: o.config.hpaScaleUp(minReplicas),
 			},
 			Metrics: []autoscalingv2.MetricSpec{
 				{
