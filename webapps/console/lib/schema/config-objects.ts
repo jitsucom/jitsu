@@ -1,4 +1,4 @@
-import { coreDestinationsMap } from "./destinations";
+import { getCoreDestinationTypeNonStrict } from "./destinations";
 import { safeParseWithDate } from "../zod";
 import { ApiError } from "../shared/errors";
 import {
@@ -14,7 +14,7 @@ import {
   StreamConfig,
   WorkspaceDomain,
 } from "./index";
-import { assertDefined, createHash, deepCopy, deepMerge, requireDefined } from "juava";
+import { assertDefined, createHash, deepCopy, deepMerge } from "juava";
 import { checkDomain, checkOrAddToIngress, isDomainAvailable } from "../server/custom-domains";
 import { ZodType, ZodTypeDef } from "zod";
 import { getServerLog } from "../server/log";
@@ -34,17 +34,29 @@ import pick from "lodash/pick";
 const log = getServerLog("config-objects");
 
 function hashKeys(newKeys: ApiKey[], oldKeys: ApiKey[]): ApiKey[] {
-  const oldKeysIndex = Object.values(oldKeys).reduce((acc, key) => ({ ...acc, [key.id]: key }), {});
+  // A Map, not a plain object: the id is the caller's string, and a name like `constructor` must not find a key that
+  // does not exist (it used to, and was saved as a write key without a hash).
+  const oldKeysIndex = new Map(oldKeys.map(key => [key.id, key]));
   return newKeys.map(k => ({
     id: k.id,
     hint: k.hint,
-    hash: k.hash
-      ? k.hash
-      : k.plaintext
-      ? createHash(k.plaintext)
-      : requireDefined(oldKeysIndex[k.id], `Key with id ${k.id} should either be known, or hash a plaintext value`)
-          .hash,
+    hash: k.hash ? k.hash : k.plaintext ? createHash(k.plaintext) : knownKey(oldKeysIndex.get(k.id)).hash,
   }));
+}
+
+/**
+ * A key sent without a secret must be one the stream already has, and it keeps its hash. When another editor removed it
+ * after this one opened the stream, the id is stale: a conflict that tells the caller to reload the stream or enter a
+ * new key, not an unexpected failure.
+ */
+function knownKey(key: ApiKey | undefined): ApiKey {
+  if (!key) {
+    throw new ApiError(
+      "A key of this stream was removed or replaced since it was opened. Reload the stream, or enter a new key value.",
+      { status: 409 }
+    );
+  }
+  return key;
 }
 
 /**
@@ -226,7 +238,9 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
     },
     narrowSchema: obj => {
       const type = obj.destinationType;
-      const destinationType = coreDestinationsMap[type];
+      // Own names only: `coreDestinationsMap` is a plain object, so `constructor` or `toString` would resolve a function
+      // from the prototype, pass this check and crash on its missing `credentials`.
+      const destinationType = getCoreDestinationTypeNonStrict(type);
       if (!destinationType) {
         // `destinationType` is a free string in the base schema, so a name no destination has reaches this check with
         // the caller's request: a 400 that says so (a plain Error here is a generic 500 in production).
