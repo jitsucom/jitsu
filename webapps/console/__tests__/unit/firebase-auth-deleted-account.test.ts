@@ -48,7 +48,9 @@ describe("getFirebaseUser", () => {
   it("still fails loudly when the SDK itself fails, so an outage is not read as a logged-out user", async () => {
     const outage = sdkError("auth/internal-error");
     sdk.getUser.mockRejectedValue(outage);
-    await expect(getFirebaseUser(request)).rejects.toBe(outage);
+    // JITSU-297 wraps the failure of the lookup so that it is recognisable (FirebaseLookupError); it is still thrown, with the
+    // SDK's own error attached.
+    await expect(getFirebaseUser(request)).rejects.toMatchObject({ name: "FirebaseLookupError", original: outage });
   });
 
   it("still returns the session user for an account that exists", async () => {
