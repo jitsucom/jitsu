@@ -77,7 +77,7 @@ export const route = createRoute()
     result: z.object({ id: z.string() }),
     resultExample: { id: "retl-24654eb0d2e27f84905d2beef1dddcd6" },
     errorResponses: {
-      409: "Conflict: the model or destination is not in this workspace, the destination already serves another sync, the settings fail the destination's checks (mapping, webhook method or options, schedule, timezone), or the requestId was already used with different settings",
+      409: "Conflict: the model or destination is not in this workspace, a webhook destination already serves another sync, the destination stream is not supported, the settings fail the webhook checks (mapping, method, stream options, object mappings), the schedule or timezone cannot be used, or the requestId does not match the saved sync. Settings that fail a destination's own option schema may currently be returned as 500, not 409.",
     },
   })
   .handler(async ({ user, query: { workspaceId }, body, req, res }) => {

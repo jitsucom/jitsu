@@ -24,6 +24,14 @@ describe("OpenAPI: Reverse ETL syncs", () => {
     expect((op("get")?.responses as any)["409"]).toBeUndefined();
   });
 
+  it("scopes the 409 to the checks that return it and says other settings errors may be a 500", () => {
+    const conflict: string = (op("post")?.responses as any)["409"]?.description ?? "";
+    // Provider-option schema errors are rethrown as ZodError and surface as 500 (lib/api.ts), so the 409 must not claim them.
+    expect(conflict).not.toContain("the settings fail the destination's checks");
+    expect(conflict).toContain("webhook checks");
+    expect(conflict).toContain("may currently be returned as 500, not 409");
+  });
+
   it("states the limits a caller can otherwise only discover by failing", () => {
     const description = op("post")?.description ?? "";
     expect(description).toContain("`method` must be `POST`");
