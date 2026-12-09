@@ -91,6 +91,16 @@ describe("OpenAPI: Reverse ETL syncs", () => {
     expect(description).toContain("shape nested objects in the model SQL");
   });
 
+  it("says a webhook endpoint must be public and nested JSON needs leaveAsIs", () => {
+    const description = op("post")?.description ?? "";
+    // Create checks only the URL's form; delivery refuses private addresses (blocked_address).
+    expect(description).toContain("reachable on a public address");
+    expect(description).toContain("`blocked_address`");
+    // Flattening renames `details` to `details_status`, so an identity mapping of `details` sends no value.
+    expect(description).toContain('`nestedObjects: "leaveAsIs"`');
+    expect(description).toContain("`details_status`");
+  });
+
   it("documents the create body with an example the route itself accepts", () => {
     const body: any = (op("post")?.request as any)?.body?.content?.["application/json"];
     const example = body?.example;
