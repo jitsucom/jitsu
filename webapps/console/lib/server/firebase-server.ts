@@ -9,7 +9,6 @@ import { getServerEnv } from "./serverEnv";
 import { getRequestHost } from "./origin";
 import { loggableUrl } from "./loggable-url";
 import { serialize } from "cookie";
-import { isFirebaseUserNotFound } from "./firebase-errors";
 import { impersonationState } from "../shared/impersonation";
 
 const log = getServerLog("firebase-server");
