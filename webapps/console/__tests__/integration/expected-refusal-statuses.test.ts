@@ -128,4 +128,80 @@ describe("expected refusals carry their own status", () => {
     expect(error.status).toBe(400);
     expect(error.message.length).toBeLessThan(200);
   });
+  it.each(["constructor", "toString", "hasOwnProperty", "__proto__", "valueOf"])(
+    "answers 400 for the destination type %s, a name every object has",
+    async name => {
+      // `coreDestinationsMap` is a plain object: an inherited name used to pass the lookup and crash on its missing
+      // credentials, which is a generic 500 in production.
+      const a = await seedWorkspace();
+      await expect(
+        svc().create(a.user, a.workspace.id, "destination", { name: "x", destinationType: name } as any, {
+          generateId: true,
+        })
+      ).rejects.toMatchObject({ status: 400, message: `Unknown destination type '${name}'` });
+    }
+  );
+
+  describe("stream write keys", () => {
+    async function streamWithKey() {
+      const a = await seedWorkspace();
+      const { id } = await svc().create(
+        a.user,
+        a.workspace.id,
+        "stream",
+        { name: "site", privateKeys: [{ id: "k-kept", plaintext: "secret-1" }], publicKeys: [] } as any,
+        { generateId: true }
+      );
+      const keys = async () =>
+        ((await deps().prisma.configurationObject.findFirst({ where: { id } }))?.config as any).privateKeys as {
+          id: string;
+          hash?: string;
+        }[];
+      const update = (privateKeys: unknown[]) =>
+        svc().update(a.user, a.workspace.id, "stream", id, { privateKeys } as any);
+      return { keys, update };
+    }
+
+    it("answers 409 when a key that was removed is sent without its secret, and changes nothing", async () => {
+      const { keys, update } = await streamWithKey();
+      const before = await keys();
+      await expect(update([{ id: "k-gone" }])).rejects.toMatchObject({
+        status: 409,
+        message: expect.stringContaining("Reload the stream"),
+      });
+      expect(await keys()).toEqual(before);
+    });
+
+    it.each(["constructor", "toString", "__proto__"])(
+      "treats the key id %s as unknown: 409, and no key without a hash is saved",
+      async name => {
+        const { keys, update } = await streamWithKey();
+        const before = await keys();
+        await expect(update([{ id: name }])).rejects.toMatchObject({ status: 409 });
+        const after = await keys();
+        expect(after).toEqual(before);
+        expect(after.every(k => !!k.hash)).toBe(true);
+      }
+    );
+
+    it("still keeps the hash of a key that is sent without a secret, which is the normal reload", async () => {
+      const { keys, update } = await streamWithKey();
+      const [original] = await keys();
+      await update([{ id: "k-kept" }]);
+      const [after] = await keys();
+      expect(after.id).toBe("k-kept");
+      expect(after.hash).toBe(original.hash);
+    });
+
+    it("still hashes a new secret, next to a key it keeps", async () => {
+      const { keys, update } = await streamWithKey();
+      const [original] = await keys();
+      await update([{ id: "k-kept" }, { id: "k-new", plaintext: "secret-2" }]);
+      const after = await keys();
+      expect(after.map(k => k.id)).toEqual(["k-kept", "k-new"]);
+      expect(after[0].hash).toBe(original.hash);
+      expect(after[1].hash).toBeTruthy();
+      expect(after[1].hash).not.toBe("secret-2");
+    });
+  });
 });
