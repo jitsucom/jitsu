@@ -528,7 +528,7 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
           .withCause(e)
           .log(
             `Request for ${req.method} ${loggableUrl(req.url)} failed, reference=${reference}${
-              isApiError(e) ? ` - ${JSON.stringify(e.responseObject)}` : ""
+              isApiError(e) ? ` - ${JSON.stringify(loggableResponseObject(e.responseObject))}` : ""
             }`
           );
         res.status(500).send(unexpectedErrorBody(reference));
