@@ -43,6 +43,14 @@ describe("OpenAPI: Reverse ETL syncs", () => {
     expect(description).toContain("not valid for the scheduler");
   });
 
+  it("names the Kubernetes cron dialect, including the weekday numbering", () => {
+    const description = op("post")?.description ?? "";
+    // The save check accepts weekday 7 for Sunday; the Kubernetes CronJob accepts 0 to 6 only.
+    expect(description).toContain("Kubernetes CronJob");
+    expect(description).toContain("`0` is Sunday");
+    expect(description).toContain("`0 0 * * 7`");
+  });
+
   it("states that a webhook sync needs a nonzero storage duration even though create succeeds", () => {
     const description = op("post")?.description ?? "";
     // Create does no retention check; the export then drops the schedule and a manual run is refused with 409.

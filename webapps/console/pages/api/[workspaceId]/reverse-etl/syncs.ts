@@ -34,10 +34,11 @@ export const route = createRoute()
       "current saved settings. If the request matches them, the existing sync's id is returned and nothing is created; if it does not " +
       "(the body differs from what is saved now, for example after the sync was edited, or the sync was deleted), the response is 409. " +
       "Do not use a 409 on a reused `requestId` as proof that a sync was not created: a request that matches the edited settings succeeds.\n" +
-      "- `data.schedule` is a standard five-field cron expression (numbers, ranges, lists and steps) or one of `@hourly`, `@daily`, " +
-      "`@weekly`, `@monthly`, `@yearly`. `data.timezone` is an IANA timezone name; omit it for UTC and never send an empty string. " +
+      "- `data.schedule` is a five-field cron expression in the dialect of a Kubernetes CronJob, which runs it (numbers, ranges, lists and steps; " +
+      "weekdays are `0` to `6` where `0` is Sunday) or one of `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`. " +
+      "`data.timezone` is an IANA timezone name; omit it for UTC and never send an empty string. " +
       "An unparseable cron expression or an unknown timezone is rejected with 409, but the save check is looser than the scheduler: " +
-      "values such as `H * * * *` or an empty timezone can be accepted when saved yet are not valid for the scheduler, " +
+      "values such as `H * * * *`, `0 0 * * 7` (a weekday of 7 for Sunday) or an empty timezone can be accepted when saved yet are not valid for the scheduler, " +
       "so the sync would not run on its schedule. " +
       "Omit the schedule for a sync that only runs on demand, and send `data.disabled: true` to create the sync paused.\n" +
       '- Webhook destinations: use `stream: "rows"` and `mode: "upsert"`, set `streamOptions.deliveryAttested: true` ' +
