@@ -264,6 +264,52 @@ describe("expected refusals carry their own status", () => {
       expect(JSON.stringify(error.message)).not.toContain(a.workspace.id);
     });
   });
+  describe("testing a connection with an id that is not a string", () => {
+    // `config` of the test endpoint is `z.any()`, and the id is used to look an existing object up before the body is
+    // validated. A number there reached Prisma, which rejects the wrong type with its own error: a generic 500 in
+    // production, for a mistake the caller can fix.
+    const debug = () => new DebugService({ prisma: deps().prisma });
+    const destination = { name: "d", destinationType: "webhook" };
+
+    it.each([
+      ["a number", 123],
+      ["an array", ["a"]],
+      // Prisma would read this as a filter and run it
+      ["an object", { contains: "" }],
+      ["a boolean", false],
+    ])("answers 400 that names the field when the id is %s", async (_kind, id) => {
+      const a = await seedWorkspace();
+      await expect(
+        debug().testConnection(a.user, a.workspace.id, "destination", { config: { id, ...destination } })
+      ).rejects.toMatchObject({ status: 400, message: "`id` must be a string" });
+    });
+
+    // cloneId is validated by every type's own schema before it is used, so it never reaches the lookup as a non-string
+    it.each([123, { not: "x" }])("answers 400 when the cloneId is %j", async cloneId => {
+      const a = await seedWorkspace();
+      await expect(
+        debug().testConnection(a.user, a.workspace.id, "destination", {
+          config: { id: "ok", cloneId, ...destination },
+        })
+      ).rejects.toMatchObject({ status: 400 });
+    });
+
+    it("answers 400 for a service-level id that is not a string", async () => {
+      const a = await seedWorkspace();
+      await expect(
+        debug().testConnection(a.user, a.workspace.id, "destination", { id: 123 as any })
+      ).rejects.toMatchObject({ status: 400, message: "`id` must be a string" });
+    });
+
+    it("still tests a configuration whose id is a string that names nothing", async () => {
+      const a = await seedWorkspace();
+      server.use(http.post("http://bulker.test.local/test", () => HttpResponse.json({ ok: true })));
+      const result = await debug().testConnection(a.user, a.workspace.id, "stream", {
+        config: { id: "no-such-object", name: "site" },
+      });
+      expect(result).toMatchObject({ ok: true });
+    });
+  });
   describe("testing a connection with no configuration and no id", () => {
     const debug = () => new DebugService({ prisma: deps().prisma });
 
