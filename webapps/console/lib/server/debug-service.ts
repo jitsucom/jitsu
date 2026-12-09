@@ -80,6 +80,13 @@ export class DebugService {
     );
     let body = opts.config;
     let testedExisting: { config: any } | null = null;
+    // The id is looked up before the body is validated, and Prisma takes whatever it is given: a number or an array is
+    // rejected with its own error (a generic 500), and an object is read as a filter ({ contains: "" } matches any row).
+    // Both are the caller's mistake, so they are refused before the query, with the field named.
+    const idIsText = (id: unknown) => id === undefined || id === null || typeof id === "string";
+    if (!idIsText(opts.id) || !idIsText(body?.id)) {
+      throw new ApiError("`id` must be a string", { status: 400 });
+    }
     if (!body) {
       // The caller sent neither: a request that cannot be answered, which is theirs to correct.
       if (!opts.id) throw new ApiError("either `config` or `id` must be provided", { status: 400 });
