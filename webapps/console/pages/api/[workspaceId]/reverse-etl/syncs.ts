@@ -7,13 +7,19 @@ import { provisionRetlBucketForSync } from "../../../../lib/server/reverse-reten
 import { configObjectAuditLog } from "../../../../lib/server/audit-log";
 
 const query = z.object({ workspaceId: z.string() });
+// verifyAccessWithRole resolves a slug to an id only for the access check; the handlers below and the saves they call
+// use the value exactly as sent, so a slug lists nothing and a create is refused as "Reverse ETL is not enabled".
+const workspaceIdNote =
+  "`workspaceId` must be the workspace id (the `id` returned by `GET /api/workspace/{workspaceIdOrSlug}`), not the slug shown in the console URL: " +
+  "these routes do not accept a slug, and with one a list comes back empty and a create is refused with 403.";
 export const route = createRoute()
   .GET({
     auth: true,
     summary: "List Reverse ETL syncs",
     description:
       "Lists the Reverse ETL syncs of the workspace. A sync reads the rows of a model (`fromId`) and delivers them to a destination (`toId`). " +
-      "Each item carries the saved options, the model and destination names, and the latest run.",
+      "Each item carries the saved options, the model and destination names, and the latest run. " +
+      workspaceIdNote,
     tags: ["reverse-sync"],
     query,
     result: z.array(ReverseSyncView),
@@ -29,7 +35,9 @@ export const route = createRoute()
     summary: "Create a Reverse ETL sync",
     description:
       "Creates a sync from a model to a destination. Create the model (`POST /api/{workspaceId}/config/model`) and the destination " +
-      "(`POST /api/{workspaceId}/config/destination`) first; `fromId` and `toId` are their ids. Reverse ETL must be enabled for the workspace.\n\n" +
+      "(`POST /api/{workspaceId}/config/destination`) first; `fromId` and `toId` are their ids. Reverse ETL must be enabled for the workspace. " +
+      workspaceIdNote +
+      "\n\n" +
       "- `requestId` must be a new UUID. It makes a retry after a network error safe: a reused `requestId` is checked against the sync's " +
       "current saved settings. If the request matches them, the existing sync's id is returned and nothing is created; if it does not " +
       "(the body differs from what is saved now, for example after the sync was edited, or the sync was deleted), the response is 409. " +
@@ -77,7 +85,7 @@ export const route = createRoute()
     result: z.object({ id: z.string() }),
     resultExample: { id: "retl-24654eb0d2e27f84905d2beef1dddcd6" },
     errorResponses: {
-      409: "Conflict: the model or destination is not in this workspace, a webhook destination already serves another sync, the destination stream is not supported, the settings fail the webhook checks (mapping, method, stream options, object mappings), the schedule or timezone cannot be used, or the requestId does not match the saved sync. Settings that fail a destination's own option schema may currently be returned as 500, not 409.",
+      409: "Conflict: the model or destination is not in this workspace, a webhook destination already serves another sync, the destination stream is not supported, the stream's required settings or mappings are missing or invalid for that destination (for example a required mapping that is not set), the settings fail the webhook checks (mapping, method, stream options, object mappings), the schedule or timezone cannot be used, or the requestId does not match the saved sync. Settings that fail a destination's own option schema may currently be returned as 500, not 409.",
     },
   })
   .handler(async ({ user, query: { workspaceId }, body, req, res }) => {

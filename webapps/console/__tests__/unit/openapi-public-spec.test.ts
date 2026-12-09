@@ -29,7 +29,17 @@ describe("OpenAPI: Reverse ETL syncs", () => {
     // Provider-option schema errors are rethrown as ZodError and surface as 500 (lib/api.ts), so the 409 must not claim them.
     expect(conflict).not.toContain("the settings fail the destination's checks");
     expect(conflict).toContain("webhook checks");
+    // streamRequirementErrors runs for every destination, so missing stream settings or mappings are a 409 too.
+    expect(conflict).toContain("required settings or mappings");
     expect(conflict).toContain("may currently be returned as 500, not 409");
+  });
+
+  it.each(["get", "post"] as const)("tells %s callers to use the workspace id, not the slug", method => {
+    const description = op(method)?.description ?? "";
+    // verifyAccessWithRole resolves a slug only for the access check; the handlers use the value as sent.
+    expect(description).toContain("workspace id");
+    expect(description).toContain("not the slug");
+    expect(description).toContain("GET /api/workspace/{workspaceIdOrSlug}");
   });
 
   it("states the limits a caller can otherwise only discover by failing", () => {
