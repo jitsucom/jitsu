@@ -185,11 +185,26 @@ func TestSnowflakeInsecureModeFalseOnlyDropsTheKey(t *testing.T) {
 	require.False(t, stillThere, "a false value was forwarded as a stray session parameter")
 }
 
-// v1 disabled OCSP when either insecureMode or disableOCSPChecks said so.
-func TestSnowflakeInsecureModeWinsOverAnExplicitDisableOCSPChecks(t *testing.T) {
-	params := map[string]*string{"insecureMode": sfStr("true"), "disableOCSPChecks": sfStr("false")}
-	parsed := parseSnowflakeDSN(t, sfTestConfig("xy12345", params), nil)
-	require.True(t, parsed.DisableOCSPChecks)
+// With both given, v1's parser logged "disableOCSPChecks takes precedence" (upstream dsn_test.go, v1.19.1),
+// so an explicit disableOCSPChecks decides and insecureMode is only dropped. Applying insecureMode on top
+// would silently turn OCSP off for a destination that explicitly asked for it to stay on.
+func TestSnowflakeExplicitDisableOCSPChecksTakesPrecedenceOverInsecureMode(t *testing.T) {
+	for _, tc := range []struct {
+		insecure, explicit string
+		wantOff            bool
+	}{
+		{"true", "false", false},
+		{"true", "true", true},
+		{"false", "true", true},
+		{"false", "false", false},
+	} {
+		params := map[string]*string{"insecureMode": sfStr(tc.insecure), "disableOCSPChecks": sfStr(tc.explicit)}
+		cfg := mustDriverConfig(t, sfTestConfig("xy12345", params), nil)
+		_, forwarded := cfg.Params["insecureMode"]
+		require.False(t, forwarded, "insecureMode must never reach Snowflake as a session parameter")
+		parsed := parseSnowflakeDSN(t, sfTestConfig("xy12345", params), nil)
+		require.Equal(t, tc.wantOff, parsed.DisableOCSPChecks, "insecureMode=%s disableOCSPChecks=%s", tc.insecure, tc.explicit)
+	}
 }
 
 func TestSnowflakeExplicitDisableOCSPChecksIsLeftAlone(t *testing.T) {

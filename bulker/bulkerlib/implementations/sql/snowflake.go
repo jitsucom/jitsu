@@ -224,19 +224,17 @@ func snowflakeDriverConfig(config *SnowflakeConfig, rsaKey *rsa.PrivateKey) (*sf
 	// v1 had an "insecureMode" connection parameter that switched OCSP checking off (alone it was the
 	// same as disableOCSPChecks). v2 dropped it, so it would be sent to Snowflake as a session parameter
 	// while the explicit OCSPFailOpen above turned OCSP on, and OCSP next to CRL checking is rejected at
-	// connect time. Keep v1's meaning: insecureMode=true switches OCSP off, whatever disableOCSPChecks says
-	// (v1 treated the two as "either one disables it"). An explicit disableOCSPChecks is otherwise left alone.
+	// connect time. Keep v1's meaning: insecureMode=true switches OCSP off, unless disableOCSPChecks is
+	// also given. v1's parser logged "disableOCSPChecks takes precedence" for that pair, so an explicit
+	// disableOCSPChecks (true or false) decides and insecureMode is only dropped. (v1's parser actually
+	// removed both entries in that case, an off-by-one that left OCSP on whatever the values were; honouring
+	// the explicit setting is the documented intent.)
 	insecure, _, err := takeLegacyBoolParam(params, "insecureMode")
 	if err != nil {
 		return nil, err
 	}
-	if insecure {
+	if _, explicit := params["disableOCSPChecks"]; insecure && !explicit {
 		cfg.DisableOCSPChecks = true
-		for k := range params {
-			if strings.EqualFold(k, "disableOCSPChecks") {
-				delete(params, k)
-			}
-		}
 	}
 	if config.AuthenticationMethod == "key-pair" {
 		cfg.Authenticator = sf.AuthTypeJwt
