@@ -7,6 +7,7 @@ import { losslessTypes } from "./postgres";
 import { boundedPreview, decodeJson, decodeRecord, numericDeleteValue } from "./reader";
 import { StreamDeadline } from "./stream-deadline";
 import type { WarehouseReader } from "./types";
+import { assertHostAllowed, guardedStream, warehouseHostGuard } from "./local-guard";
 
 const credentials = z.object({
   authenticationMethod: z.literal("password").default("password"),
@@ -52,6 +53,8 @@ export const redshiftSql = createSqlDialect({
 /** Redshift uses the PG wire format, not PostgreSQL's preview SQL or session options. */
 export function createRedshiftReader(input: Record<string, any>): WarehouseReader {
   const config = credentials.parse(input);
+  const guard = warehouseHostGuard(input);
+  assertHostAllowed(config.host, guard);
   const active = new Set<AbortController>();
   let closed = false;
   async function session(parent: AbortSignal | undefined, streaming: boolean) {
@@ -64,6 +67,7 @@ export function createRedshiftReader(input: Record<string, any>): WarehouseReade
       streaming ? 7_200_000 : 30_000
     );
     const client = new Client({
+      stream: guardedStream(guard),
       host: config.host,
       port: config.port,
       database: config.database,

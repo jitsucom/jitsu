@@ -15,6 +15,7 @@ import {
 } from "./reader";
 import type { WarehouseReader } from "./types";
 import { StreamDeadline } from "./stream-deadline";
+import { assertHostAllowed, guardedStream, warehouseHostGuard } from "./local-guard";
 const pgCredentials = z.object({
   host: z.string().min(1),
   port: z.number().int().min(1).max(65535).default(5432),
@@ -149,12 +150,15 @@ export function compilePostgresPreview(sql: string, columnCount: number) {
 
 export function createPostgresReader(input: Record<string, any>): WarehouseReader {
   const config = pgCredentials.parse(input);
+  const guard = warehouseHostGuard(input);
+  assertHostAllowed(config.host, guard);
   const clients = new Set<Client>();
   let closed = false;
   async function connect(signal?: AbortSignal, streaming = false) {
     signal?.throwIfAborted();
     if (closed) throw new Error("Reader is closed");
     const client = new Client({
+      stream: guardedStream(guard),
       host: config.host,
       port: config.port,
       database: config.database,

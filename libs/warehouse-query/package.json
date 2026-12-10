@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@clickhouse/client": "^1.18.3",
+    "@jitsu/core-functions-lib": "workspace:*",
     "google-auth-library": "^10.6.2",
     "mysql2": "^3.24.6",
     "node-sql-parser": "^5.3.13",

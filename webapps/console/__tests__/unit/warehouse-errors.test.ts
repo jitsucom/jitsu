@@ -24,3 +24,11 @@ it("uses a fallback for unstructured errors and bounds long diagnostics", () => 
   expect(warehouseErrorMessage({}, {}, "Preview failed.")).toBe("Preview failed.");
   expect(warehouseErrorMessage(new Error("x".repeat(5000)), {}, "Error:")).toHaveLength(4007);
 });
+it("names a host that the local-address guard refused", () => {
+  const refused = Object.assign(new Error("blocked address"), { code: "EBLOCKED" });
+  expect(warehouseErrorMessage(refused, {}, "fallback")).toBe("Warehouse host is not a public address");
+  // drivers and fetch wrap the socket error as the cause
+  expect(warehouseErrorMessage(new Error("fetch failed", { cause: refused }), {}, "fallback")).toBe(
+    "Warehouse host is not a public address"
+  );
+});
