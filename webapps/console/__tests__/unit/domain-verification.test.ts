@@ -8,6 +8,7 @@ import {
   checkOwnership,
   normalizeName,
   verificationActive,
+  verificationEnforced,
   verificationKeys,
   verificationMode,
   type TxtResolver,
@@ -277,6 +278,27 @@ describe("challengeRecords", () => {
   });
 });
 
+describe("allowVerifyAttempt with an address", () => {
+  it("limits one address to 60 a minute across workspaces, spends nothing on a refused call, and forgets after a minute", () => {
+    const t0 = 1_000_000;
+    const ip = "203.0.113.9";
+    for (let i = 0; i < 60; i++) {
+      expect(allowVerifyAttempt(`ws-${i % 5}-${t0}`, t0, ip)).toBe(true);
+    }
+    expect(allowVerifyAttempt(`ws-fresh-${t0}`, t0, ip)).toBe(false);
+    // the refused call did not use up the workspace's own allowance
+    expect(allowVerifyAttempt(`ws-fresh-${t0}`, t0, "203.0.113.10")).toBe(true);
+    expect(allowVerifyAttempt(`ws-fresh-${t0}`, t0 + 61_000, ip)).toBe(true);
+  });
+
+  it("still limits a workspace to 20 a minute when the address is different every time, or unknown", () => {
+    const t0 = 2_000_000;
+    const w = `ws-single-${t0}`;
+    const results = Array.from({ length: 22 }, (_, i) => allowVerifyAttempt(w, t0, i % 2 ? null : `198.51.100.${i}`));
+    expect(results.filter(Boolean)).toHaveLength(20);
+  });
+});
+
 describe("settings", () => {
   it("is off by default and for any unknown value", () => {
     expect(verificationMode()).toBe("off");
@@ -285,11 +307,30 @@ describe("settings", () => {
     expect(verificationMode()).toBe("off");
   });
 
-  it("observe is on, and enforce behaves as observe until it is implemented", () => {
+  it("observe is on and withholds nothing", () => {
     vi.stubEnv("DOMAIN_VERIFICATION", " Observe ");
     expect(verificationMode()).toBe("observe");
     expect(verificationActive()).toBe(true);
+    expect(verificationEnforced()).toBe(false);
+  });
+
+  // The test above used to say that enforce behaves as observe: phase 2 implements it.
+  it("enforce is on and enforced, but only with a key to issue the values", () => {
     vi.stubEnv("DOMAIN_VERIFICATION", "enforce");
+    vi.stubEnv("DOMAIN_VERIFICATION_KEYS", "k1");
+    expect(verificationMode()).toBe("enforce");
+    expect(verificationActive()).toBe(true);
+    expect(verificationEnforced()).toBe(true);
+  });
+
+  // Without a key nobody can prove a name. Withholding everything unverified at that point would also stop every new customer, and a thrown
+  // error in the export would stop ingest from getting its configuration, so the mode degrades to observe and says so.
+  it("enforce without a key degrades to observe", () => {
+    vi.stubEnv("DOMAIN_VERIFICATION", "enforce");
+    expect(verificationMode()).toBe("observe");
+    expect(verificationEnforced()).toBe(false);
+    expect(verificationActive()).toBe(true);
+    vi.stubEnv("DOMAIN_VERIFICATION_KEYS", " , ");
     expect(verificationMode()).toBe("observe");
   });
 

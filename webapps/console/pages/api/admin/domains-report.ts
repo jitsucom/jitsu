@@ -5,6 +5,7 @@
 import { createRoute, verifyAdmin } from "../../../lib/api";
 import { db } from "../../../lib/server/db";
 import { isDomainCnameValid } from "../../../lib/server/custom-domains";
+import { normalizeName, verificationActive } from "../../../lib/server/domain-verification";
 
 export default createRoute()
   .GET({
@@ -28,6 +29,16 @@ export default createRoute()
           and s.config ->> 'domains' <> '[]'
     `);
 
+    // JITSU-304: where the proof of ownership of each name stands. Read only while the mode is not off, so a console that runs before the table exists
+    // keeps this report working.
+    const claims = new Map<string, { status: string; verifiedVia: string | null }>();
+    if (verificationActive()) {
+      for (const c of await db
+        .prisma()
+        .domainClaim.findMany({ select: { workspaceId: true, domain: true, status: true, verifiedVia: true } })) {
+        claims.set(`${c.workspaceId}|${c.domain}`, c);
+      }
+    }
     const result: any[] = [];
     const cache: { [key: string]: boolean } = {};
     res.writeHead(200, {
@@ -46,6 +57,12 @@ export default createRoute()
           sourceId: row.id,
           workspaceId: row.workspaceId,
           deleted: row.deleted,
+          ...(verificationActive()
+            ? {
+                ownership: claims.get(`${row.workspaceId}|${normalizeName(domain)}`)?.status ?? "none",
+                verifiedVia: claims.get(`${row.workspaceId}|${normalizeName(domain)}`)?.verifiedVia ?? null,
+              }
+            : {}),
         };
         res.write(`${hasPrev ? "," : ""}${JSON.stringify(resRow)}\n`);
         hasPrev = true;

@@ -18,7 +18,80 @@ import { configObjectAuditLog } from "./audit-log";
 import { productTelemetryEnabled, trackTelemetryEvent, withProductAnalytics } from "./telemetry";
 import { scheduleSync, validateSyncSchedule } from "./sync";
 import { getEeServerConnection, isEEAvailable, serviceTokenHeaders } from "./ee";
-import { writeClaimingDomains } from "./custom-domains";
+import { checkOrAddToIngress, writeClaimingDomains } from "./custom-domains";
+import { isServedClaim, verificationEnforced } from "./domain-verification";
+import { authClientIp } from "./rate-limit/auth";
+
+/**
+ * Names a save took over from another workspace (JITSU-304 phase 2) are served as soon as the save commits. The ingress entry and the certificate are made
+ * here, after the commit, as the save of a name that was verified before would have made them: a REST or CLI takeover has no editor that calls domain-check
+ * afterwards. A failure is logged and does not undo the save; the next domain-check makes the entry.
+ */
+export async function provisionTakenOver(
+  prisma: PrismaClient,
+  workspaceId: string,
+  domains: string[],
+  deadlineMs = PROVISION_DEADLINE_MS,
+  totalMs = PROVISION_TOTAL_MS
+): Promise<void> {
+  const started = Date.now();
+  for (const domain of domains) {
+    // the whole provisioning is bounded too, so a save cannot wait N times the deadline; the names it did not reach are left to domain-check
+    const remainingAt = () => totalMs - (Date.now() - started);
+    if (remainingAt() <= 0) {
+      log
+        .atWarn()
+        .log(
+          `Provisioning of taken over domains stopped after ${totalMs} ms, ${domain} and the rest are left to domain-check`
+        );
+      return;
+    }
+    try {
+      // the claim may have been revoked since the save committed (an admin, or a takeover by another workspace): enforce would refuse the entry then
+      if (verificationEnforced() && !(await isServedClaim(prisma, workspaceId, domain))) {
+        log.atInfo().log(`Not provisioning ${domain}: workspace ${workspaceId} no longer holds a served claim on it`);
+        continue;
+      }
+      // the lookup above is part of the budget: the time left is measured after it, not before
+      const remaining = remainingAt();
+      if (remaining <= 0) {
+        log
+          .atWarn()
+          .log(
+            `Provisioning of taken over domains stopped after ${totalMs} ms, ${domain} and the rest are left to domain-check`
+          );
+        return;
+      }
+      const controller = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<"timeout">(resolve => {
+        timer = setTimeout(() => {
+          controller.abort(); // cancel the request itself, not only the wait for it
+          resolve("timeout");
+        }, Math.min(deadlineMs, remaining));
+      });
+      const status = await Promise.race([checkOrAddToIngress(domain, controller.signal), deadline]).finally(() =>
+        clearTimeout(timer)
+      );
+      if (status === "timeout") {
+        // the request was aborted above, so the next name starts only when this one is no longer outstanding: one request at a time
+        log.atWarn().log(`Provisioning of taken over domain ${domain} did not finish in time, left to domain-check`);
+        continue;
+      }
+      log.atInfo().log(`Ingress status for taken over domain ${domain}: ${JSON.stringify(status)}`);
+    } catch (e) {
+      log.atError().withCause(e).log(`Error provisioning taken over domain ${domain}`);
+    }
+  }
+}
+
+/** How long a save waits for the ingress entry of one name it took over, after it has committed: the save is already done, the rest is left to domain-check. */
+const PROVISION_DEADLINE_MS = 10_000;
+/** The most a save waits in all for the ingress entries of the names it took over. */
+const PROVISION_TOTAL_MS = 30_000;
+
+/** The address of the connection of a request (never a caller-chosen X-Forwarded-For), for the limit of the checks a save may trigger; none for MCP. */
+const clientIpOf = (req?: NextApiRequest) => (req ? authClientIp(req) : undefined);
 import { omitDeletedList } from "./omit-deleted";
 import { getServerLog } from "./log";
 import {
@@ -287,9 +360,14 @@ export class ConfigObjectsService {
       if (type === "model") await recheckModelWarehouse(tx, workspaceId, object.warehouseId, inspectedWarehouse);
       return tx.configurationObject.create({ data: { id, workspaceId, config: object, type } });
     };
+    const takenOver: string[] = [];
     const created = await (["stream", "domain"].includes(type)
-      ? writeClaimingDomains(this.prisma, workspace, type, object, createRow)
+      ? writeClaimingDomains(this.prisma, workspace, type, object, createRow, {
+          clientIp: clientIpOf(opts.req),
+          takenOver,
+        })
       : modelMutation(this.prisma, workspaceId, type, createRow));
+    await provisionTakenOver(this.prisma, workspaceId, takenOver);
 
     if (["destination", "service"].includes(type)) {
       const count = await this.prisma.configurationObject.count({
@@ -424,9 +502,14 @@ export class ConfigObjectsService {
         data: { config: filtered },
       });
     };
+    const takenOver: string[] = [];
     await (["stream", "domain"].includes(type)
-      ? writeClaimingDomains(this.prisma, workspace, type, filtered, updateRow)
+      ? writeClaimingDomains(this.prisma, workspace, type, filtered, updateRow, {
+          clientIp: clientIpOf(opts.req),
+          takenOver,
+        })
       : modelMutation(this.prisma, workspaceId, type, updateRow));
+    await provisionTakenOver(this.prisma, workspaceId, takenOver);
     await trackTelemetryEvent("config-object-update", { objectType: type });
     // Emit for HTTP and MCP callers alike; origin (ui/api/cli/mcp) is stamped by withProductAnalytics.
     await withProductAnalytics(p => p.track("update_object", objectAnalyticsProps(type, id, filtered)), {

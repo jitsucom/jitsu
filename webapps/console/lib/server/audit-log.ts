@@ -309,6 +309,50 @@ export async function impersonationAuditLog(
   }
 }
 
+/**
+ * A platform admin granted or removed a domain claim (JITSU-304). Security severity, always logged, since the audit table is optional
+ * (CONSOLE_ENABLE_AUDIT_LOG) and this action changes which customer a hostname's traffic goes to.
+ */
+export async function domainClaimAuditLog(
+  admin: Pick<SessionUser, "internalId" | "email" | "authType">,
+  change: { action: string; workspaceId: string; domain: string; before: string; after: string },
+  reason: string,
+  req?: NextApiRequest
+): Promise<void> {
+  // the audit table is optional, so this line is often the only trace: it carries the reason, with control characters written out so a reason cannot
+  // add or alter a log line
+  const reasonOnOneLine = reason.replace(
+    /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g,
+    c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`
+  );
+  log
+    .atWarn()
+    .log(
+      `Admin ${admin.email} (${admin.internalId}) ${change.action} claim of ${change.domain} for workspace ${change.workspaceId}: ${change.before} -> ${change.after}; reason: ${reasonOnOneLine}`
+    );
+  if (!enableAuditLog) {
+    return;
+  }
+  const { ip, headers } = extractRequestProvenance(req);
+  try {
+    await db.prisma().auditLog.create({
+      data: {
+        type: "domain-claim-admin",
+        severity: "security",
+        userId: admin.internalId,
+        workspaceId: change.workspaceId,
+        objectId: change.domain,
+        authType: admin.authType ?? null,
+        ip,
+        requestHeaders: headers ?? undefined,
+        changes: { ...change, reason, adminEmail: admin.email },
+      },
+    });
+  } catch (err) {
+    log.atError().withCause(err).log(`Failed to write domain claim audit log`);
+  }
+}
+
 const membershipEventToType: Record<MembershipOp, AccountAlertEventType> = {
   invited: "member-invited",
   joined: "member-joined",
