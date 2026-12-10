@@ -274,6 +274,28 @@ export async function isServedClaim(
   return row?.status === "verified" || row?.status === "grandfathered";
 }
 
+/**
+ * The circuit breaker of `enforce`: true when the claim table holds no verified or grandfathered claim at all (the backfill has not run, or it failed).
+ * Withholding every name of every workspace is an outage, not an enforcement: the export would carry no custom domain and the Caddy ask route would
+ * refuse every certificate. The callers then behave as in `observe`, and this logs the state as an error so that it gets noticed. Same idea as
+ * `enforce` without a key, which also degrades to `observe`.
+ */
+export async function enforceWouldServeNothing(client: Pick<PrismaClient, "domainClaim">): Promise<boolean> {
+  const served = await client.domainClaim.findFirst({
+    where: { status: { in: ["verified", "grandfathered"] } },
+    select: { id: true },
+  });
+  if (served) {
+    return false;
+  }
+  log
+    .atError()
+    .log(
+      "DOMAIN_VERIFICATION=enforce but no domain claim is verified or grandfathered (backfill not run?): behaving as observe"
+    );
+  return true;
+}
+
 export const servedKey = (workspaceId: string, name: string) => `${workspaceId}|${normalizeName(name)}`;
 
 /**

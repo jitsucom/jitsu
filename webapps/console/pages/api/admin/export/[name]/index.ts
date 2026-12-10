@@ -18,6 +18,7 @@ import { default as stableHash } from "stable-hash";
 import { FunctionsServerDbModel } from "../../../../../prisma/schema";
 import { getServerEnv } from "../../../../../lib/server/serverEnv";
 import {
+  enforceWouldServeNothing,
   normalizeName,
   servedClaims,
   servedKey,
@@ -320,6 +321,22 @@ async function getLastUpdated(): Promise<Date | undefined> {
                     (select max("updatedAt") from newjitsu."WorkspaceOptions" where namespace in ('data-retention', 'observability-exports'))
             ) as "last_updated"`;
   return rows[0]?.last_updated ?? undefined;
+}
+
+/**
+ * JITSU-304: what the streams export carries depends on DOMAIN_VERIFICATION, and changing the variable writes nothing, so the table maxima above cannot
+ * move when it changes. Worse, leaving `enforce` can make the maximum go BACK (the claim table no longer counts), and ingest, which sends the last time it
+ * saw as If-Modified-Since, would keep the export it has: a rollback during an incident would not reach it. So this export is refreshed at least every
+ * 5 minutes, as the workspaces export already is (`exportWorkspacesLastModified`), and a flip in either direction is picked up within one to two periods
+ * (a console that restarts with the new value starts from the current 5 minute slot). Only this export is touched: the others do not read the variable.
+ */
+async function getStreamsLastUpdated(): Promise<Date | undefined> {
+  const lastUpdated = await getLastUpdated();
+  const forceRefreshEveryMs = 5 * 60 * 1000;
+  if (!lastUpdated || lastUpdated.getTime() < Date.now() - forceRefreshEveryMs) {
+    return new Date(Math.floor(Date.now() / forceRefreshEveryMs) * forceRefreshEveryMs);
+  }
+  return lastUpdated;
 }
 
 // Workspaces with the Live Events observability export enabled (JITSU-138) →
@@ -896,7 +913,11 @@ async function exportStreamsWithDestinations(writer: Writer) {
     where: { deleted: false, type: "domain", workspace: { deleted: false } },
   });
   // JITSU-304: under enforce only the names a workspace has proven (or that were grandfathered) are served; otherwise everything, as before
-  const served = verificationEnforced() ? await servedClaims(db.prisma()) : undefined;
+  // An empty claim table (the backfill has not run) must not withhold every name: it behaves as observe, see enforceWouldServeNothing
+  const served =
+    verificationEnforced() && !(await enforceWouldServeNothing(db.prisma()))
+      ? await servedClaims(db.prisma())
+      : undefined;
   const isServed = (workspaceId: string, name: string) => !served || served.has(servedKey(workspaceId, name));
   // Ingest indexes hosts by the exact string and a request's host is lower case, while an older console stored a name in the spelling it was typed in.
   // Under enforce the claim is kept in the canonical spelling. A served name is exported as it was stored (an exact match that works today keeps working)
@@ -1550,7 +1571,7 @@ const exports: Export[] = [
   },
   {
     name: "streams-with-destinations",
-    lastModified: getLastUpdated,
+    lastModified: getStreamsLastUpdated,
     data: exportStreamsWithDestinations,
   },
   {
