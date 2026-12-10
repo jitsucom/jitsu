@@ -14,6 +14,7 @@ func TestHPAMaxByDeployment(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	t.Setenv("OPERATOR_REPOSITORY_BASE_URL", "test")
 	t.Setenv("OPERATOR_HPA_ENABLED", "true")
+	t.Setenv("OPERATOR_MIN_REPLICAS_PREMIUM", "4")
 	t.Setenv("OPERATOR_HPA_MAX_REPLICAS", "80")
 	t.Setenv("OPERATOR_KUBERNETES_NAMESPACE", "test")
 	t.Setenv("OPERATOR_INSTANCE_ID", "test")
@@ -141,6 +142,59 @@ func TestHPAMaxByDeployment(t *testing.T) {
 		t.Fatalf("serving floor changed during handoff: %v", err)
 	}
 	reconcile(0)
+}
+
+func TestHPACeilingAfterPremiumMinimumIncreases(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		globalMax int32
+		manualMax int32
+		wantMax   int32
+	}{
+		{name: "removed override falls back to new minimum", globalMax: 6, wantMax: 8},
+		{name: "preserve manual ceiling", globalMax: 80, manualMax: 96, wantMax: 96},
+		{name: "raise manual ceiling to new minimum", globalMax: 80, manualMax: 6, wantMax: 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			client := fake.NewSimpleClientset()
+			c := &Config{HPAEnabled: true, HPAMaxReplicas: tc.globalMax, MinReplicasPremium: 4}
+			c.KubernetesNamespace = "test"
+			data := &DeploymentData{DeploymentID: "heavy", FunctionsClass: FunctionsClassPremium}
+			if tc.manualMax == 0 {
+				c.maxReplicasByDeployment = map[string]int32{data.DeploymentID: 96}
+			}
+			op := &Operator{clientset: client, config: c}
+			if err := op.createOrUpdateHPA(ctx, data); err != nil {
+				t.Fatal(err)
+			}
+			hpas := client.AutoscalingV2().HorizontalPodAutoscalers(c.KubernetesNamespace)
+			name := data.DeploymentID + hpaSuffix
+			if tc.manualMax != 0 {
+				h, err := hpas.Get(ctx, name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.Spec.MaxReplicas = tc.manualMax
+				if _, err := hpas.Update(ctx, h, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			delete(c.maxReplicasByDeployment, data.DeploymentID)
+			c.MinReplicasPremium = 8
+			deployments := map[string]*DeploymentData{data.DeploymentID: data}
+			if err := op.reconcileHPALimits(ctx, deployments, deployments); err != nil {
+				t.Fatal(err)
+			}
+			h, err := hpas.Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h.Spec.MinReplicas == nil || *h.Spec.MinReplicas != 8 || h.Spec.MaxReplicas != tc.wantMax || h.Annotations[annotationHPAMaxOverride] != "" {
+				t.Fatalf("unexpected HPA bounds or override: spec=%+v annotations=%v", h.Spec, h.Annotations)
+			}
+		})
+	}
 }
 
 func TestInvalidHPAMaxByDeployment(t *testing.T) {

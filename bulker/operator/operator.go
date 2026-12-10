@@ -1861,11 +1861,11 @@ func (o *Operator) reconcileHPALimits(ctx context.Context, desired, existing map
 			continue
 		}
 		previous := hpa.Spec.MaxReplicas
-		o.config.setHPAMaxReplicas(id, hpa)
-		if servingOldClass && hpa.Spec.MinReplicas != nil {
-			// Kubernetes requires max >= min. Keep the retiring deployment's
-			// live floor if the new global maximum is lower.
-			hpa.Spec.MaxReplicas = max(hpa.Spec.MaxReplicas, *hpa.Spec.MinReplicas)
+		if configured || overridden {
+			o.config.setHPAMaxReplicas(id, hpa)
+		} else {
+			// Only the floor changed. Preserve any manually tuned ceiling.
+			hpa.Spec.MaxReplicas = max(previous, *hpa.Spec.MinReplicas)
 		}
 		if !floorChanged && hpa.Spec.MaxReplicas == previous && overridden == (hpa.Annotations[annotationHPAMaxOverride] != "") {
 			continue
@@ -1906,6 +1906,9 @@ func (c *Config) setHPAMaxReplicas(id string, hpa *autoscalingv2.HorizontalPodAu
 	}
 	if !ok {
 		limit = c.HPAMaxReplicas
+		if hpa.Spec.MinReplicas != nil {
+			limit = max(limit, *hpa.Spec.MinReplicas)
+		}
 	}
 	hpa.Spec.MaxReplicas = limit
 	if ok {
