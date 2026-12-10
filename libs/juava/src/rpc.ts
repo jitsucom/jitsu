@@ -36,11 +36,14 @@ function notEmpty(param): boolean {
 export class ApiResponseError extends Error {
   public response: object;
   public request: object;
+  /** The HTTP status of the response, when the error comes from one. Lets a caller tell "not found" from "unavailable". */
+  public status?: number;
 
-  constructor(message: string, response: object, request: object) {
+  constructor(message: string, response: object, request: object, status?: number) {
     super(message);
     this.response = response;
     this.request = request;
+    this.status = status;
   }
 }
 
@@ -115,11 +118,16 @@ export const rpc: RpcFunc = async (url, { body, ...rest } = {}) => {
       extractString(errorJson.error) ||
       extractString(errorJson.error?.error) ||
       `${result.status} ${result.statusText}`;
-    throw new ApiResponseError(errorMessage, typeof errorJson === "string" ? undefined : errorJson, {
-      url: urlWithQuery,
-      ...requestParams,
-      body: body || undefined,
-    });
+    throw new ApiResponseError(
+      errorMessage,
+      typeof errorJson === "string" ? undefined : errorJson,
+      {
+        url: urlWithQuery,
+        ...requestParams,
+        body: body || undefined,
+      },
+      result.status
+    );
   }
   if ((result.headers.get("Content-Type") ?? "").startsWith("application/json")) {
     return await parseJsonResponse(result, method, url);

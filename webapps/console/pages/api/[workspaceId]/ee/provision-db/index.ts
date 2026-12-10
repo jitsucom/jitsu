@@ -1,7 +1,8 @@
+import { requireFound } from "../../../../../lib/shared/errors";
 import { Api, inferUrl, nextJsApiHandler, verifyAccess, verifyAccessWithRole } from "../../../../../lib/api";
 import { z } from "zod";
 import { getServerLog } from "../../../../../lib/server/log";
-import { assertTrue, requireDefined, rpc } from "juava";
+import { assertTrue, rpc } from "juava";
 import { eeAuthHeadersOrServiceToken, getEeServerConnection, isEEAvailable } from "../../../../../lib/server/ee";
 import { db } from "../../../../../lib/server/db";
 import { DestinationConfig } from "../../../../../lib/schema";
@@ -72,7 +73,7 @@ export const api: Api = {
       if (provisionedDestination) {
         return { destinationId: provisionedDestination.id, config: provisionedDestination };
       }
-      const workspace = requireDefined(
+      const workspace = requireFound(
         await db.prisma().workspace.findUnique({ where: { id: workspaceId } }),
         `Workspace ${workspaceId} not found`
       );

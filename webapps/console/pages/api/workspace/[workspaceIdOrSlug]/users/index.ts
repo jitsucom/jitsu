@@ -1,11 +1,11 @@
 import { Api, inferUrl, nextJsApiHandler, verifyAccessWithRole } from "../../../../../lib/api";
 import { SessionUser, UserWorkspaceRelation } from "../../../../../lib/schema";
 import { z } from "zod";
-import { assertDefined, requireDefined, randomId } from "juava";
+import { assertDefined, randomId } from "juava";
 import { db } from "../../../../../lib/server/db";
 import { whoamiUrl } from "../../../../../lib/server/whoami";
 import { isMailAvailable, sendEmail } from "../../../../../lib/server/mail";
-import { ApiError } from "../../../../../lib/shared/errors";
+import { ApiError, requireFound } from "../../../../../lib/shared/errors";
 import pick from "lodash/pick";
 import { branding } from "../../../../../lib/branding";
 import { WorkspaceRolesZodType, WorkspaceRoleType } from "../../../../../lib/workspace-roles";
@@ -89,7 +89,7 @@ const api: Api = {
       query: z.object({ workspaceIdOrSlug: z.string() }),
     },
     handle: async ({ user, req, body, query: { workspaceIdOrSlug } }) => {
-      const workspace = requireDefined(
+      const workspace = requireFound(
         await getWorkspace(workspaceIdOrSlug),
         `Can't find workspace ${workspaceIdOrSlug}`
       );
@@ -98,18 +98,24 @@ const api: Api = {
         where: { email: body.email, workspaceId: workspace.id, usedBy: null },
       });
       if (body.resend) {
-        assertDefined(existingInvitation, `invitation for ${body.email} not found`);
+        assertDefined(
+          existingInvitation,
+          () => new ApiError(`invitation for ${body.email} not found`, { status: 404 })
+        );
         if (isMailAvailable()) {
           await sendInvitationEmail(body.email, user, workspace.name, whoamiUrl(req), existingInvitation.token);
         }
         return { token: existingInvitation.token };
       } else if (body.cancel) {
-        assertDefined(existingInvitation, `invitation for ${body.email} not found`);
+        assertDefined(
+          existingInvitation,
+          () => new ApiError(`invitation for ${body.email} not found`, { status: 404 })
+        );
         await db.prisma().invitationToken.delete({ where: { id: existingInvitation.id } });
         return { success: true };
       } else {
         if (existingInvitation) {
-          throw new Error(`User ${body.email} is already invited`);
+          throw new ApiError(`User ${body.email} is already invited`, { status: 409 });
         }
         const token = await db.prisma().invitationToken.create({
           data: {
@@ -144,7 +150,7 @@ const api: Api = {
       query: z.object({ email: z.string().optional(), userId: z.string().optional(), workspaceIdOrSlug: z.string() }),
     },
     handle: async ({ user, req, query: { workspaceIdOrSlug, email, userId } }) => {
-      const workspace = requireDefined(
+      const workspace = requireFound(
         await getWorkspace(workspaceIdOrSlug),
         `Can't find workspace ${workspaceIdOrSlug}`
       );

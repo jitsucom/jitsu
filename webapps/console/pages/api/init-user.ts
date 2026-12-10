@@ -50,7 +50,7 @@ export default createRoute()
           );
         }
         if (serverEnv.DISABLE_SIGNUP) {
-          throw new ApiError("Sign up is disabled", { responseObject: { code: "signup-disabled" } });
+          throw new ApiError("Sign up is disabled", { status: 403, responseObject: { code: "signup-disabled" } });
         }
         if (!user.loginProvider && !user.externalId) {
           //double check so we won't pull first of all users from DB

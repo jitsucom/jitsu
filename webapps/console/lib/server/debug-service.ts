@@ -4,7 +4,7 @@ import type { NextApiRequest } from "next";
 import { getErrorMessage, randomId, requireDefined, rpc } from "juava";
 import { SessionUser } from "../schema";
 import { verifyAccessWithRole } from "../api";
-import { ApiError } from "../shared/errors";
+import { ApiError, requireFound } from "../shared/errors";
 import { getConfigObjectType, parseObject, withSchemaDefaults } from "../schema/config-objects";
 import { containsMaskedSecrets, unmaskSecretsFromOriginal } from "../schema/secrets";
 import { httpAgent, httpsAgent } from "./http-agent";
@@ -74,14 +74,23 @@ export class DebugService {
     // domain provisioning is one), so it requires the same permission as a
     // configuration write.
     await verifyAccessWithRole(user, workspaceId, "editEntities");
-    const workspace = requireDefined(
+    const workspace = requireFound(
       await this.prisma.workspace.findFirst({ where: { id: workspaceId } }),
       `Workspace ${workspaceId} not found`
     );
     let body = opts.config;
     let testedExisting: { config: any } | null = null;
+    // The id is looked up before the body is validated, and Prisma takes whatever it is given: a number or an array is
+    // rejected with its own error (a generic 500), and an object is read as a filter ({ contains: "" } matches any row).
+    // Both are the caller's mistake, so they are refused before the query, with the field named.
+    const idIsText = (id: unknown) => id === undefined || id === null || typeof id === "string";
+    if (!idIsText(opts.id) || !idIsText(body?.id)) {
+      throw new ApiError("`id` must be a string", { status: 400 });
+    }
     if (!body) {
-      const id = requireDefined(opts.id, "either `config` or `id` must be provided");
+      // The caller sent neither: a request that cannot be answered, which is theirs to correct.
+      if (!opts.id) throw new ApiError("either `config` or `id` must be provided", { status: 400 });
+      const id = opts.id;
       const existing = await this.prisma.configurationObject.findFirst({
         where: { id, workspaceId, type, deleted: false },
       });

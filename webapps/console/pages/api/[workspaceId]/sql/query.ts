@@ -1,7 +1,7 @@
+import { requireFound } from "../../../../lib/shared/errors";
 import { createRoute, verifyAccess } from "../../../../lib/api";
 import { z } from "zod";
 import { getServerLog } from "../../../../lib/server/log";
-import { requireDefined } from "juava";
 import { createClient } from "@clickhouse/client";
 import { ClickhouseCredentials } from "../../../../lib/schema/destinations";
 import { Parser } from "node-sql-parser";
@@ -67,7 +67,7 @@ export default createRoute()
   .handler(async ({ user, query, body }) => {
     const { workspaceId, destinationId } = query;
     await verifyAccess(user, workspaceId);
-    const destination = requireDefined(
+    const destination = requireFound(
       await db.prisma().configurationObject.findFirst({
         where: { id: destinationId, workspaceId: workspaceId, type: "destination", deleted: false },
       }),

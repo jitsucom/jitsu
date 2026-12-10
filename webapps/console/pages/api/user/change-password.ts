@@ -1,7 +1,8 @@
+import { ApiError } from "../../../lib/shared/errors";
 import { assertNotLimitedKey, createRoute } from "../../../lib/api";
 import { z } from "zod";
 import { db } from "../../../lib/server/db";
-import { assertTrue, checkHash, createHash } from "juava";
+import { checkHash, createHash } from "juava";
 
 export default createRoute()
   .POST({
@@ -13,14 +14,16 @@ export default createRoute()
   })
   .handler(async ({ user, body }) => {
     assertNotLimitedKey(user);
-    assertTrue(user.loginProvider === "credentials", "Only credentials login is supported");
+    if (user.loginProvider !== "credentials") {
+      throw new ApiError("Only credentials login is supported", { status: 400 });
+    }
     const password = await db.prisma().userPassword.findFirst({ where: { userId: user.internalId } });
     if (!password) {
-      throw new Error("Password is not set");
+      throw new ApiError("Password is not set", { status: 400 });
     }
     //If changeAtNextLogin set to true, do not check current password
     if (!password.changeAtNextLogin && !checkHash(password.hash, body.currentPassword!)) {
-      throw new Error("Current password is invalid");
+      throw new ApiError("Current password is invalid", { status: 400 });
     }
     await db.prisma().userPassword.update({
       where: { userId: user.internalId },

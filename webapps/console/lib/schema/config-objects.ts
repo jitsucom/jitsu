@@ -1,4 +1,4 @@
-import { coreDestinationsMap } from "./destinations";
+import { getCoreDestinationTypeNonStrict } from "./destinations";
 import { safeParseWithDate } from "../zod";
 import { ApiError } from "../shared/errors";
 import {
@@ -14,7 +14,7 @@ import {
   StreamConfig,
   WorkspaceDomain,
 } from "./index";
-import { assertDefined, createHash, deepCopy, deepMerge, requireDefined } from "juava";
+import { assertDefined, createHash, deepCopy, deepMerge } from "juava";
 import { checkDomain, checkOrAddToIngress, isDomainAvailable } from "../server/custom-domains";
 import { ZodType, ZodTypeDef } from "zod";
 import { getServerLog } from "../server/log";
@@ -34,17 +34,29 @@ import pick from "lodash/pick";
 const log = getServerLog("config-objects");
 
 function hashKeys(newKeys: ApiKey[], oldKeys: ApiKey[]): ApiKey[] {
-  const oldKeysIndex = Object.values(oldKeys).reduce((acc, key) => ({ ...acc, [key.id]: key }), {});
+  // A Map, not a plain object: the id is the caller's string, and a name like `constructor` must not find a key that
+  // does not exist (it used to, and was saved as a write key without a hash).
+  const oldKeysIndex = new Map(oldKeys.map(key => [key.id, key]));
   return newKeys.map(k => ({
     id: k.id,
     hint: k.hint,
-    hash: k.hash
-      ? k.hash
-      : k.plaintext
-      ? createHash(k.plaintext)
-      : requireDefined(oldKeysIndex[k.id], `Key with id ${k.id} should either be known, or hash a plaintext value`)
-          .hash,
+    hash: k.hash ? k.hash : k.plaintext ? createHash(k.plaintext) : knownKey(oldKeysIndex.get(k.id)).hash,
   }));
+}
+
+/**
+ * A key sent without a secret must be one the stream already has, and it keeps its hash. When another editor removed it
+ * after this one opened the stream, the id is stale: a conflict that tells the caller to reload the stream or enter a
+ * new key, not an unexpected failure.
+ */
+function knownKey(key: ApiKey | undefined): ApiKey {
+  if (!key) {
+    throw new ApiError(
+      "A key of this stream was removed or replaced since it was opened. Reload the stream, or enter a new key value.",
+      { status: 409 }
+    );
+  }
+  return key;
 }
 
 /**
@@ -109,6 +121,8 @@ export function parseObject(type: string, obj: any): any {
   assertDefined(configType, `Unknown config object type ${type}`);
   const parseResult = safeParseWithDate(configType.schema, obj);
   if (!parseResult.success) {
+    // The field-level issues, not the object: on an update `obj` is the stored config merged with the patch, so it holds
+    // the saved secrets that a normal read masks.
     throw new ApiError(`Failed to validate schema of ${type}`, {
       status: 400,
       responseObject: { error: parseResult.error },
@@ -159,8 +173,16 @@ export const getConfigObjectTypeNonStrict = (type: string): ConfigObjectType | u
   Object.prototype.hasOwnProperty.call(configObjectTypes, type) ? configObjectTypes[type] : undefined;
 
 export const getConfigObjectType: (type: string) => Required<ConfigObjectType> = type => {
-  const configType = configObjectTypes[type];
-  assertDefined(configType, `Unknown config object type ${type}`);
+  // Own names only, like the lookup above: the type usually comes from a URL, and `constructor` or `toString` must not
+  // resolve a function from the prototype and crash later. A name that is not a type is the caller's mistake: a 400 that
+  // lists the types (the wording the config service's own check uses), whichever caller reaches this first.
+  const configType = getConfigObjectTypeNonStrict(type);
+  if (!configType) {
+    throw new ApiError(
+      `Unknown resource type '${String(type).slice(0, 100)}'. Known types: ${getAllConfigObjectTypeNames().join(", ")}`,
+      { status: 400 }
+    );
+  }
   //This crazy type really means "give me all optional properties, for which we need provide a default values"
   const defaults: Required<Pick<ConfigObjectType, OptionalKeys<ConfigObjectType>>> = {
     narrowSchema: function (obj, originalSchema): ZodType<any, ZodTypeDef, any> {
@@ -206,7 +228,9 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
     },
     merge: async (original: DestinationConfig, patch: Partial<DestinationConfig>): Promise<any> => {
       if (patch.provisioned) {
-        throw new ApiError(`Can't set destination to provisioned destination through API (${original.id})`);
+        throw new ApiError(`Can't set destination to provisioned destination through API (${original.id})`, {
+          status: 403,
+        });
       }
       // Remove masked values before merge
       const secretPaths = getDestinationSecretPaths(original.destinationType);
@@ -219,7 +243,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
 
     inputFilter: async (obj: DestinationConfig, context) => {
       if (context === "create" && obj.provisioned) {
-        throw new ApiError(`Can't create provisioned destination through API (${obj.id})`);
+        throw new ApiError(`Can't create provisioned destination through API (${obj.id})`, { status: 403 });
       }
       // Remove masked values
       const secretPaths = getDestinationSecretPaths(obj.destinationType);
@@ -227,8 +251,14 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
     },
     narrowSchema: obj => {
       const type = obj.destinationType;
-      const destinationType = coreDestinationsMap[type];
-      assertDefined(destinationType, `Unknown destination type ${type}`);
+      // Own names only: `coreDestinationsMap` is a plain object, so `constructor` or `toString` would resolve a function
+      // from the prototype, pass this check and crash on its missing `credentials`.
+      const destinationType = getCoreDestinationTypeNonStrict(type);
+      if (!destinationType) {
+        // `destinationType` is a free string in the base schema, so a name no destination has reaches this check with
+        // the caller's request: a 400 that says so (a plain Error here is a generic 500 in production).
+        throw new ApiError(`Unknown destination type '${String(type).slice(0, 100)}'`, { status: 400 });
+      }
       return DestinationConfig.merge(destinationType.credentials);
     },
     onDelete: async (original: DestinationConfig, options) => {
@@ -261,7 +291,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
         const domainToCheck = domain.trim().toLowerCase();
         if (!checkDomain(domainToCheck)) {
           log.atWarn().log(`Domain '${domainToCheck}' is not a valid domain name`);
-          throw new ApiError(`Domain ${domainToCheck} is not a valid domain name`);
+          throw new ApiError(`Domain ${domainToCheck} is not a valid domain name`, { status: 400 });
         }
         const domainAvailability = await isDomainAvailable(domainToCheck, workspace);
         if (!domainAvailability.available) {
@@ -270,7 +300,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
             .log(
               `Domain ${domainToCheck} can't be added to workspace ${workspaceId}, it is already in use by other workspaces: ${domainAvailability.usedInWorkspace}`
             );
-          throw new ApiError(`Domain ${domainToCheck} is already in use by other workspace`);
+          throw new ApiError(`Domain ${domainToCheck} is already in use by other workspace`, { status: 409 });
         }
         const wildcardDomains = await getWildcardDomains(workspaceId);
         for (const wildcardDomain of wildcardDomains) {
@@ -404,7 +434,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       const domainToCheck = obj.name.trim().toLowerCase();
       if (!checkDomain(domainToCheck)) {
         log.atWarn().log(`Domain '${domainToCheck}' is not a valid domain name`);
-        throw new ApiError(`Domain ${domainToCheck} is not a valid domain name`);
+        throw new ApiError(`Domain ${domainToCheck} is not a valid domain name`, { status: 400 });
       }
       // Same rule as for stream domains: export merges domain objects into every stream,
       // so a name claimed by another workspace would route that workspace's events here
@@ -415,7 +445,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
           .log(
             `Domain ${domainToCheck} can't be added to workspace ${workspace.id}, it is already in use by other workspaces: ${domainAvailability.usedInWorkspace}`
           );
-        throw new ApiError(`Domain ${domainToCheck} is already in use by other workspace`);
+        throw new ApiError(`Domain ${domainToCheck} is already in use by other workspace`, { status: 409 });
       }
       return {
         ...obj,

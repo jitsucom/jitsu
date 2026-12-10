@@ -1,6 +1,6 @@
 import type { PrismaClient } from "@prisma/client";
 import type { NextApiRequest } from "next";
-import { deepCopy, randomId, requireDefined, rpc } from "juava";
+import { deepCopy, randomId, rpc } from "juava";
 import { SessionUser, SyncOptionsType } from "../schema";
 import {
   getAllConfigObjectTypeNames,
@@ -12,7 +12,7 @@ import { containsMaskedSecrets, unmaskSecretsFromOriginal } from "../schema/secr
 import { getCoreDestinationTypeNonStrict, MASKED_SECRET } from "../schema/destinations";
 import { isPlatformAdmin, verifyAccess, verifyAccessWithRole } from "../api";
 import { prepareZodObjectForDeserialization } from "../zod";
-import { ApiError } from "../shared/errors";
+import { ApiError, requireFound } from "../shared/errors";
 import { assertCustomDomainsAllowed, assertIdentityStitchingAllowed } from "./plan-gate";
 import { configObjectAuditLog } from "./audit-log";
 import { productTelemetryEnabled, trackTelemetryEvent, withProductAnalytics } from "./telemetry";
@@ -129,6 +129,20 @@ function objectAnalyticsProps(type: string, id: string, config: any): Record<str
   };
 }
 
+/**
+ * Whether a database error is the primary key of `ConfigurationObject` being taken (Prisma's P2002 on the `id` field of
+ * that model). Any other unique violation, or any other error, is not this.
+ */
+export function isConfigObjectIdTaken(e: unknown): boolean {
+  const err = e as { code?: unknown; meta?: { modelName?: unknown; target?: unknown } } | null | undefined;
+  return (
+    err?.code === "P2002" &&
+    err.meta?.modelName === "ConfigurationObject" &&
+    Array.isArray(err.meta.target) &&
+    err.meta.target.includes("id")
+  );
+}
+
 export class ConfigObjectsService {
   private readonly prisma: PrismaClient;
 
@@ -242,7 +256,7 @@ export class ConfigObjectsService {
   ): Promise<{ id: string }> {
     await verifyAccessWithRole(user, workspaceId, "editEntities");
     this.assertKnownType(type);
-    const workspace = requireDefined(
+    const workspace = requireFound(
       await this.prisma.workspace.findFirst({ where: { id: workspaceId } }),
       `Workspace ${workspaceId} not found`
     );
@@ -290,9 +304,19 @@ export class ConfigObjectsService {
       if (type === "model") await recheckModelWarehouse(tx, workspaceId, object.warehouseId, inspectedWarehouse);
       return tx.configurationObject.create({ data: { id, workspaceId, config: object, type } });
     };
-    const created = await (["stream", "domain"].includes(type)
-      ? writeClaimingDomains(this.prisma, workspace, type, object, createRow)
-      : modelMutation(this.prisma, workspaceId, type, createRow));
+    let created: Awaited<ReturnType<typeof createRow>>;
+    try {
+      created = await (["stream", "domain"].includes(type)
+        ? writeClaimingDomains(this.prisma, workspace, type, object, createRow)
+        : modelMutation(this.prisma, workspaceId, type, createRow));
+    } catch (e) {
+      // The id is the caller's: a create that is retried after it succeeded finds its own row. That is a conflict the
+      // caller can act on, not an outage, and the message names no workspace, whose id this may be.
+      if (isConfigObjectIdTaken(e)) {
+        throw new ApiError("A configuration object with this id already exists", { status: 409 });
+      }
+      throw e;
+    }
 
     if (["destination", "service"].includes(type)) {
       const count = await this.prisma.configurationObject.count({
@@ -360,7 +384,7 @@ export class ConfigObjectsService {
     const body = prepareZodObjectForDeserialization(patch);
     await verifyAccessWithRole(user, workspaceId, "editEntities");
     this.assertKnownType(type);
-    const workspace = requireDefined(
+    const workspace = requireFound(
       await this.prisma.workspace.findFirst({ where: { id: workspaceId } }),
       `Workspace ${workspaceId} not found`
     );

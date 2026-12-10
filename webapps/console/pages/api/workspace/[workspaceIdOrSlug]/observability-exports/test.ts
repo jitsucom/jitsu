@@ -1,7 +1,7 @@
+import { requireFound } from "../../../../../lib/shared/errors";
 import { createRoute, verifyAccessWithRole } from "../../../../../lib/api";
 import { z } from "zod";
 import { db } from "../../../../../lib/server/db";
-import { requireDefined } from "juava";
 import { getServerLog } from "../../../../../lib/server/log";
 import {
   containsMaskedHeaderValues,
@@ -31,7 +31,7 @@ export default createRoute()
     }),
   })
   .handler(async ({ query: { workspaceIdOrSlug }, user, body }) => {
-    const workspace = requireDefined(
+    const workspace = requireFound(
       await db
         .prisma()
         .workspace.findFirst({ where: { OR: [{ id: workspaceIdOrSlug }, { slug: workspaceIdOrSlug }] } }),
