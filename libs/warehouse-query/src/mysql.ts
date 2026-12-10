@@ -149,6 +149,7 @@ export function createMySqlReader(input: Record<string, any>): WarehouseReader {
         ? () => {
             const socket = createGuardedSocket(guard);
             socket.setNoDelay(true);
+            socket.on("connect", () => socket.setKeepAlive(true));
             return socket.connect(config.port, config.host);
           }
         : undefined,
