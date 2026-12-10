@@ -149,11 +149,30 @@ func hasParamIgnoreCase(params map[string]*string, name string) bool {
 	return false
 }
 
+// takeLegacyBoolParam removes a boolean connection parameter that gosnowflake v1 understood and v2 does
+// not. v2 would forward it to Snowflake as a session parameter instead. Like v1, a value that does not
+// parse as a bool is an error, reported before any login attempt.
+func takeLegacyBoolParam(params map[string]*string, name string) (value, present bool, err error) {
+	v, ok := params[name]
+	if !ok {
+		return false, false, nil
+	}
+	delete(params, name)
+	if v == nil {
+		return false, false, nil
+	}
+	value, err = strconv.ParseBool(*v)
+	if err != nil {
+		return false, true, fmt.Errorf("invalid value %q for Snowflake connection parameter %q: %w", *v, name, err)
+	}
+	return value, true, nil
+}
+
 // snowflakeDriverConfig builds the gosnowflake config for one destination.
 //
 // It works on a copy of config.Parameters: the same SnowflakeConfig is reused on every reconnect,
 // so the keys rewritten below must not be removed from the shared map.
-func snowflakeDriverConfig(config *SnowflakeConfig, rsaKey *rsa.PrivateKey) *sf.Config {
+func snowflakeDriverConfig(config *SnowflakeConfig, rsaKey *rsa.PrivateKey) (*sf.Config, error) {
 	params := make(map[string]*string, len(config.Parameters)+1)
 	for k, v := range config.Parameters {
 		params[k] = v
@@ -190,17 +209,32 @@ func snowflakeDriverConfig(config *SnowflakeConfig, rsaKey *rsa.PrivateKey) *sf.
 		}
 	}
 	// v1 had a "disableTelemetry" connection parameter. v2 dropped it; its replacement is the
-	// CLIENT_TELEMETRY_ENABLED session parameter. A value that does not parse as a bool is left
-	// alone, so it still fails loudly as it did on v1.
-	if v, ok := params["disableTelemetry"]; ok && v != nil {
-		if disabled, err := strconv.ParseBool(*v); err == nil {
-			delete(params, "disableTelemetry")
-			// gosnowflake upper-cases session parameter names while building the login request from a
-			// map, so "client_telemetry_enabled" next to ours would make the winner random. An explicit
-			// setting in any letter case therefore wins and ours is not added.
-			if disabled && !hasParamIgnoreCase(params, "CLIENT_TELEMETRY_ENABLED") {
-				off := "false"
-				params["CLIENT_TELEMETRY_ENABLED"] = &off
+	// CLIENT_TELEMETRY_ENABLED session parameter.
+	disableTelemetry, _, err := takeLegacyBoolParam(params, "disableTelemetry")
+	if err != nil {
+		return nil, err
+	}
+	// gosnowflake upper-cases session parameter names while building the login request from a map, so
+	// "client_telemetry_enabled" next to ours would make the winner random. An explicit setting in any
+	// letter case therefore wins and ours is not added.
+	if disableTelemetry && !hasParamIgnoreCase(params, "CLIENT_TELEMETRY_ENABLED") {
+		off := "false"
+		params["CLIENT_TELEMETRY_ENABLED"] = &off
+	}
+	// v1 had an "insecureMode" connection parameter that switched OCSP checking off (alone it was the
+	// same as disableOCSPChecks). v2 dropped it, so it would be sent to Snowflake as a session parameter
+	// while the explicit OCSPFailOpen above turned OCSP on, and OCSP next to CRL checking is rejected at
+	// connect time. Keep v1's meaning: insecureMode=true switches OCSP off, whatever disableOCSPChecks says
+	// (v1 treated the two as "either one disables it"). An explicit disableOCSPChecks is otherwise left alone.
+	insecure, _, err := takeLegacyBoolParam(params, "insecureMode")
+	if err != nil {
+		return nil, err
+	}
+	if insecure {
+		cfg.DisableOCSPChecks = true
+		for k := range params {
+			if strings.EqualFold(k, "disableOCSPChecks") {
+				delete(params, k)
 			}
 		}
 	}
@@ -209,7 +243,7 @@ func snowflakeDriverConfig(config *SnowflakeConfig, rsaKey *rsa.PrivateKey) *sf.
 		cfg.PrivateKey = rsaKey
 		cfg.Password = ""
 	}
-	return cfg
+	return cfg, nil
 }
 
 // NewSnowflake returns configured Snowflake adapter instance
@@ -240,7 +274,11 @@ func NewSnowflake(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 		}
 	}
 	dbConnectFunction := func(ctx context.Context, config *SnowflakeConfig) (*sql.DB, error) {
-		connectionString, err := sf.DSN(snowflakeDriverConfig(config, rsaKey))
+		driverConfig, err := snowflakeDriverConfig(config, rsaKey)
+		if err != nil {
+			return nil, err
+		}
+		connectionString, err := sf.DSN(driverConfig)
 		if err != nil {
 			return nil, err
 		}

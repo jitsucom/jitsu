@@ -19,10 +19,19 @@ func sfTestConfig(account string, params map[string]*string) *SnowflakeConfig {
 	}
 }
 
+func mustDriverConfig(t *testing.T, config *SnowflakeConfig, key *rsa.PrivateKey) *sf.Config {
+	t.Helper()
+	cfg, err := snowflakeDriverConfig(config, key)
+	require.NoError(t, err)
+	return cfg
+}
+
 // parseSnowflakeDSN builds the connection string exactly as NewSnowflake does and parses it back.
 func parseSnowflakeDSN(t *testing.T, config *SnowflakeConfig, key *rsa.PrivateKey) *sf.Config {
 	t.Helper()
-	dsn, err := sf.DSN(snowflakeDriverConfig(config, key))
+	cfg, err := snowflakeDriverConfig(config, key)
+	require.NoError(t, err)
+	dsn, err := sf.DSN(cfg)
 	require.NoError(t, err)
 	parsed, err := sf.ParseDSN(dsn)
 	require.NoError(t, err, dsn)
@@ -75,19 +84,21 @@ func TestSnowflakeExplicitTelemetrySessionParameterWins(t *testing.T) {
 	require.Equal(t, "true", *parsed.Params["CLIENT_TELEMETRY_ENABLED"])
 }
 
-func TestSnowflakeUnparseableDisableTelemetryIsLeftAlone(t *testing.T) {
-	cfg := snowflakeDriverConfig(sfTestConfig("xy12345", map[string]*string{"disableTelemetry": sfStr("maybe")}), nil)
-	require.NotNil(t, cfg.Params["disableTelemetry"], "an invalid value must keep failing loudly, as it did on v1")
-	_, set := cfg.Params["CLIENT_TELEMETRY_ENABLED"]
-	require.False(t, set)
+func TestSnowflakeUnparseableLegacyParametersFailBeforeLogin(t *testing.T) {
+	for _, name := range []string{"disableTelemetry", "insecureMode"} {
+		cfg, err := snowflakeDriverConfig(sfTestConfig("xy12345", map[string]*string{name: sfStr("maybe")}), nil)
+		require.Error(t, err, name)
+		require.Nil(t, cfg)
+		require.Contains(t, err.Error(), name)
+	}
 }
 
 // The same SnowflakeConfig is used for every reconnect, so building the driver config must not edit it.
 func TestSnowflakeDriverConfigDoesNotChangeTheDestinationSettings(t *testing.T) {
 	params := map[string]*string{"region": sfStr("eu-west-1"), "disableTelemetry": sfStr("true"), "role": sfStr("LOADER")}
 	config := sfTestConfig("xy12345", params)
-	_ = snowflakeDriverConfig(config, nil)
-	_ = snowflakeDriverConfig(config, nil)
+	_ = mustDriverConfig(t, config, nil)
+	_ = mustDriverConfig(t, config, nil)
 	require.Len(t, config.Parameters, 3)
 	require.Equal(t, "eu-west-1", *config.Parameters["region"])
 	require.Equal(t, "true", *config.Parameters["disableTelemetry"])
@@ -107,12 +118,12 @@ func TestSnowflakeKeyPairUsesJWTAndNoPassword(t *testing.T) {
 	require.NoError(t, err)
 	config := sfTestConfig("xy12345", nil)
 	config.AuthenticationMethod = "key-pair"
-	cfg := snowflakeDriverConfig(config, key)
+	cfg := mustDriverConfig(t, config, key)
 	require.Equal(t, sf.AuthTypeJwt, cfg.Authenticator)
 	require.Equal(t, "", cfg.Password)
 	require.Same(t, key, cfg.PrivateKey)
 	// and the password method keeps the password
-	require.Equal(t, "pw", snowflakeDriverConfig(sfTestConfig("xy12345", nil), nil).Password)
+	require.Equal(t, "pw", mustDriverConfig(t, sfTestConfig("xy12345", nil), nil).Password)
 }
 
 // A region-qualified account plus a matching "region" parameter worked on v1. v2's DSN() rejects any
@@ -131,7 +142,7 @@ func TestSnowflakeRegionQualifiedAccountWithMatchingRegionParameterStillWorks(t 
 // On v1 a region that disagrees with the account's own produced an unusable host name. It is kept as a
 // conflict so v2 reports it instead of silently picking one.
 func TestSnowflakeRegionQualifiedAccountWithDifferentRegionParameterIsReported(t *testing.T) {
-	_, err := sf.DSN(snowflakeDriverConfig(sfTestConfig("xy12345.us-east-1.aws", map[string]*string{"region": sfStr("eu-west-1")}), nil))
+	_, err := sf.DSN(mustDriverConfig(t, sfTestConfig("xy12345.us-east-1.aws", map[string]*string{"region": sfStr("eu-west-1")}), nil))
 	require.Error(t, err)
 }
 
@@ -139,7 +150,7 @@ func TestSnowflakeRegionQualifiedAccountWithDifferentRegionParameterIsReported(t
 // spellings of the same name would make the value that is sent random.
 func TestSnowflakeExplicitTelemetryParameterInAnyCaseIsNeverDuplicated(t *testing.T) {
 	for _, name := range []string{"client_telemetry_enabled", "Client_Telemetry_Enabled", "CLIENT_TELEMETRY_ENABLED"} {
-		cfg := snowflakeDriverConfig(sfTestConfig("xy12345", map[string]*string{"disableTelemetry": sfStr("true"), name: sfStr("true")}), nil)
+		cfg := mustDriverConfig(t, sfTestConfig("xy12345", map[string]*string{"disableTelemetry": sfStr("true"), name: sfStr("true")}), nil)
 		var found []string
 		for k, v := range cfg.Params {
 			if k == "disableTelemetry" || (len(k) == len("CLIENT_TELEMETRY_ENABLED") && strings.EqualFold(k, "CLIENT_TELEMETRY_ENABLED")) {
@@ -148,4 +159,49 @@ func TestSnowflakeExplicitTelemetryParameterInAnyCaseIsNeverDuplicated(t *testin
 		}
 		require.Equal(t, []string{name + "=true"}, found, "only the explicit setting may remain")
 	}
+}
+
+// v1's insecureMode switched OCSP off. v2 dropped the name, so without a translation it is sent to
+// Snowflake as a session parameter and the explicit OCSPFailOpen turns OCSP on, which v2 rejects at
+// connect time when CRL checking is enabled as well (the only combination that worked with insecureMode).
+func TestSnowflakeInsecureModeTrueSwitchesOCSPOff(t *testing.T) {
+	params := map[string]*string{"insecureMode": sfStr("true"), "certRevocationCheckMode": sfStr("enabled")}
+	cfg := mustDriverConfig(t, sfTestConfig("xy12345", params), nil)
+	require.True(t, cfg.DisableOCSPChecks)
+	_, stillThere := cfg.Params["insecureMode"]
+	require.False(t, stillThere, "the removed v1 key must not be forwarded to Snowflake")
+	parsed := parseSnowflakeDSN(t, sfTestConfig("xy12345", params), nil)
+	require.True(t, parsed.DisableOCSPChecks, "and it survives the connection string")
+	require.Equal(t, sf.CertRevocationCheckEnabled, parsed.CertRevocationCheckMode, "the CRL setting is untouched")
+	_, forwarded := parsed.Params["insecureMode"]
+	require.False(t, forwarded)
+}
+
+func TestSnowflakeInsecureModeFalseOnlyDropsTheKey(t *testing.T) {
+	cfg := mustDriverConfig(t, sfTestConfig("xy12345", map[string]*string{"insecureMode": sfStr("false")}), nil)
+	require.False(t, cfg.DisableOCSPChecks)
+	require.Equal(t, sf.OCSPFailOpenTrue, cfg.OCSPFailOpen)
+	_, stillThere := cfg.Params["insecureMode"]
+	require.False(t, stillThere, "a false value was forwarded as a stray session parameter")
+}
+
+// v1 disabled OCSP when either insecureMode or disableOCSPChecks said so.
+func TestSnowflakeInsecureModeWinsOverAnExplicitDisableOCSPChecks(t *testing.T) {
+	params := map[string]*string{"insecureMode": sfStr("true"), "disableOCSPChecks": sfStr("false")}
+	parsed := parseSnowflakeDSN(t, sfTestConfig("xy12345", params), nil)
+	require.True(t, parsed.DisableOCSPChecks)
+}
+
+func TestSnowflakeExplicitDisableOCSPChecksIsLeftAlone(t *testing.T) {
+	parsed := parseSnowflakeDSN(t, sfTestConfig("xy12345", map[string]*string{"disableOCSPChecks": sfStr("true")}), nil)
+	require.True(t, parsed.DisableOCSPChecks)
+}
+
+// The destination settings are shared by every reconnect, so removing legacy keys must not touch them.
+func TestSnowflakeLegacyParametersAreKeptInTheDestinationSettings(t *testing.T) {
+	config := sfTestConfig("xy12345", map[string]*string{"insecureMode": sfStr("true"), "disableTelemetry": sfStr("true")})
+	_ = mustDriverConfig(t, config, nil)
+	_ = mustDriverConfig(t, config, nil)
+	require.Len(t, config.Parameters, 2)
+	require.True(t, mustDriverConfig(t, config, nil).DisableOCSPChecks, "a reconnect still gets it")
 }
