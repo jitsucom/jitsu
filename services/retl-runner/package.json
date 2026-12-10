@@ -2,7 +2,7 @@
   "name": "@jitsu-internal/retl-runner",
   "version": "0.0.0",
   "private": true,
-  "engines": { "node": ">=22.13.0" },
+  "engines": { "node": ">=26" },
   "scripts": { "typecheck": "tsc --noEmit", "test": "vitest run", "build": "node build.mjs", "start": "node dist/main.cjs" },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1029.0",
@@ -16,7 +16,7 @@
   "devDependencies": {
     "@jitsu/common-config": "workspace:*",
     "@prisma/client": "^6.5.0",
-    "@types/node": "^22.15.0",
+    "@types/node": "catalog:node26",
     "@types/pg": "^8.16.0",
     "prisma": "^6.5.0",
     "testcontainers": "^11.14.0",

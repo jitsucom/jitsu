@@ -31,26 +31,37 @@ catalog:
   "@eslint/js": ^9.39.2
   tailwindcss: ^3.4.14
 
+catalogs:
+  node26:
+    "@types/node": ^26.6.11
+
 onlyBuiltDependencies:
   - "@confluentinc/kafka-javascript"
+  - "@mongodb-js/zstd"
   - "@firebase/util"
   - "@prisma/client"
   - "@prisma/engines"
   - core-js
   - core-js-pure
-  - cpu-features
   - esbuild
   - prisma
   - protobufjs
   - sharp
-  - ssh2
   - turbo
   - zstd-napi
+
+ignoredBuiltDependencies:
+  - ssh2 # Use ssh2’s supported JS crypto fallback on Node 26.
 
 # Dependency security floors (Dependabot / security-fix.yml maintain these).
 # Moved here from package.json's `pnpm.overrides`: pnpm >=10.22 no longer reads
 # that field and silently ignores it.
 overrides:
+  # Kafka falls back to compiling its addon when a platform prebuild is unavailable.
+  "@confluentinc/kafka-javascript>nan": "^2.30.0"
+  # Testcontainers uses ssh2 through Docker. Its optional accelerators are source-only.
+  "ssh2>cpu-features": "-"
+  "ssh2@<1.17.0": "^1.17.0"
   "esbuild@<0.28.1": "^0.28.1"
   "@octokit/request-error@<5.1.1": "^5.1.1"
   "@octokit/plugin-paginate-rest@<9.2.2": "^9.2.2"

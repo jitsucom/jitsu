@@ -1,6 +1,6 @@
-FROM node:24-bookworm-slim
+FROM node:26-bookworm-slim
 
-# Install Node.js 24 manually from NodeSource + all runtime dependencies
+# Install build tools and runtime dependencies
 # This includes everything needed for building AND running the final images
 RUN apt-get update && \
     apt-get install -y ca-certificates gnupg git curl telnet python3 g++ make jq nano cron bash netcat-traditional procps unzip && \

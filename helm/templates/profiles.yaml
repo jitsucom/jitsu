@@ -20,7 +20,7 @@ spec:
     spec:
       containers:
         - name: profiles
-          image: node:24-bookworm
+          image: node:26-bookworm
           workingDir: /cache/workspace/services/rotor
           command: ["npx", "tsx", "--no-node-snapshot", "--max-old-space-size=2048", "src/index.ts"]
           ports:
@@ -49,6 +49,7 @@ spec:
           volumeMounts:
             - name: node-cache
               mountPath: /cache
+              subPath: node26
           livenessProbe:
             httpGet:
               path: /health

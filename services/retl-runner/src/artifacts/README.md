@@ -1,7 +1,7 @@
 # Object-backed Reverse ETL persistence — JITSU-227
 
 The sole persistence backend, replacing network-database row storage. Node >=22.13 is required
-(`node:sqlite`; the runner image should use Node 24). No sidecar or MongoDB service.
+(`node:sqlite`; the runner image should use Node 26). No sidecar or MongoDB service.
 Existing destination interfaces and syncctl recovery scheduling are unchanged.
 
 ## Storage contract

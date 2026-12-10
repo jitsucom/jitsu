@@ -33,7 +33,7 @@ spec:
       restartPolicy: OnFailure
       containers:
         - name: db-push
-          image: node:24-bookworm
+          image: node:26-bookworm
           workingDir: /cache/workspace/webapps/console
           command:
             - sh
@@ -71,6 +71,7 @@ spec:
           volumeMounts:
             - name: node-cache
               mountPath: /cache
+              subPath: node26
       volumes:
         - name: node-cache
           persistentVolumeClaim:

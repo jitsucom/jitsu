@@ -26,7 +26,8 @@ export function createPriorityConsumer(
 ): PriorityConsumer {
   const pbLongId = `${profileBuilder.workspaceId}-${profileBuilder.id}-v${profileBuilder.version}`;
   const log = getLog(`pb-${pbLongId}`);
-  let consumers: KafkaJS.Consumer[] = [];
+  const consumers: KafkaJS.Consumer[] = [];
+  let closed = false;
   const rateLimitWindows: Record<ProfileId, RateLimitWindow> = {};
   const queue = new PQueue({ concurrency });
 
@@ -77,7 +78,7 @@ export function createPriorityConsumer(
 
   return {
     async start(): Promise<void> {
-      for (let i = 0; i < priorityLevels; i++) {
+      for (let i = 0; i < priorityLevels && !closed; i++) {
         const sizeCap = concurrency * (1 - i / 10);
         const topic = topicName(profileBuilder.id, i);
         kafkaAdmin.createTopic(
@@ -110,8 +111,20 @@ export function createPriorityConsumer(
           "group.id": "profile-builder-" + profileBuilder.id,
         });
 
-        await consumer.connect();
-        await consumer.subscribe({ topics: [topic] });
+        // close() must also disconnect clients that are still retrying their initial connection.
+        consumers.push(consumer);
+        try {
+          await consumer.connect();
+          if (closed) {
+            await consumer.disconnect();
+            return;
+          }
+          await consumer.subscribe({ topics: [topic] });
+        } catch (e) {
+          if (closed) return;
+          throw e;
+        }
+        if (closed) return;
 
         consumer.run({
           eachMessage: async ({ message }) => {
@@ -133,16 +146,13 @@ export function createPriorityConsumer(
               });
           },
         });
-
-        consumers.push(consumer);
       }
     },
 
     async close(): Promise<void> {
+      closed = true;
       log.atInfo().log("Closing consumers...");
-      for (const consumer of consumers) {
-        await consumer.disconnect();
-      }
+      await Promise.all(consumers.map(consumer => consumer.disconnect()));
       log.atInfo().log("Closing priority queue...");
       await closeQueue();
       log.atInfo().log("Consumers closed");

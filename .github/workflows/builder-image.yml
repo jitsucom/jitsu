@@ -4,7 +4,7 @@
 #
 # WHY WE NEED THIS:
 # The jitsu-builder image contains all dependencies needed for CI builds and tests:
-# - Node.js 24 (our runtime)
+# - Node.js 26 (our runtime)
 # - pnpm 10 (our package manager)
 # - Pre-fetched pnpm dependencies in /root/.local/share/pnpm/store (standard location)
 # - Playwright with pre-installed browser binaries (for E2E tests)
@@ -15,7 +15,7 @@
 # HOW IT'S USED:
 # - The lint.yml workflow uses this image as a container for running builds, tests, and linting
 # - Workflow triggers: automatically on changes to builder.Dockerfile on newjitsu branch, or manually via workflow_dispatch
-# - Publishes to: <owner>/jitsu-builder:latest
+# - Publishes to: <owner>/jitsu-builder:node26
 # - Uses GitHub Actions cache backend (type=gha) for fast layer caching (up to 10GB per repo)
 #
 name: 👷🏼‍Builder Image
@@ -66,5 +66,5 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ${{ github.repository_owner }}/jitsu-builder:latest
+            ${{ github.repository_owner }}/jitsu-builder:node26
             ${{ github.repository_owner }}/jitsu-builder:${{ steps.short-sha.outputs.sha }}

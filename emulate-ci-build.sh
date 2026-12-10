@@ -97,11 +97,11 @@ if [ "$SKIP_LINT" == "false" ] || [ "$BUILD_BUILDER" == "true" ]; then
         if [ "$NO_CACHE" == "true" ]; then
             BUILDER_CACHE_FLAG="--no-cache"
         fi
-        docker build --progress=plain ${BUILDER_CACHE_FLAG} -f builder.Dockerfile -t jitsucom/jitsu-builder:latest .
+        docker build --progress=plain ${BUILDER_CACHE_FLAG} -f builder.Dockerfile -t jitsucom/jitsu-builder:node26 .
         log_success "Builder image built successfully"
     else
         log_info "Pulling builder image from GitHub Container Registry..."
-        docker pull jitsucom/jitsu-builder:latest
+        docker pull jitsucom/jitsu-builder:node26
         log_success "Builder image pulled successfully"
     fi
 fi
@@ -119,7 +119,7 @@ if [ "$SKIP_LINT" == "false" ]; then
 
     # Start builder container
     log_info "Starting builder container..."
-    docker run -d --name builder-ci -v "$(pwd)":/workspace -w /workspace -e CI=true jitsucom/jitsu-builder:latest tail -f /dev/null
+    docker run -d --name builder-ci -v "$(pwd)":/workspace -w /workspace -e CI=true jitsucom/jitsu-builder:node26 tail -f /dev/null
     log_success "Builder container started"
 
     # Fetch dependencies from store

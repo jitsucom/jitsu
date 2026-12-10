@@ -22,7 +22,7 @@ spec:
     spec:
       containers:
         - name: console
-          image: node:24-bookworm
+          image: node:26-bookworm
           workingDir: /cache/workspace/webapps/console
           command:
             - sh
@@ -97,6 +97,7 @@ spec:
               readOnly: true
             - name: node-cache
               mountPath: /cache
+              subPath: node26
             - name: maintenance
               mountPath: /etc/jitsu/maintenance
               readOnly: true

@@ -474,7 +474,7 @@ services:
       jitsu-dev-network:
         aliases:
           - console
-    image: jitsucom/jitsu-builder:latest
+    image: jitsucom/jitsu-builder:node26
     command: sh -c "CI=true pnpm install --store-dir /pnpm-store && pnpm codegen && pnpm console:dev"
     working_dir: /app
     restart: "no"
@@ -505,7 +505,7 @@ services:
       jitsu-dev-network:
         aliases:
           - rotor
-    image: jitsucom/jitsu-builder:latest
+    image: jitsucom/jitsu-builder:node26
     command: sh -c "CI=true pnpm install --store-dir /pnpm-store && pnpm rotor:dev"
     working_dir: /app
     restart: "no"

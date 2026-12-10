@@ -101,6 +101,9 @@ describe("FETCH_FORBID_LOCAL connect-time guard under Deno", () => {
       const guarded = await loadMakeFetch({ whitelist: "localhost" });
       const res = await guarded(`http://localhost:${port}/guarded`);
       expect(await res.text()).toBe("SECRET");
+      const reader = (res as Response & { textStream(): ReadableStream<string> }).textStream().getReader();
+      expect(await reader.read()).toEqual({ done: false, value: "SECRET" });
+      expect((await reader.read()).done).toBe(true);
       expect(hits).toEqual(["/guarded"]);
       expect(native).not.toHaveBeenCalled();
 

@@ -47,7 +47,7 @@ Data ingestion engine for streaming events to warehouses.
 
 ## Tooling
 
-- **Node.js:** pnpm ≥10 (workspace manager), Turbo (build orchestration), Node.js ≥22
+- **Node.js:** pnpm ≥10 (workspace manager), Turbo (build orchestration), Node.js ≥26
 - **Go:** Go 1.26 with Go workspaces (`go.work` at repo root)
 - **Frontend:** Next.js, React 18, TypeScript, Tailwind CSS
 - **Testing:** Jest (unit), Playwright (E2E), Go's built-in `testing`

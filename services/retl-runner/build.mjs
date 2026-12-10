@@ -5,7 +5,7 @@ await build({
   outfile: "dist/main.cjs",
   bundle: true,
   platform: "node",
-  target: "node22",
+  target: "node26",
   format: "cjs",
   external: ["pg-native"],
 });
