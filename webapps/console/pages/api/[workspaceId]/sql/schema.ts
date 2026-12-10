@@ -32,18 +32,23 @@ export default createRoute()
     );
 
     const cred = ClickhouseCredentials.parse(destination.config);
-    const clickhouse = getClickhouseClient(workspaceId, cred);
+    const clickhouse = getClickhouseClient(workspaceId, cred, destination.config);
     const response: SQLSchemaType = {};
-    const resultSet = await clickhouse.query({
-      query: `select table_name, column_name, data_type
+    let result: unknown;
+    try {
+      const resultSet = await clickhouse.query({
+        query: `select table_name, column_name, data_type
               from information_schema.columns
               where table_catalog = currentDatabase()
               order by table_name, ordinal_position`,
-      clickhouse_settings: {
-        wait_end_of_query: 1,
-      },
-    });
-    const result = await resultSet.json();
+        clickhouse_settings: {
+          wait_end_of_query: 1,
+        },
+      });
+      result = await resultSet.json();
+    } finally {
+      await clickhouse.close().catch(() => {});
+    }
     let currentTable = null;
     let currentTableColumns: z.infer<typeof columnType>[] = [];
     (result as any).data.forEach(row => {

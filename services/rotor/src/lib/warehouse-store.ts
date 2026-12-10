@@ -4,7 +4,14 @@
 import { createClient } from "@clickhouse/client-web";
 import { getLog, getSingleton, newError, parseNumber, Singleton } from "juava";
 import { Parser } from "node-sql-parser";
-import { EnrichedConnectionConfig, EntityStore, StoreMetrics } from "@jitsu/core-functions-lib";
+import {
+  createGuardedFetch,
+  EnrichedConnectionConfig,
+  EntityStore,
+  localGuardFromEnv,
+  parseHostPort,
+  StoreMetrics,
+} from "@jitsu/core-functions-lib";
 import { getServerEnv } from "../serverEnv";
 const parser = new Parser();
 
@@ -139,28 +146,28 @@ const getClickhouseWarehouse = (
   };
 };
 
-const getClickhouseClient = (cred: any) => {
-  let [host, port] = cred.hosts[0].split(":");
-  let scheme: "http" | "https";
-  switch (cred.protocol) {
-    case "http":
-      scheme = "http";
-      port = port || "8123";
-      break;
-    case "https":
-      scheme = "https";
-      port = port || "8443";
-      break;
-    default:
-      scheme = "https";
-      port = port || "8443";
-  }
-  const url = `${scheme}://${host}:${port}/`;
-  log.atDebug().log(`Connecting to ${url} with ${cred.username}`);
-  return createClient({
-    url: url,
+// With FETCH_FORBID_LOCAL the host of a customer's ClickHouse is held to the same rule as a function's fetch: it must
+// be public or in FETCH_LOCAL_WHITELIST. The check is made when the connection is opened (see createGuardedAgent).
+const localGuard = localGuardFromEnv();
+const guardedFetch = localGuard ? createGuardedFetch(localGuard) : undefined;
+
+export const clickhouseClientOptions = (cred: any, fetchImpl: unknown = guardedFetch) => {
+  // host[:port] only: a path, query, fragment or userinfo in the setting must not become part of the URL
+  const { host, port } = parseHostPort(String(cred.hosts?.[0] ?? ""));
+  const scheme = cred.protocol === "http" ? "http" : "https";
+  return {
+    url: `${scheme}://${host}:${port ?? (scheme === "http" ? 8123 : 8443)}/`,
     database: cred.database,
     username: cred.username,
     password: cred.password,
-  });
+    // A provisioned warehouse is one Jitsu created: its host is set by the server (the API refuses the flag on
+    // create and update), so it is not subject to the guard for customer-chosen hosts.
+    ...(fetchImpl && cred.provisioned !== true ? { fetch: fetchImpl as typeof fetch } : {}),
+  };
+};
+
+const getClickhouseClient = (cred: any) => {
+  const options = clickhouseClientOptions(cred);
+  log.atDebug().log(`Connecting to ${options.url} with ${cred.username}`);
+  return createClient(options);
 };

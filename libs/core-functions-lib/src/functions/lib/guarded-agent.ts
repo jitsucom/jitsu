@@ -34,21 +34,31 @@ export interface GuardedAgentOptions {
 const KEEP_ALIVE_TIMEOUT_MS = 60_000;
 const KEEP_ALIVE_MAX_TIMEOUT_MS = 600_000;
 
+/** Error raised when a connection to a non-public address is refused; see isBlockedAddressError. */
+export function blockedAddressError(): Error {
+  return Object.assign(new Error("blocked address"), { code: "EBLOCKED" });
+}
+
+/** True for an IP-literal host that the guard refuses. Hostnames are checked when they are resolved (guarded lookup). */
+export function isBlockedLiteralHost(host: string, options: GuardedAgentOptions = {}): boolean {
+  const normalized = normalizeHostname(host);
+  const allowed = (options.allowedHosts ?? []).map(normalizeHostname);
+  return !!net.isIP(normalized) && !allowed.includes(normalized) && (options.isBlocked ?? isBlockedAddress)(normalized);
+}
+
 /**
- * undici Agent that refuses to connect to non-public addresses. The check runs when a connection is opened, on the
- * address that is actually used, so it covers what a resolve-then-fetch pre-check cannot: a DNS answer that changes
- * between the check and the connection (rebinding), and every hop of a redirect chain. IP-literal hosts never reach
- * `lookup`, so they are checked in the connector.
+ * Replacement for dns.lookup that fails with EBLOCKED when the name resolves to a non-public address. It is given to
+ * whatever opens the socket (undici connector, net.connect, http.Agent), so the check runs on the answer that the
+ * connection actually uses. IP-literal hosts never reach a lookup: check those with isBlockedLiteralHost.
  */
-export function createGuardedAgent(options: GuardedAgentOptions = {}): Agent {
+export function createGuardedLookup(options: GuardedAgentOptions = {}) {
   const allowed = new Set((options.allowedHosts ?? []).map(normalizeHostname));
   const resolve =
     options.resolve ??
     (async (hostname: string) => (await dns.promises.lookup(hostname, { all: true, verbatim: true })) as Resolved[]);
   const isBlocked = options.isBlocked ?? isBlockedAddress;
-  const blocked = () => Object.assign(new Error("blocked address"), { code: "EBLOCKED" });
 
-  const lookup = (hostname: string, lookupOptions: dns.LookupOptions, callback: (...args: any[]) => void) => {
+  return (hostname: string, lookupOptions: dns.LookupOptions, callback: (...args: any[]) => void) => {
     resolve(hostname).then(
       addresses => {
         let list = addresses;
@@ -60,7 +70,7 @@ export function createGuardedAgent(options: GuardedAgentOptions = {}): Agent {
         }
         // One non-public answer blocks the host: a name that resolves to both is not a safe destination
         if (!allowed.has(normalizeHostname(hostname)) && addresses.some(a => isBlocked(a.address))) {
-          return callback(blocked());
+          return callback(blockedAddressError());
         }
         if (lookupOptions?.all) {
           callback(null, list);
@@ -71,15 +81,22 @@ export function createGuardedAgent(options: GuardedAgentOptions = {}): Agent {
       error => callback(error)
     );
   };
+}
 
-  const connector = buildConnector({ lookup: lookup as any });
+/**
+ * undici Agent that refuses to connect to non-public addresses. The check runs when a connection is opened, on the
+ * address that is actually used, so it covers what a resolve-then-fetch pre-check cannot: a DNS answer that changes
+ * between the check and the connection (rebinding), and every hop of a redirect chain. IP-literal hosts never reach
+ * `lookup`, so they are checked in the connector.
+ */
+export function createGuardedAgent(options: GuardedAgentOptions = {}): Agent {
+  const connector = buildConnector({ lookup: createGuardedLookup(options) as any });
   return new Agent({
     keepAliveTimeout: KEEP_ALIVE_TIMEOUT_MS,
     keepAliveMaxTimeout: KEEP_ALIVE_MAX_TIMEOUT_MS,
     connect: (connectOptions, callback) => {
-      const host = normalizeHostname(connectOptions.hostname);
-      if (net.isIP(host) && !allowed.has(host) && isBlocked(host)) {
-        callback(blocked(), null);
+      if (isBlockedLiteralHost(connectOptions.hostname, options)) {
+        callback(blockedAddressError(), null);
         return;
       }
       return connector(connectOptions, callback);

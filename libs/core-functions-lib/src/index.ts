@@ -24,6 +24,14 @@ export {
   isForbidLocalEnabled,
   parseLocalWhitelist,
 } from "./functions/lib/guarded-fetch";
+export { isBlockedLiteralHost } from "./functions/lib/guarded-agent";
+export type { GuardedAgentOptions } from "./functions/lib/guarded-agent";
+export {
+  createGuardedHttpAgent,
+  createGuardedSocket,
+  localGuardFromEnv,
+  parseHostPort,
+} from "./functions/lib/guarded-socket";
 
 export type {
   MetricsMeta,
