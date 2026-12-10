@@ -24,7 +24,7 @@ import (
 	"github.com/jitsucom/bulker/jitsubase/types"
 	"github.com/jitsucom/bulker/jitsubase/utils"
 
-	sf "github.com/snowflakedb/gosnowflake"
+	sf "github.com/snowflakedb/gosnowflake/v2"
 )
 
 func init() {
@@ -177,6 +177,9 @@ func NewSnowflake(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 			Database:  config.Db,
 			Warehouse: config.Warehouse,
 			Params:    config.Parameters,
+			// gosnowflake v2.3.0+ leaves OCSP certificate revocation checking off unless asked.
+			// v1 ran it in fail-open mode by default, so keep that behaviour explicitly.
+			OCSPFailOpen: sf.OCSPFailOpenTrue,
 		}
 		if config.AuthenticationMethod == "key-pair" {
 			cfg.Authenticator = sf.AuthTypeJwt
