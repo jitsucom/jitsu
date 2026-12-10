@@ -196,8 +196,13 @@ func snowflakeDriverConfig(config *SnowflakeConfig, rsaKey *rsa.PrivateKey) (*sf
 	//
 	// An account that already carries its region ("xy12345.eu-west-1") must not get it a second time:
 	// v2's DSN() rejects any non-empty Region next to a region-qualified account, even a matching one.
-	// A matching parameter is therefore dropped (the account already selects that host, as on v1), while
-	// a different one is kept so v2 reports the conflict. On v1 that case built an unusable host name.
+	// A matching parameter is therefore dropped (the account already selects that host, as on v1).
+	//
+	// Known, deliberate difference: a DIFFERENT region next to a region-qualified account is not
+	// replicated. v1 appended it to the host (account xy12345.eu-central-1 with region "privatelink" gave
+	// xy12345.eu-central-1.privatelink.snowflakecomputing.com), while v2 reports "two regions specified".
+	// No production destination uses the region parameter, and the documented way to reach that host,
+	// account=xy12345.eu-central-1.privatelink, works unchanged.
 	if v, ok := params["region"]; ok {
 		delete(params, "region")
 		if v != nil {

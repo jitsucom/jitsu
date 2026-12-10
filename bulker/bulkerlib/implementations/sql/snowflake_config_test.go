@@ -55,6 +55,14 @@ func TestSnowflakeWithoutRegionUsesTheDefaultHost(t *testing.T) {
 	require.Equal(t, "myorg-myaccount.snowflakecomputing.com", parsed.Host, "a blank region is ignored")
 }
 
+// The documented way to reach a PrivateLink host is to put the suffix in the account itself.
+func TestSnowflakePrivateLinkSuffixInTheAccountWorks(t *testing.T) {
+	parsed := parseSnowflakeDSN(t, sfTestConfig("xy12345.eu-central-1.privatelink", nil), nil)
+	require.Equal(t, "xy12345.eu-central-1.privatelink.snowflakecomputing.com", parsed.Host)
+	parsed = parseSnowflakeDSN(t, sfTestConfig("myorg-myaccount.privatelink", nil), nil)
+	require.Equal(t, "myorg-myaccount.privatelink.snowflakecomputing.com", parsed.Host)
+}
+
 func TestSnowflakeAccountThatAlreadyHasARegionIsUnchanged(t *testing.T) {
 	parsed := parseSnowflakeDSN(t, sfTestConfig("xy12345.us-east-1.aws", nil), nil)
 	require.Equal(t, "xy12345.us-east-1.aws.snowflakecomputing.com", parsed.Host)
@@ -139,8 +147,11 @@ func TestSnowflakeRegionQualifiedAccountWithMatchingRegionParameterStillWorks(t 
 	}
 }
 
-// On v1 a region that disagrees with the account's own produced an unusable host name. It is kept as a
-// conflict so v2 reports it instead of silently picking one.
+// Known, deliberate difference from v1. v1 appended a region that disagrees with the account's own to the
+// host, which is how some destinations added a suffix such as "privatelink" (account xy12345.eu-central-1
+// with region "privatelink" gave xy12345.eu-central-1.privatelink.snowflakecomputing.com). That is not
+// replicated: no production destination uses the region parameter, and the documented form,
+// account=xy12345.eu-central-1.privatelink, works. The conflict is reported by v2 instead of guessed.
 func TestSnowflakeRegionQualifiedAccountWithDifferentRegionParameterIsReported(t *testing.T) {
 	_, err := sf.DSN(mustDriverConfig(t, sfTestConfig("xy12345.us-east-1.aws", map[string]*string{"region": sfStr("eu-west-1")}), nil))
 	require.Error(t, err)
