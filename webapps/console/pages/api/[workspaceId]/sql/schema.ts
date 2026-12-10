@@ -5,6 +5,7 @@ import { requireDefined } from "juava";
 import { ClickhouseCredentials } from "../../../../lib/schema/destinations";
 import { columnType, getClickhouseClient } from "./query";
 import { db } from "../../../../lib/server/db";
+import { isBlockedAddressError } from "@jitsu/core-functions-lib";
 
 const log = getServerLog("sql-schema");
 
@@ -46,6 +47,8 @@ export default createRoute()
         },
       });
       result = await resultSet.json();
+    } catch (e) {
+      throw isBlockedAddressError(e) ? new Error("ClickHouse host is not a public address") : e;
     } finally {
       await clickhouse.close().catch(() => {});
     }

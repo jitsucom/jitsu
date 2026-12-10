@@ -59,10 +59,11 @@ export function createGuardedSocket(options: GuardedAgentOptions = {}): net.Sock
 }
 
 /**
- * node:http(s) Agent whose connections resolve through the guarded lookup, for clients built on node:http (the
- * ClickHouse node client's `http_agent`). node:http does not follow redirects, so the one host the client is given
- * is the one that is connected to; an IP-literal host skips the lookup and has to be checked by the caller with
- * isBlockedLiteralHost before the client is created.
+ * node:http(s) Agent whose connections are held to the guard, for clients built on node:http (the ClickHouse node
+ * client's `http_agent`). A hostname resolves through the guarded lookup; an IP literal never reaches a lookup, so it
+ * is checked when the connection is created, on the host the request really uses: the URL parser has already turned
+ * forms like `2130706433` or `127.1` into the address they mean. node:http does not follow redirects, so the one host
+ * the client is given is the one that is connected to.
  */
 export function createGuardedHttpAgent(
   secure: boolean,
@@ -70,5 +71,16 @@ export function createGuardedHttpAgent(
   agentOptions: http.AgentOptions = {}
 ): http.Agent | https.Agent {
   const all = { keepAlive: true, ...agentOptions, lookup: createGuardedLookup(options) as net.LookupFunction };
-  return secure ? new https.Agent(all) : new http.Agent(all);
+  const agent: any = secure ? new https.Agent(all) : new http.Agent(all);
+  const createConnection = agent.createConnection.bind(agent);
+  agent.createConnection = (connectOptions: any, callback: any) => {
+    const host = connectOptions?.host ?? connectOptions?.hostname;
+    if (typeof host !== "string" || connectOptions?.socketPath || isBlockedLiteralHost(host, options)) {
+      const socket = new net.Socket();
+      process.nextTick(() => socket.destroy(blockedAddressError()));
+      return socket;
+    }
+    return createConnection(connectOptions, callback);
+  };
+  return agent;
 }

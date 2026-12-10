@@ -152,6 +152,25 @@ describe("createGuardedHttpAgent", () => {
     agent.destroy();
   });
 
+  // The URL parser turns every one of these into 127.0.0.1, which never reaches a lookup
+  it.each(["127.0.0.1", "2130706433", "127.1", "0x7f000001", "0177.0.0.1", "[::ffff:127.0.0.1]"])(
+    "refuses the non-public address %s",
+    async host => {
+      const server = await listenHttp();
+      const agent = createGuardedHttpAgent(false, {});
+      expect(await get(`http://${host}:${server.port}/`, agent)).toBe("EBLOCKED");
+      expect(server.hit()).toBe(false);
+      agent.destroy();
+    }
+  );
+
+  it("connects to a whitelisted address", async () => {
+    const server = await listenHttp();
+    const agent = createGuardedHttpAgent(false, { allowedHosts: ["127.0.0.1"] });
+    expect(await get(`http://127.0.0.1:${server.port}/`, agent)).toBe("secret");
+    agent.destroy();
+  });
+
   it("connects to a whitelisted host", async () => {
     const server = await listenHttp();
     const agent = createGuardedHttpAgent(false, {

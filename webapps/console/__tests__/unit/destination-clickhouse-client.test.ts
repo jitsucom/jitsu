@@ -45,6 +45,13 @@ describe("clickhouseClientOptions", () => {
     expect(() => options(cred({ hosts: ["169.254.169.254"] }), { guard })).toThrow("not a public address");
   });
 
+  it.each(["2130706433", "127.1", "0x7f000001", "0177.0.0.1"])(
+    "refuses %s, which a URL reads as a loopback address",
+    host => {
+      expect(() => options(cred({ hosts: [host] }), { guard })).toThrow("not a public address");
+    }
+  );
+
   it("lets a whitelisted literal and a provisioned warehouse through", () => {
     expect(options(cred({ hosts: ["10.0.0.1"] }), { guard: { allowedHosts: ["10.0.0.1"] } }).http_agent).toBeDefined();
     expect(options(cred({ hosts: ["10.0.0.1"] }), { guard, provisioned: true }).http_agent).toBeUndefined();

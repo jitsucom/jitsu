@@ -17,13 +17,15 @@ export function clickhouseClientOptions(
 ) {
   const { host, port } = parseHostPort(cred.hosts[0] ?? "");
   const guard = opts.provisioned === true ? undefined : opts.guard;
-  if (guard && isBlockedLiteralHost(host, guard)) {
+  const url = `https://${host}:${
+    cred.protocol === "http" ? port ?? 8123 : cred.protocol === "https" ? port ?? 8443 : 8443
+  }/`;
+  // Checked on the host as the client will parse it: a URL turns `2130706433` or `127.1` into 127.0.0.1
+  if (guard && isBlockedLiteralHost(new URL(url).hostname, guard)) {
     throw new Error(`ClickHouse host ${host} is not a public address`);
   }
   return {
-    url: `https://${host}:${
-      cred.protocol === "http" ? port ?? 8123 : cred.protocol === "https" ? port ?? 8443 : 8443
-    }/`,
+    url,
     database: cred.database,
     username: cred.username,
     password: cred.password,
