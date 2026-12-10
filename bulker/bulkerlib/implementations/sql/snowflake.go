@@ -140,6 +140,57 @@ func (s *Snowflake) Type() string {
 	return SnowflakeBulkerTypeId
 }
 
+// snowflakeDriverConfig builds the gosnowflake config for one destination.
+//
+// It works on a copy of config.Parameters: the same SnowflakeConfig is reused on every reconnect,
+// so the keys rewritten below must not be removed from the shared map.
+func snowflakeDriverConfig(config *SnowflakeConfig, rsaKey *rsa.PrivateKey) *sf.Config {
+	params := make(map[string]*string, len(config.Parameters)+1)
+	for k, v := range config.Parameters {
+		params[k] = v
+	}
+	cfg := &sf.Config{
+		Account:   config.Account,
+		User:      config.Username,
+		Password:  config.Password,
+		Port:      config.Port,
+		Schema:    config.Schema,
+		Database:  config.Db,
+		Warehouse: config.Warehouse,
+		Params:    params,
+		// gosnowflake v2.3.0+ leaves OCSP certificate revocation checking off unless asked.
+		// v1 ran it in fail-open mode by default, so keep that behaviour explicitly.
+		OCSPFailOpen: sf.OCSPFailOpenTrue,
+	}
+	// v1 read the "region" connection parameter and put it into the host name. v2's DSN() writes the
+	// default host into the connection string itself, which v2 then treats as an explicit host and
+	// no longer rewrites, so the region has to be set on the config instead.
+	if v, ok := params["region"]; ok {
+		delete(params, "region")
+		if v != nil && strings.TrimSpace(*v) != "" {
+			cfg.Region = strings.TrimSpace(*v)
+		}
+	}
+	// v1 had a "disableTelemetry" connection parameter. v2 dropped it; its replacement is the
+	// CLIENT_TELEMETRY_ENABLED session parameter. A value that does not parse as a bool is left
+	// alone, so it still fails loudly as it did on v1.
+	if v, ok := params["disableTelemetry"]; ok && v != nil {
+		if disabled, err := strconv.ParseBool(*v); err == nil {
+			delete(params, "disableTelemetry")
+			if disabled {
+				off := "false"
+				utils.MapPutIfAbsent(params, "CLIENT_TELEMETRY_ENABLED", &off)
+			}
+		}
+	}
+	if config.AuthenticationMethod == "key-pair" {
+		cfg.Authenticator = sf.AuthTypeJwt
+		cfg.PrivateKey = rsaKey
+		cfg.Password = ""
+	}
+	return cfg
+}
+
 // NewSnowflake returns configured Snowflake adapter instance
 func NewSnowflake(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 	config := &SnowflakeConfig{}
@@ -168,26 +219,7 @@ func NewSnowflake(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 		}
 	}
 	dbConnectFunction := func(ctx context.Context, config *SnowflakeConfig) (*sql.DB, error) {
-		cfg := &sf.Config{
-			Account:   config.Account,
-			User:      config.Username,
-			Password:  config.Password,
-			Port:      config.Port,
-			Schema:    config.Schema,
-			Database:  config.Db,
-			Warehouse: config.Warehouse,
-			Params:    config.Parameters,
-			// gosnowflake v2.3.0+ leaves OCSP certificate revocation checking off unless asked.
-			// v1 ran it in fail-open mode by default, so keep that behaviour explicitly.
-			OCSPFailOpen: sf.OCSPFailOpenTrue,
-		}
-		if config.AuthenticationMethod == "key-pair" {
-			cfg.Authenticator = sf.AuthTypeJwt
-			cfg.PrivateKey = rsaKey
-			cfg.Password = ""
-		}
-
-		connectionString, err := sf.DSN(cfg)
+		connectionString, err := sf.DSN(snowflakeDriverConfig(config, rsaKey))
 		if err != nil {
 			return nil, err
 		}
