@@ -3,6 +3,7 @@ package sql
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"strings"
 	"testing"
 
 	sf "github.com/snowflakedb/gosnowflake/v2"
@@ -112,4 +113,39 @@ func TestSnowflakeKeyPairUsesJWTAndNoPassword(t *testing.T) {
 	require.Same(t, key, cfg.PrivateKey)
 	// and the password method keeps the password
 	require.Equal(t, "pw", snowflakeDriverConfig(sfTestConfig("xy12345", nil), nil).Password)
+}
+
+// A region-qualified account plus a matching "region" parameter worked on v1. v2's DSN() rejects any
+// non-empty Config.Region next to such an account, even a matching one, so the parameter must be dropped.
+func TestSnowflakeRegionQualifiedAccountWithMatchingRegionParameterStillWorks(t *testing.T) {
+	for _, tc := range []struct{ account, region, host string }{
+		{"xy12345.eu-west-1", "eu-west-1", "xy12345.eu-west-1.snowflakecomputing.com"},
+		{"xy12345.eu-west-1", " EU-WEST-1 ", "xy12345.eu-west-1.snowflakecomputing.com"},
+		{"xy12345.us-east-1.aws", "us-east-1.aws", "xy12345.us-east-1.aws.snowflakecomputing.com"},
+	} {
+		parsed := parseSnowflakeDSN(t, sfTestConfig(tc.account, map[string]*string{"region": sfStr(tc.region)}), nil)
+		require.Equal(t, tc.host, parsed.Host, "account=%q region=%q", tc.account, tc.region)
+	}
+}
+
+// On v1 a region that disagrees with the account's own produced an unusable host name. It is kept as a
+// conflict so v2 reports it instead of silently picking one.
+func TestSnowflakeRegionQualifiedAccountWithDifferentRegionParameterIsReported(t *testing.T) {
+	_, err := sf.DSN(snowflakeDriverConfig(sfTestConfig("xy12345.us-east-1.aws", map[string]*string{"region": sfStr("eu-west-1")}), nil))
+	require.Error(t, err)
+}
+
+// gosnowflake upper-cases session parameter names while building the login request from a map, so two
+// spellings of the same name would make the value that is sent random.
+func TestSnowflakeExplicitTelemetryParameterInAnyCaseIsNeverDuplicated(t *testing.T) {
+	for _, name := range []string{"client_telemetry_enabled", "Client_Telemetry_Enabled", "CLIENT_TELEMETRY_ENABLED"} {
+		cfg := snowflakeDriverConfig(sfTestConfig("xy12345", map[string]*string{"disableTelemetry": sfStr("true"), name: sfStr("true")}), nil)
+		var found []string
+		for k, v := range cfg.Params {
+			if k == "disableTelemetry" || (len(k) == len("CLIENT_TELEMETRY_ENABLED") && strings.EqualFold(k, "CLIENT_TELEMETRY_ENABLED")) {
+				found = append(found, k+"="+*v)
+			}
+		}
+		require.Equal(t, []string{name + "=true"}, found, "only the explicit setting may remain")
+	}
 }

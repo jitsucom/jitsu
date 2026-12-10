@@ -140,6 +140,15 @@ func (s *Snowflake) Type() string {
 	return SnowflakeBulkerTypeId
 }
 
+func hasParamIgnoreCase(params map[string]*string, name string) bool {
+	for k := range params {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
 // snowflakeDriverConfig builds the gosnowflake config for one destination.
 //
 // It works on a copy of config.Parameters: the same SnowflakeConfig is reused on every reconnect,
@@ -165,10 +174,19 @@ func snowflakeDriverConfig(config *SnowflakeConfig, rsaKey *rsa.PrivateKey) *sf.
 	// v1 read the "region" connection parameter and put it into the host name. v2's DSN() writes the
 	// default host into the connection string itself, which v2 then treats as an explicit host and
 	// no longer rewrites, so the region has to be set on the config instead.
+	//
+	// An account that already carries its region ("xy12345.eu-west-1") must not get it a second time:
+	// v2's DSN() rejects any non-empty Region next to a region-qualified account, even a matching one.
+	// A matching parameter is therefore dropped (the account already selects that host, as on v1), while
+	// a different one is kept so v2 reports the conflict. On v1 that case built an unusable host name.
 	if v, ok := params["region"]; ok {
 		delete(params, "region")
-		if v != nil && strings.TrimSpace(*v) != "" {
-			cfg.Region = strings.TrimSpace(*v)
+		if v != nil {
+			region := strings.TrimSpace(*v)
+			_, accountRegion, qualified := strings.Cut(strings.TrimSpace(config.Account), ".")
+			if region != "" && !(qualified && strings.EqualFold(region, accountRegion)) {
+				cfg.Region = region
+			}
 		}
 	}
 	// v1 had a "disableTelemetry" connection parameter. v2 dropped it; its replacement is the
@@ -177,9 +195,12 @@ func snowflakeDriverConfig(config *SnowflakeConfig, rsaKey *rsa.PrivateKey) *sf.
 	if v, ok := params["disableTelemetry"]; ok && v != nil {
 		if disabled, err := strconv.ParseBool(*v); err == nil {
 			delete(params, "disableTelemetry")
-			if disabled {
+			// gosnowflake upper-cases session parameter names while building the login request from a
+			// map, so "client_telemetry_enabled" next to ours would make the winner random. An explicit
+			// setting in any letter case therefore wins and ours is not added.
+			if disabled && !hasParamIgnoreCase(params, "CLIENT_TELEMETRY_ENABLED") {
 				off := "false"
-				utils.MapPutIfAbsent(params, "CLIENT_TELEMETRY_ENABLED", &off)
+				params["CLIENT_TELEMETRY_ENABLED"] = &off
 			}
 		}
 	}
