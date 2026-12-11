@@ -1,4 +1,5 @@
-import { checkHash, checkRawToken, disableService, getLog, setServerJsonFormat, isTruish } from "juava";
+import { disableService, getLog, setServerJsonFormat, isTruish } from "juava";
+import { checkHttpAuth } from "./lib/http-auth";
 import { destinationMessagesTopic, getCredentialsFromEnv, rotorConsumerGroupId } from "./lib/kafka-config";
 import { kafkaRotor } from "./lib/rotor";
 import { DummyEventsStore, EventsStore, MultiEventsStore } from "@jitsu/destination-functions";
@@ -221,7 +222,7 @@ function initHTTP(rotorContext: Omit<MessageHandlerContext, "connectionStore" | 
         return;
       }
     }
-    if (!checkAuth(token)) {
+    if (!checkHttpAuth(token, serverEnv)) {
       if (token) {
         res.status(401).json({ error: `Invalid token` });
       } else {
@@ -332,29 +333,6 @@ function initMetricsServer() {
 
 async function pingMongo() {
   await mongodb.waitInit().then(c => c.connect().then(c => c.db().admin().ping()));
-}
-
-function checkAuth(token: string): boolean {
-  let tokens: string[] = [];
-  let checkFunction: (token: string, secret: string) => boolean = () => false;
-  if (serverEnv.ROTOR_AUTH_TOKENS) {
-    tokens = serverEnv.ROTOR_AUTH_TOKENS.split(",");
-    checkFunction = checkHash;
-  } else if (serverEnv.ROTOR_RAW_AUTH_TOKENS) {
-    tokens = serverEnv.ROTOR_RAW_AUTH_TOKENS.split(",");
-    checkFunction = checkRawToken;
-  } else {
-    log.atWarn().log("No auth tokens are configured. Rotor is open for everyone.");
-    return true;
-  }
-  if (tokens.length > 0) {
-    for (const tokenHashOrPlain of tokens) {
-      if (checkFunction(tokenHashOrPlain, token)) {
-        return true;
-      }
-    }
-  }
-  return false;
 }
 
 function refreshLoop(eventsLogger: EventsStore) {
