@@ -31,6 +31,7 @@ import { FunctionVariables } from "../FunctionsDebugger/FunctionVariables";
 import { EditorToolbar } from "../EditorToolbar/EditorToolbar";
 import JSON5 from "json5";
 import { toURL } from "../../lib/shared/url";
+import { resolveBackTo } from "../../lib/auth-redirect";
 import { BackButton } from "../BackButton/BackButton";
 import { JitsuButton } from "../JitsuButton/JitsuButton";
 
@@ -932,8 +933,9 @@ function ConnectionEditor({
             size="large"
             disabled={loading}
             onClick={() => {
-              if (router.query.backTo) {
-                router.push(`/${workspace.slugOrId}${router.query.backTo}`);
+              const target = resolveBackTo(workspace.slugOrId, router.query.backTo);
+              if (target) {
+                router.push(target);
               } else {
                 router.back();
               }
@@ -960,8 +962,9 @@ function ConnectionEditor({
                   },
                 });
                 await reloadStore();
-                if (router.query.backTo) {
-                  router.push(`/${workspace.slugOrId}${router.query.backTo}`);
+                const target = resolveBackTo(workspace.slugOrId, router.query.backTo);
+                if (target) {
+                  router.push(target);
                 } else {
                   router.back();
                 }
