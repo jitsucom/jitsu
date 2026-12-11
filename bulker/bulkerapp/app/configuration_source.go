@@ -6,6 +6,7 @@ import (
 	bulker "github.com/jitsucom/bulker/bulkerlib"
 	"github.com/jitsucom/bulker/jitsubase/appbase"
 	"github.com/jitsucom/bulker/jitsubase/logging"
+	"github.com/jitsucom/bulker/jitsubase/utils"
 	"github.com/mitchellh/mapstructure"
 	"github.com/spf13/viper"
 	"gopkg.in/yaml.v3"
@@ -65,28 +66,28 @@ func InitConfigurationSource(config *Config) (ConfigurationSource, error) {
 		var err error
 		configurationSource = NewHTTPConfigurationSource(config)
 		if err != nil {
-			return nil, fmt.Errorf("❗️error while init postgres configuration source: %s: %v", cfgSource, err)
+			return nil, fmt.Errorf("❗️error while init postgres configuration source: %s: %v", utils.RedactedURL(cfgSource), err)
 		}
 	} else if strings.HasPrefix(cfgSource, "postgres") {
 		var err error
 		configurationSource, err = NewPostgresConfigurationSource(config)
 		if err != nil {
-			return nil, fmt.Errorf("❗️error while init postgres configuration source: %s: %v", cfgSource, err)
+			return nil, fmt.Errorf("❗️error while init postgres configuration source: %s: %v", utils.RedactedURL(cfgSource), err)
 		}
 	} else if strings.HasPrefix(cfgSource, "redis://") || strings.HasPrefix(cfgSource, "rediss://") {
 		var err error
 		configurationSource, err = NewRedisConfigurationSource(config)
 		if err != nil {
-			return nil, fmt.Errorf("❗️error while init redis configuration source: %s: %v", cfgSource, err)
+			return nil, fmt.Errorf("❗️error while init redis configuration source: %s: %v", utils.RedactedURL(cfgSource), err)
 		}
 	} else if strings.HasPrefix(cfgSource, "env://") {
-		if !strings.HasPrefix(cfgSource, "env://"+envPrefix) {
-			return nil, fmt.Errorf("❗environement variable for configuration source must start with application prefix: %s got: %s", envPrefix, strings.TrimPrefix(cfgSource, "env://"))
+		if envName := strings.TrimPrefix(cfgSource, "env://"); !strings.HasPrefix(cfgSource, "env://"+envPrefix) {
+			return nil, fmt.Errorf("❗environement variable for configuration source must start with application prefix: %s got: %s", envPrefix, envName)
 		}
 		dstPrefix := strings.TrimPrefix(cfgSource, "env://"+envPrefix)
 		configurationSource = NewEnvConfigurationSource(envPrefix, dstPrefix)
 	} else {
-		return nil, fmt.Errorf("❗unsupported configuration source: %s", cfgSource)
+		return nil, fmt.Errorf("❗unsupported configuration source: %s", utils.RedactedURL(cfgSource))
 	}
 
 	internalDestinationsSource := NewEnvConfigurationSource(envPrefix, "INTERNAL")
@@ -135,7 +136,7 @@ func (ycp *YamlConfigurationSource) init() error {
 		cfg := &DestinationConfig{}
 		err := mapstructure.Decode(destination, cfg)
 		if err != nil {
-			ycp.Errorf("Failed to parse destination config %s: %v:\n%s", id, err, destination)
+			ycp.Errorf("Failed to parse destination config %s: %s", id, utils.DescribeConfigError(utils.DecoderMapstructure, err))
 			continue
 		}
 		cfg.Config.Id = id
@@ -208,14 +209,15 @@ func NewEnvConfigurationSource(envPrefix, prefix string) *EnvConfigurationSource
 		cfg := &DestinationConfig{}
 		err := hjson.Unmarshal([]byte(value), &cfg)
 		if err != nil {
-			base.Errorf("Failed to parse destination config %s: %v:\n%s", id, err, value)
+			// the config text holds the destination's credentials: its size is enough to tell it was not empty
+			base.Errorf("Failed to parse destination config %s: %s (%d bytes, not logged)", id, utils.DescribeConfigError(utils.DecoderHJSON, err), len(value))
 			continue
 		}
 		if len(cfg.Config.Id) > 0 {
 			id = cfg.Config.Id
 		}
 		cfg.Config.Id = id
-		base.Debugf("parsed config for destination %s: %+v", id, cfg)
+		base.Debugf("parsed config for destination %s (type %s, uses bulker: %v)", id, cfg.Config.BulkerType, cfg.UsesBulker)
 		results[id] = cfg
 	}
 	// look for all viper keys starting with prefix
@@ -229,13 +231,13 @@ func NewEnvConfigurationSource(envPrefix, prefix string) *EnvConfigurationSource
 		cfg := &DestinationConfig{}
 		err := hjson.Unmarshal([]byte(value), &cfg)
 		if err != nil {
-			base.Errorf("Failed to parse destination config %s: %v:\n%s", id, err, value)
+			base.Errorf("Failed to parse destination config %s: %s (%d bytes, not logged)", id, utils.DescribeConfigError(utils.DecoderHJSON, err), len(value))
 			continue
 		}
 		if len(cfg.Config.Id) > 0 {
 			id = cfg.Config.Id
 		}
-		base.Debugf("parsed config for destination %s: %+v", id, cfg)
+		base.Debugf("parsed config for destination %s (type %s, uses bulker: %v)", id, cfg.Config.BulkerType, cfg.UsesBulker)
 		results[id] = cfg
 	}
 	y := &EnvConfigurationSource{

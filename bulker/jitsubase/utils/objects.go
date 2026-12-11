@@ -2,6 +2,7 @@ package utils
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/jitsucom/bulker/jitsubase/jsoniter"
 	"github.com/mitchellh/mapstructure"
@@ -26,7 +27,7 @@ func ParseObject[K any](inputObject any, result *K) error {
 		*result = cfg
 	case map[string]any:
 		if err := mapstructure.Decode(cfg, result); err != nil {
-			return fmt.Errorf("failed to parse map as %T : %v", result, err)
+			return fmt.Errorf("failed to parse map as %T : %s", result, DescribeConfigError(DecoderMapstructure, err))
 		}
 	case []byte:
 		if len(cfg) == 0 {
@@ -34,11 +35,12 @@ func ParseObject[K any](inputObject any, result *K) error {
 		}
 		if cfg[0] == '{' {
 			if err := jsoniter.Unmarshal(cfg, result); err != nil {
-				return fmt.Errorf("failed to parse json as %T : %v", result, err)
+				reason := describeJSONFailure[K](cfg, err)
+				return fmt.Errorf("failed to parse json as %T : %s", result, reason)
 			}
 		} else {
 			if err := yaml.Unmarshal(cfg, result); err != nil {
-				return fmt.Errorf("failed to parse yaml as %T : %v", result, err)
+				return fmt.Errorf("failed to parse yaml as %T : %s", result, DescribeConfigError(DecoderYAML, err))
 			}
 		}
 	case string:
@@ -47,11 +49,12 @@ func ParseObject[K any](inputObject any, result *K) error {
 		}
 		if cfg[0] == '{' {
 			if err := jsoniter.Unmarshal([]byte(cfg), result); err != nil {
-				return fmt.Errorf("failed to parse json as %T : %v", result, err)
+				reason := describeJSONFailure[K]([]byte(cfg), err)
+				return fmt.Errorf("failed to parse json as %T : %s", result, reason)
 			}
 		} else {
 			if err := yaml.Unmarshal([]byte(cfg), result); err != nil {
-				return fmt.Errorf("failed to parse yaml as %T : %v", result, err)
+				return fmt.Errorf("failed to parse yaml as %T : %s", result, DescribeConfigError(DecoderYAML, err))
 			}
 		}
 	default:
@@ -144,4 +147,18 @@ func CompareAny(a, b any) int {
 		}
 	}
 
+}
+
+// describeJSONFailure describes why jsoniter could not parse `data`. jsoniter reports a plain text that quotes the input, so it can only say that
+// something is wrong. encoding/json reports a value of the wrong type as a typed error (the Go field path and the expected type come from the program, not
+// from the input), so the same bytes are read once more on a throwaway value, only to learn which field it was; nothing of the result is kept.
+func describeJSONFailure[K any](data []byte, jsoniterErr error) string {
+	var probe K
+	if err := json.Unmarshal(data, &probe); err != nil {
+		var typed *json.UnmarshalTypeError
+		if errors.As(err, &typed) {
+			return DescribeConfigError(DecoderJSON, err)
+		}
+	}
+	return DescribeConfigError(DecoderJSON, jsoniterErr)
 }

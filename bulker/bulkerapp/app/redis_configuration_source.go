@@ -36,7 +36,7 @@ type RedisConfigurationSource struct {
 
 func NewRedisConfigurationSource(appconfig *Config) (*RedisConfigurationSource, error) {
 	base := appbase.NewServiceBase(redisConfigurationSourceServiceName)
-	base.Debugf("Creating RedisConfigurationSource with redisURL: %s", appconfig.ConfigSource)
+	base.Debugf("Creating RedisConfigurationSource with redisURL: %s", utils.RedactedURL(appconfig.ConfigSource))
 	redisDbStr := redisDatabaseNumberRegexp.FindStringSubmatch(appconfig.ConfigSource)
 	redisDbNumber := 0
 	if len(redisDbStr) == 2 {
@@ -155,10 +155,11 @@ func (rcs *RedisConfigurationSource) load(notify bool) error {
 		err := utils.ParseObject(config, &dstCfg)
 		if err != nil {
 			metrics.ConfigurationSourceError("parse_error").Inc()
-			rcs.Errorf("failed to parse config for destination %s: %s: %v", id, config, err)
+			// the config holds the destination's credentials: the error says what is wrong with it, the text is not logged
+			rcs.Errorf("failed to parse config for destination %s: %v", id, err)
 		} else if dstCfg.UsesBulker {
 			dstCfg.Config.Id = id
-			rcs.Debugf("parsed config for destination %s.", id, dstCfg)
+			rcs.Debugf("parsed config for destination %s (type %s)", id, dstCfg.Config.BulkerType)
 			newDsts[id] = &dstCfg
 		}
 	}
@@ -196,7 +197,11 @@ func newPool(redisURL string, ca string) *redis.Pool {
 		MaxIdle:     3,
 		IdleTimeout: 240 * time.Second,
 		// Dial or DialContext must be set. When both are set, DialContext takes precedence over Dial.
-		Dial: func() (redis.Conn, error) { return redis.DialURL(redisURL, opts...) },
+		Dial: func() (redis.Conn, error) {
+			conn, err := redis.DialURL(redisURL, opts...)
+			// a URL that does not parse comes back inside the error, password included
+			return conn, utils.ErrorWithoutURL(err)
+		},
 	}
 }
 

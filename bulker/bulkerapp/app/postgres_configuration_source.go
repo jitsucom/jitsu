@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jitsucom/bulker/bulkerapp/metrics"
 	"github.com/jitsucom/bulker/jitsubase/appbase"
 	"github.com/jitsucom/bulker/jitsubase/jsoniter"
 	"github.com/jitsucom/bulker/jitsubase/pg"
 	"github.com/jitsucom/bulker/jitsubase/safego"
+	"github.com/jitsucom/bulker/jitsubase/utils"
 	"io"
 	"os"
 	"path"
@@ -20,9 +20,16 @@ import (
 
 const SQLLastUpdatedQuery = `select * from last_updated`
 
+// configDB is what the source needs from its database pool (*pgxpool.Pool satisfies it), so a test can drive refresh() without a database.
+type configDB interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	Close()
+}
+
 type PostgresConfigurationSource struct {
 	appbase.Service
-	dbpool           *pgxpool.Pool
+	dbpool           configDB
 	changesChan      chan bool
 	refreshPeriodSec int
 	inited           atomic.Bool
@@ -84,12 +91,28 @@ func (r *PostgresConfigurationSource) loadCached() {
 	repositoryCache := RepositoryCache{}
 	err = jsoniter.Unmarshal(payload, &repositoryCache)
 	if err != nil {
-		r.Fatalf("Error unmarshalling cached repository: %v\nCannot serve without repository. Exitting...", err)
+		// the text of a decoder error quotes the bytes around the failure, and this file holds the credentials of every destination: a write that was
+		// interrupted leaves it cut in the middle of one
+		r.Fatalf("Error unmarshalling cached repository: %s\nCannot serve without repository. Exitting...", utils.DescribeConfigError(utils.DecoderJSON, err))
 		return
 	}
 	r.connections.Store(&repositoryCache.Connections)
 	r.inited.Store(true)
 	r.Infof("Loaded cached repository data: %d bytes, last modified: %v", fileSize, stat.ModTime())
+}
+
+// readCachedConnections reads the cache file for a lookup and nothing else: any failure gives nil, and nothing is logged from the file (loadCached is the path
+// that cannot serve without it).
+func (r *PostgresConfigurationSource) readCachedConnections() map[string]*DestinationConfig {
+	payload, err := os.ReadFile(path.Join(r.cacheDir, "repository.json"))
+	if err != nil {
+		return nil
+	}
+	cache := RepositoryCache{}
+	if err = jsoniter.Unmarshal(payload, &cache); err != nil {
+		return nil
+	}
+	return cache.Connections
 }
 
 func (r *PostgresConfigurationSource) storeCached(payload RepositoryCache) {
@@ -122,6 +145,28 @@ func (r *PostgresConfigurationSource) storeCached(payload RepositoryCache) {
 func (r *PostgresConfigurationSource) refresh(notify bool) {
 	start := time.Now()
 	connections := map[string]*DestinationConfig{}
+	// The configuration a destination keeps when its row stops parsing: the one the last refresh loaded. After a restart there is none in memory, and the cache
+	// file is read once, only when a row fails: a database that answers does not make Bulker read it, and this refresh is about to overwrite it.
+	previous := map[string]*DestinationConfig{}
+	restarted := true
+	if p := r.connections.Load(); p != nil {
+		previous = *p
+		restarted = false
+	}
+	var cached map[string]*DestinationConfig
+	cachedRead := false
+	lastGood := func(id string) *DestinationConfig {
+		if last := previous[id]; last != nil {
+			return last
+		}
+		if restarted && r.cacheDir != "" {
+			if !cachedRead {
+				cached, cachedRead = r.readCachedConnections(), true
+			}
+			return cached[id]
+		}
+		return nil
+	}
 	var err error
 	defer func() {
 		if err != nil {
@@ -172,10 +217,22 @@ func (r *PostgresConfigurationSource) refresh(notify bool) {
 		}
 		//r.Infof("Stream %s: %s", streamId, streamConfig)
 		c := DestinationConfig{}
-		err = jsoniter.UnmarshalFromString(connectionConfig, &c)
-		if err != nil {
+		// A row that does not parse is skipped on its own. Its error is local: the function-level `err` would make the deferred handler report the whole
+		// refresh as failed and log the raw decoder error, which quotes the configuration (credentials included); and the half decoded config must not
+		// be stored, whatever its type.
+		if parseErr := jsoniter.UnmarshalFromString(connectionConfig, &c); parseErr != nil {
 			metrics.ConfigurationSourceError("parse_error").Inc()
-			r.Errorf("failed to parse config for destination %s: %s: %v", connectionId, connectionConfig, err)
+			r.Errorf("failed to parse config for destination %s: %s (%d bytes, not logged)", connectionId, utils.DescribeConfigError(utils.DecoderJSON, parseErr), len(connectionConfig))
+			// The half decoded config is not stored. A destination that is still routed keeps its last good configuration, because dropping it would turn
+			// the ingestion for it into 404 until the row is fixed. "Still routed" is what the part of the row that did decode says (usesBulker, or a sync),
+			// as before: a destination somebody turned off, or one whose row failed before that field, does not get its old configuration back, or events
+			// would keep going to a warehouse that was disabled (review of 7 Dec 2026).
+			if c.UsesBulker || tp == "sync" {
+				if last := lastGood(connectionId); last != nil {
+					connections[connectionId] = last
+				}
+			}
+			continue
 		}
 		if c.UsesBulker || tp == "sync" {
 			connections[connectionId] = &c

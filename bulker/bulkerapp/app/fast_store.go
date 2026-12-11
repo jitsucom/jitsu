@@ -77,7 +77,7 @@ type StreamWithDestinations struct {
 
 func NewFastStore(config *Config) (*FastStore, error) {
 	base := appbase.NewServiceBase(fastStoreServiceName)
-	base.Debugf("Creating FastStore with redisURL: %s", config.RedisURL)
+	base.Debugf("Creating FastStore with redisURL: %s", utils.RedactedURL(config.RedisURL))
 	redisPool := newPool(config.RedisURL, config.RedisTLSCA)
 	fs := FastStore{
 		Service:             base,
