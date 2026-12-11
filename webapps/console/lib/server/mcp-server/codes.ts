@@ -2,7 +2,11 @@ import { randomId } from "juava";
 import type { KvStore } from "../kv";
 
 const PREFIX = "oauth:code:";
-const TTL_MS = 60 * 1000;
+// A code must outlive the longest wait the token endpoint can advertise in Retry-After (two rate-limit windows, 120 s), with
+// time left for the retry: a client refused on the exchange that obeys it would otherwise come back to `invalid_grant` and the
+// user would have to authorize again. A code is one-shot and bound to a PKCE challenge, so a longer life gives an attacker nothing
+// that the code's secrecy does not already deny them. See __tests__/unit/mcp-code-lifetime.test.ts.
+export const CODE_TTL_MS = 3 * 60 * 1000;
 
 export type CodePayload = {
   clientId: string;
@@ -23,7 +27,7 @@ export class OAuthCodesRepo {
   async issueCode(payload: Omit<CodePayload, "createdAt">): Promise<string> {
     const code = randomId({ digits: 48, strongRandom: true });
     await this.kv.set(PREFIX + code, { ...payload, createdAt: Date.now() } satisfies CodePayload, {
-      ttlMs: TTL_MS,
+      ttlMs: CODE_TTL_MS,
     });
     return code;
   }
