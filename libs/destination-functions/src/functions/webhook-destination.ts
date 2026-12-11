@@ -38,9 +38,9 @@ const WebhookDestination: JitsuFunction<AnalyticsServerEvent, WebhookDestination
 
     try {
       const res = await ctx.fetch(
-        `${bulkerBase}/post/${ctx.connection.id}?tableName=${
+        `${bulkerBase}/post/${ctx.connection.id}?tableName=${encodeURIComponent(
           event.event || event.type
-        }&modeOverride=batch${bulkerPartitionParam(ctx, event)}`,
+        )}&modeOverride=batch${bulkerPartitionParam(ctx, event)}`,
         {
           method: "POST",
           body: JSON.stringify(event),
