@@ -709,6 +709,9 @@ importers:
       '@clickhouse/client':
         specifier: ^1.18.3
         version: 1.18.3(patch_hash=a25df4b75d235ea32174d1998782b7b0a041e739370361a52c1b3495358daf1b)
+      '@jitsu/core-functions-lib':
+        specifier: workspace:*
+        version: link:../core-functions-lib
       google-auth-library:
         specifier: ^10.6.2
         version: 10.6.2

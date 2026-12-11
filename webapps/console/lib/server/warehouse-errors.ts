@@ -1,5 +1,8 @@
+import { isBlockedAddressError } from "@jitsu/core-functions-lib";
 /** Workspace-authorized diagnostics may contain SQL/data; redact connection secrets, not query details. */
 export function warehouseErrorMessage(error: unknown, config: Record<string, unknown>, fallback: string): string {
+  // Refused by the FETCH_FORBID_LOCAL guard: the driver's own text ("blocked address") says nothing to a user
+  if (isBlockedAddressError(error)) return "Warehouse host is not a public address";
   let message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
   if (!message) return fallback;
   const secrets = new Set<string>();

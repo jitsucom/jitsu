@@ -8,6 +8,8 @@ import { boundedPreview, decodeJson, decodeRecord, numericDeleteValue } from "./
 import { StreamDeadline } from "./stream-deadline";
 import { spoolJsonRows } from "./stream-spool";
 import type { WarehouseReader } from "./types";
+import { createGuardedSocket } from "@jitsu/core-functions-lib";
+import { assertHostAllowed, warehouseHostGuard } from "./local-guard";
 
 const credentials = z.object({
   authenticationMethod: z.literal("password").default("password"),
@@ -122,6 +124,8 @@ export function mysqlColumns(fields: FieldPacket[]): WarehouseColumn[] {
 
 export function createMySqlReader(input: Record<string, any>): WarehouseReader {
   const config = credentials.parse(input);
+  const guard = warehouseHostGuard(input);
+  assertHostAllowed(config.host, guard);
   // mysql2 omits the TLS verification hostname for IP literals. Fail before
   // authentication rather than verify against an unintended localhost default.
   if (isIP(config.host) && !["false", "skip-verify"].includes(config.parameters?.tls ?? "true"))
@@ -140,6 +144,15 @@ export function createMySqlReader(input: Record<string, any>): WarehouseReader {
       streaming ? 7_200_000 : 30_000
     );
     const connection = createConnection({
+      // mysql2 expects the factory to return a socket that is already connecting, set up as its own would be
+      stream: guard
+        ? () => {
+            const socket = createGuardedSocket(guard);
+            socket.setNoDelay(true);
+            socket.on("connect", () => socket.setKeepAlive(true));
+            return socket.connect(config.port, config.host);
+          }
+        : undefined,
       host: config.host,
       port: config.port,
       database: config.database,

@@ -6,30 +6,20 @@ import { createClient } from "@clickhouse/client";
 import { ClickhouseCredentials } from "../../../../lib/schema/destinations";
 import { Parser } from "node-sql-parser";
 import { db } from "../../../../lib/server/db";
+import { isBlockedAddressError, localGuardFromEnv } from "@jitsu/core-functions-lib";
+import { clickhouseClientOptions } from "../../../../lib/server/destination-clickhouse-client";
 
 const SQLQueryDefaultLimit = 50;
 const log = getServerLog("sql-query");
 
-export const getClickhouseClient = (workspaceId: string, cred: ClickhouseCredentials) => {
-  let [host, port] = cred.hosts[0].split(":");
-  switch (cred.protocol) {
-    case "http":
-      port = port || "8123";
-      break;
-    case "https":
-      port = port || "8443";
-      break;
-    default:
-      port = "8443";
-  }
-  const url = `https://${host}:${port}/`;
-  log.atDebug().log(`Connecting to ${url} with ${cred.username}`);
-  return createClient({
-    url: url,
-    database: cred.database,
-    username: cred.username,
-    password: cred.password,
+/** The caller closes the client when the request is served. */
+export const getClickhouseClient = (workspaceId: string, cred: ClickhouseCredentials, destinationConfig?: unknown) => {
+  const options = clickhouseClientOptions(cred, {
+    provisioned: (destinationConfig as any)?.provisioned === true,
+    guard: localGuardFromEnv(),
   });
+  log.atDebug().log(`Connecting to ${options.url} with ${cred.username}`);
+  return createClient(options);
 };
 
 export const columnType = z.object({ name: z.string(), type: z.string() });
@@ -73,10 +63,11 @@ export default createRoute()
       }),
       `Destination ${destinationId} not found`
     );
+    let clickhouse: ReturnType<typeof getClickhouseClient> | undefined;
     try {
       const cred = ClickhouseCredentials.parse(destination.config);
 
-      const clickhouse = getClickhouseClient(workspaceId, cred);
+      clickhouse = getClickhouseClient(workspaceId, cred, destination.config);
 
       const adjustedQuery = adjustQuery(body.query, body.limit || SQLQueryDefaultLimit, body.offset);
 
@@ -94,7 +85,9 @@ export default createRoute()
       result.meta = [{ name: "#", type: "UInt64" }, ...result.meta];
       return { ...result, limit: adjustedQuery.limit, offset: adjustedQuery.offset };
     } catch (e: any) {
-      return { error: e.message };
+      return { error: isBlockedAddressError(e) ? "ClickHouse host is not a public address" : e.message };
+    } finally {
+      await clickhouse?.close().catch(() => {});
     }
   })
   .GET({
