@@ -440,7 +440,7 @@ export class ConfigObjectsService {
     await configObjectAuditLog(user, workspaceId, id, type, "update", { prevVersion, newVersion: filtered }, opts.req);
   }
 
-  /** Backs `config/[type]/[id].ts` DELETE (soft delete). Returns the deleted object, or null. */
+  /** Backs `config/[type]/[id].ts` DELETE (soft delete). Returns the deleted object as get() shows it, or null. */
   async delete(
     user: SessionUser,
     workspaceId: string,
@@ -481,7 +481,8 @@ export class ConfigObjectsService {
       }
     }
     await configObjectAuditLog(user, workspaceId, id, type, "delete", { prevVersion: object.config }, opts.req);
-    return { ...((object.config as any) || {}), workspaceId, id, type };
+    // Same view as get(): the stored config holds secrets that outputFilter masks
+    return await configObjectType.outputFilter({ ...((object.config as any) || {}), workspaceId, id, type });
   }
 
   // ─── Connections (links) ──────────────────────────────────────────────────

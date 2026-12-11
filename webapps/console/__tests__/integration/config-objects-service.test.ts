@@ -105,6 +105,33 @@ describe("ConfigObjectsService", () => {
     expect(audit).not.toBeNull();
   });
 
+  it("delete returns a destination with its secrets masked, as get does", async () => {
+    const { user, workspace } = await seedWorkspace();
+    const { id } = await svc().create(
+      user,
+      workspace.id,
+      "destination",
+      { name: "pg", destinationType: "postgres", database: "events", password: "hunter2", host: "db.internal" },
+      { generateId: true }
+    );
+    const deleted = await svc().delete(user, workspace.id, "destination", id);
+    expect(deleted).toMatchObject({ id, type: "destination", workspaceId: workspace.id, host: "db.internal" });
+    expect(deleted.password).toBe(MASKED_SECRET);
+  });
+
+  it("delete returns a stream without the hashes of its keys, as get does", async () => {
+    const { user, workspace } = await seedWorkspace();
+    const stream = await deps().prisma.configurationObject.create({
+      data: {
+        workspaceId: workspace.id,
+        type: "stream",
+        config: { name: "site", privateKeys: [{ id: "k1", hint: "abc*****xyz", hash: "stored-hash" }] },
+      },
+    });
+    const deleted = await svc().delete(user, workspace.id, "stream", stream.id);
+    expect(deleted.privateKeys).toEqual([{ id: "k1", hint: "abc*****xyz" }]);
+  });
+
   it("list maps stored rows to objects with id/type/workspaceId", async () => {
     const { user, workspace } = await seedWorkspace();
     await deps().prisma.configurationObject.create({
