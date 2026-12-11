@@ -1,4 +1,7 @@
-import { checkHash, checkRawToken, disableService, getLog, setServerJsonFormat, isTruish } from "juava";
+// the first import: it ends the process when no auth token is configured, before the modules below start any work
+import "./lib/auth-guard";
+import { disableService, getLog, setServerJsonFormat, isTruish } from "juava";
+import { createTokenChecker, tokenList } from "./lib/http-auth";
 import { destinationMessagesTopic, getCredentialsFromEnv, rotorConsumerGroupId } from "./lib/kafka-config";
 import { kafkaRotor } from "./lib/rotor";
 import { DummyEventsStore, EventsStore, MultiEventsStore } from "@jitsu/destination-functions";
@@ -208,6 +211,9 @@ async function main() {
 }
 
 function initHTTP(rotorContext: Omit<MessageHandlerContext, "connectionStore" | "functionsStore" | "streamsStore">) {
+  if (tokenList(serverEnv.ROTOR_AUTH_TOKENS).length === 0 && tokenList(serverEnv.ROTOR_RAW_AUTH_TOKENS).length === 0) {
+    log.atWarn().log("ROTOR_AUTH_DISABLED is set and no auth tokens are provided. Rotor is open for everyone.");
+  }
   http.use((req, res, next) => {
     if (req.path === "/health" || req.path === "/version") {
       return next();
@@ -334,28 +340,7 @@ async function pingMongo() {
   await mongodb.waitInit().then(c => c.connect().then(c => c.db().admin().ping()));
 }
 
-function checkAuth(token: string): boolean {
-  let tokens: string[] = [];
-  let checkFunction: (token: string, secret: string) => boolean = () => false;
-  if (serverEnv.ROTOR_AUTH_TOKENS) {
-    tokens = serverEnv.ROTOR_AUTH_TOKENS.split(",");
-    checkFunction = checkHash;
-  } else if (serverEnv.ROTOR_RAW_AUTH_TOKENS) {
-    tokens = serverEnv.ROTOR_RAW_AUTH_TOKENS.split(",");
-    checkFunction = checkRawToken;
-  } else {
-    log.atWarn().log("No auth tokens are configured. Rotor is open for everyone.");
-    return true;
-  }
-  if (tokens.length > 0) {
-    for (const tokenHashOrPlain of tokens) {
-      if (checkFunction(tokenHashOrPlain, token)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
+const checkAuth = createTokenChecker(serverEnv);
 
 function refreshLoop(eventsLogger: EventsStore) {
   (async () => {

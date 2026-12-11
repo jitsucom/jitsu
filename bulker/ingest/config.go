@@ -96,6 +96,14 @@ func init() {
 	viper.SetDefault("HTTP_PORT", utils.NvlString(os.Getenv("PORT"), "3049"))
 }
 
+// CheckAuthConfig overrides the check of appbase.Config, which makes a service refuse to start without auth tokens. The only routes of ingest that need
+// a token are /debug/pprof*; every event route is in the no-auth list of the router. A missing token (a lost secret key, a typo) must not stop the
+// ingestion of events when pods recycle or scale up. Ingest starts, the router answers 401 on the routes that need a token, logs an error and the
+// metric bulkerapp_ingest_auth_misconfigured is 1 (see recordAuthState).
+func (ac *Config) CheckAuthConfig() error {
+	return nil
+}
+
 func (ac *Config) PostInit(settings *appbase.AppSettings) error {
 	err := ac.Config.PostInit(settings)
 	if err != nil {

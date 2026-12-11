@@ -181,3 +181,43 @@ Args (dict):
 {{- end }}
 {{- end }}
 {{- end }}
+
+{{/*
+The rotor token of the pods that run rotor (rotor and profiles), read from the secret with a secretKeyRef and not only through envFrom. Rotor refuses to
+start without a token. With envFrom alone the pod spec does not change when ensure_secrets adds the key to an existing secret, so a helm upgrade does not
+roll the pods; a secretKeyRef puts the token into the pod spec, so the upgrade rolls them, and `optional` makes a secret without the key end in rotor's own
+message ("No auth tokens provided") and not in a pod that cannot be created. Skipped when the values give the token themselves: one entry per name.
+*/}}
+{{- define "jitsu-dev.rotorTokenEnv" -}}
+{{- $ctx := .ctx -}}
+{{- $common := $ctx.Values.env.common | default dict -}}
+{{- $service := index $ctx.Values.env .service | default dict -}}
+{{- if not (or (hasKey $common "ROTOR_RAW_AUTH_TOKENS") (hasKey $service "ROTOR_RAW_AUTH_TOKENS")) }}
+- name: ROTOR_RAW_AUTH_TOKENS
+  valueFrom:
+    secretKeyRef:
+      name: jitsu-secrets
+      key: ROTOR_RAW_AUTH_TOKENS
+      optional: true
+{{- end }}
+{{- end -}}
+
+{{/*
+Checksums of the rotor credentials, as they are in the secret, put into the pod templates of the pods that read them. A changed value does not change a pod
+spec, so without them a helm upgrade after ensure_secrets rewrote a credential left those pods running with the old one. The secret is read from the cluster
+when helm upgrades (lookup): the upgrade rolls exactly the pods that read what changed, and a rerun after a failed one rolls them too. In `helm template`
+there is no cluster and the checksum is the one of nothing.
+
+There is one checksum for EACH credential and a pod carries only the one it reads. Console and ingest read ROTOR_AUTH_KEY (the client key); rotor and profiles
+read ROTOR_RAW_AUTH_TOKENS (the list a server accepts). Adding a second accepted token is a rotation that keeps the client key valid: it must roll rotor and
+profiles, and not the console, which uses the Recreate strategy and would go offline.
+*/}}
+{{- define "jitsu-dev.rotorKeyChecksum" -}}
+{{- $secret := lookup "v1" "Secret" .Release.Namespace "jitsu-secrets" | default dict -}}
+{{- dig "data" "ROTOR_AUTH_KEY" "" $secret | sha256sum -}}
+{{- end -}}
+
+{{- define "jitsu-dev.rotorTokensChecksum" -}}
+{{- $secret := lookup "v1" "Secret" .Release.Namespace "jitsu-secrets" | default dict -}}
+{{- dig "data" "ROTOR_RAW_AUTH_TOKENS" "" $secret | sha256sum -}}
+{{- end -}}

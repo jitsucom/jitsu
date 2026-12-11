@@ -17,6 +17,8 @@ spec:
       labels:
         app.kubernetes.io/name: profiles
         app.kubernetes.io/instance: {{ .Release.Name }}
+      annotations:
+        jitsu.com/rotor-tokens-checksum: {{ include "jitsu-dev.rotorTokensChecksum" . | quote }}
     spec:
       containers:
         - name: profiles
@@ -46,6 +48,9 @@ spec:
                     "MONGODB_TIMEOUT_MS" "120000"
                     "WAREHOUSE_TIMEOUT_MS" "5000"
                     "UDF_TIMEOUT_MS" "300000")) | nindent 12 }}
+            {{- with (include "jitsu-dev.rotorTokenEnv" (dict "ctx" . "service" "profiles")) }}
+            {{- . | trim | nindent 12 }}
+            {{- end }}
           volumeMounts:
             - name: node-cache
               mountPath: /cache

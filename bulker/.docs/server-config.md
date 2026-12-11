@@ -45,7 +45,7 @@ reused on next restart.
 
 ### `BULKER_AUTH_TOKENS`
 
-*Optional, default value: `''`*
+*Required unless `BULKER_RAW_AUTH_TOKENS` is set or `BULKER_AUTH_DISABLED=true`. Default value: `''`*
 
 A list of hashed auth tokens that authorizes user in HTTP interface separated by comma. Each must have format:
 
@@ -61,13 +61,25 @@ See above. A secret that is used for hashing tokens.
 
 ### `BULKER_RAW_AUTH_TOKENS`
 
-*Optional, default value: `''`*
+*Required unless `BULKER_AUTH_TOKENS` is set or `BULKER_AUTH_DISABLED=true`. Default value: `''`*
 
 A list of plain non hashed tokens separated by comma. Each token must consist only of letters, digits, underscore and dash
 
 Can be used instead of `BULKER_AUTH_TOKENS`,`BULKER_TOKEN_SECRET` pair. It offers simplicity at cost of lower security.
 
 Not recommended for production.
+
+### `BULKER_AUTH_DISABLED`
+
+*Optional, default value: `false`*
+
+Without `BULKER_AUTH_TOKENS` or `BULKER_RAW_AUTH_TOKENS` the service refuses to start, before it connects to Kafka or anything else. Empty entries of a list are ignored, so `,` or ` , ` holds no token and counts as none. Set `BULKER_AUTH_DISABLED=true` to run without authentication (local development only). It has no effect when tokens are configured: they are always enforced.
+
+The value is read as a Go boolean: `1`, `t`, `T`, `TRUE`, `true` and `True` switch authentication off. Anything else that is not `0`, `f`, `F`, `FALSE`, `false` or `False` (for example `yes` or `on`) makes the service fail to start with a configuration error, it never runs open by accident.
+
+Like every setting, it is also read without the `BULKER_` prefix: a bare `AUTH_DISABLED=true` in an environment shared by several Go services switches authentication off for each of them. Set the prefixed name when only one service should run open.
+
+`ingest` is the exception among the Go services: its event routes need no token and only `/debug/pprof*` uses it, so a missing token must not stop the ingestion of events. It starts, answers 401 on the routes that need a token, logs an error, and the metric `bulkerapp_ingest_auth_misconfigured` is 1.they are always enforced.
 
 
 
