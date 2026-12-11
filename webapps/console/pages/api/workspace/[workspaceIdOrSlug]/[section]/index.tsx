@@ -7,6 +7,16 @@ import merge from "lodash/merge";
 import { sendEmail } from "../../../../../lib/server/mail";
 import { SessionUser } from "../../../../../lib/schema";
 import { getServerEnv } from "../../../../../lib/server/serverEnv";
+import { ApiError } from "../../../../../lib/shared/errors";
+
+// The only section this route serves. The segment is not a free choice of stored namespace: other sections have their own
+// routes, with their own checks, and must not be reachable here under another spelling of the path.
+const SECTIONS = ["data-retention"];
+function assertServedSection(section: string) {
+  if (!SECTIONS.includes(section)) {
+    throw new ApiError("Not found", { status: 404 });
+  }
+}
 
 async function updateEmailNotification(data: any, workspace, user: SessionUser) {
   const serverEnv = getServerEnv();
@@ -26,6 +36,7 @@ async function updateEmailNotification(data: any, workspace, user: SessionUser) 
 export default createRoute()
   .GET({ auth: true, query: z.object({ section: z.string(), workspaceIdOrSlug: z.string() }) })
   .handler(async ({ query: { section, workspaceIdOrSlug }, user }) => {
+    assertServedSection(section);
     const workspace = requireDefined(
       await db
         .prisma()
@@ -40,6 +51,7 @@ export default createRoute()
   })
   .POST({ auth: true, query: z.object({ section: z.string(), workspaceIdOrSlug: z.string() }) })
   .handler(async ({ query: { section, workspaceIdOrSlug }, user, body }) => {
+    assertServedSection(section);
     const workspace = requireDefined(
       await db
         .prisma()
