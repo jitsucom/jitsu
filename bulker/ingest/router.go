@@ -515,6 +515,18 @@ func (r *Router) getDataLocator(c *gin.Context, ingestType IngestType, writeKeyE
 
 	return
 }
+
+// isAcceptedContentType reports whether the ingest handlers accept the request's
+// Content-Type. A request without one is read as JSON: some clients, such as
+// Segment's Analytics-CSharp, send none.
+func isAcceptedContentType(c *gin.Context) bool {
+	if c.GetHeader("Content-Type") == "" {
+		return true
+	}
+	contentType := c.ContentType()
+	return strings.HasSuffix(contentType, "application/json") || strings.HasSuffix(contentType, "text/plain")
+}
+
 func isInternalHeader(headerName string) bool {
 	l := strings.ToLower(headerName)
 	return strings.HasPrefix(l, "x-jitsu-") || strings.HasPrefix(l, "x-vercel")
