@@ -1,5 +1,8 @@
 import { useAppConfig, useWorkspace, useWorkspaceRole } from "../../lib/context";
-import { get } from "../../lib/useApi";
+import { get, useApi } from "../../lib/useApi";
+import { billingLockReason } from "../../lib/shared/role-gated-actions";
+import { streamsFromSyncOptions } from "../../lib/shared/configured-streams";
+import { classifyDiscoverResponse } from "../../lib/shared/discover-response";
 import { DestinationConfig, SelectedStreamSettings, ServiceConfig, SyncOptionsType } from "../../lib/schema";
 import React, { useCallback, useEffect, useState } from "react";
 import { z } from "zod";
@@ -152,6 +155,9 @@ function SyncEditor({
   const workspace = useWorkspace();
   const role = useWorkspaceRole();
   const canEdit = role.editEntities;
+  const { data: userProperties } = useApi<{ admin: boolean }>(`/api/user/properties`);
+  // the server refuses a catalog refresh without editEntities and, in a workspace locked for billing, to anyone but a Jitsu admin
+  const editAccess = { editEntities: canEdit, featuresEnabled: workspace.featuresEnabled, userProperties };
   const [dstId, setDstId] = useState(
     existingLink?.toId || (router.query.destinationId as string) || destinations[0].id
   );
@@ -171,6 +177,8 @@ function SyncEditor({
   );
   const [catalog, setCatalog] = useState<any>(undefined);
   const [catalogError, setCatalogError] = useState<any>(undefined);
+  // set when the catalog is not cached and this user cannot start the job that loads it: the configured streams are shown without it
+  const [catalogMissing, setCatalogMissing] = useState<string | undefined>(undefined);
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [refreshCatalog, setRefreshCatalog] = useState(0);
   const reloadStore = useStoreReload();
@@ -396,27 +404,27 @@ function SyncEditor({
         if (cancelled) {
           return;
         }
-        if (typeof firstRes.error !== "undefined") {
-          setCatalogError(firstRes.error);
-        } else if (firstRes.ok) {
-          setCatalog(firstRes.catalog);
-        } else {
-          for (let i = 0; i < 600; i++) {
-            if (cancelled) {
-              return;
-            }
-            await new Promise(resolve => setTimeout(resolve, 2000));
-            const resp = await rpc(`/api/${workspace.id}/sources/discover?serviceId=${service.id}`);
-            if (!resp.pending) {
-              if (typeof resp.error !== "undefined") {
-                setCatalogError(resp.error);
-                return;
-              } else {
-                setCatalog(resp.catalog);
-                return;
-              }
-            }
+        // the first answer and every poll mean the same things: the catalog, a failure, no catalog for this viewer, or still running
+        let outcome = classifyDiscoverResponse(firstRes);
+        for (let i = 0; outcome.kind === "pending" && i < 600; i++) {
+          if (cancelled) {
+            return;
           }
+          await new Promise(resolve => setTimeout(resolve, 2000));
+          const resp = await rpc(`/api/${workspace.id}/sources/discover?serviceId=${service.id}`);
+          if (cancelled) {
+            return;
+          }
+          outcome = classifyDiscoverResponse(resp);
+        }
+        if (outcome.kind === "noCatalog") {
+          setCatalogMissing(outcome.message);
+        } else if (outcome.kind === "error") {
+          setCatalogError(outcome.error);
+        } else if (outcome.kind === "catalog") {
+          setCatalogMissing(undefined);
+          setCatalog(outcome.catalog);
+        } else {
           setCatalogError(`Cannot load catalog for ${service.package}:${service.version} error: Timeout`);
         }
       } catch (error) {
@@ -449,6 +457,7 @@ function SyncEditor({
             setSrvId(v);
             setRefreshCatalog(0);
             setCatalog(undefined);
+            setCatalogMissing(undefined);
             updateOptions({ streams: undefined });
           }}
         />
@@ -803,8 +812,23 @@ function SyncEditor({
           </>
         ),
       });
-    } else if (catalog) {
-      for (let stream of catalog.streams ?? []) {
+    } else if (catalog || catalogMissing) {
+      // without the catalog the configured streams are shown as they are saved, and cannot be changed
+      const streamsEditable = canEdit && !catalogMissing;
+      if (catalogMissing) {
+        configItems.push({
+          group: "Streams",
+          key: "streams-notice",
+          component: (
+            <div className="pl-4 pr-2 text-sm text-textLight">
+              {catalogMissing} The configured streams are shown without it.
+              {Object.keys({ ...syncOptions.streams, ...syncOptions.disabledStreams }).length === 0 &&
+                " No streams are configured."}
+            </div>
+          ),
+        });
+      }
+      for (let stream of (catalog ? catalog.streams : streamsFromSyncOptions(syncOptions)) ?? []) {
         const name = stream.namespace ? `${stream.namespace}.${stream.name}` : stream.name;
         const tableName =
           stream.namespace && legacyMode
@@ -851,7 +875,7 @@ function SyncEditor({
                   Mode:{" "}
                   <Select
                     size="middle"
-                    disabled={!canEdit || disabled || syncModeOptions.length === 1}
+                    disabled={!streamsEditable || disabled || syncModeOptions.length === 1}
                     className="w-52"
                     style={{ minWidth: "15rem" }}
                     options={syncModeOptions}
@@ -868,7 +892,7 @@ function SyncEditor({
                           size="middle"
                           className="w-44"
                           popupMatchSelectWidth={false}
-                          disabled={!canEdit || disabled || stream.source_defined_cursor}
+                          disabled={!streamsEditable || disabled || stream.source_defined_cursor}
                           options={!stream.source_defined_cursor ? cursorFieldOptions : []}
                           value={!stream.source_defined_cursor ? stream.cursor_field?.[0] : undefined}
                           onChange={v => {
@@ -881,7 +905,7 @@ function SyncEditor({
                 </div>
                 <SwitchComponent
                   className="max-w-xs"
-                  disabled={!canEdit}
+                  disabled={!streamsEditable}
                   value={!disabled}
                   onChange={enabled => {
                     if (enabled) {
@@ -892,24 +916,27 @@ function SyncEditor({
                   }}
                 />
               </div>
-              <div className="flex flex-row justify-between items-center">
-                <div className="flex flex-row items-center gap-1">
-                  Table: <br />
-                  <Input
-                    size="middle"
-                    style={{ minWidth: "15rem" }}
-                    disabled={!canEdit || disabled}
-                    onChange={e => updateSelectedStream(name, "table_name", e.target.value)}
-                    value={nameTransformer(
-                      stream.table_name ||
-                        (syncOptions.tableNamePrefix
-                          ? syncOptions.tableNamePrefix.replaceAll("${SOURCE_NAMESPACE}", stream.namespace ?? "")
-                          : "") + tableName
-                    )}
-                  ></Input>
+              {/* the default table depends on the catalog (namespace, template, case setting), so it is not shown without it */}
+              {!catalogMissing && (
+                <div className="flex flex-row justify-between items-center">
+                  <div className="flex flex-row items-center gap-1">
+                    Table: <br />
+                    <Input
+                      size="middle"
+                      style={{ minWidth: "15rem" }}
+                      disabled={!streamsEditable || disabled}
+                      onChange={e => updateSelectedStream(name, "table_name", e.target.value)}
+                      value={nameTransformer(
+                        stream.table_name ||
+                          (syncOptions.tableNamePrefix
+                            ? syncOptions.tableNamePrefix.replaceAll("${SOURCE_NAMESPACE}", stream.namespace ?? "")
+                            : "") + tableName
+                      )}
+                    ></Input>
+                  </div>
+                  <div className="w-36"></div>
                 </div>
-                <div className="w-36"></div>
-              </div>
+              )}
             </div>
           ),
         });
@@ -982,11 +1009,13 @@ function SyncEditor({
                     {usesBulker && (
                       <JitsuButton
                         requiredPermission={"editEntities"}
+                        disabledReason={billingLockReason(editAccess)}
                         type="primary"
                         ghost
                         onClick={() => {
                           setLoadingCatalog(true);
                           setCatalog(undefined);
+                          setCatalogMissing(undefined);
                           setRefreshCatalog(refreshCatalog + 1);
                         }}
                       >
@@ -996,7 +1025,7 @@ function SyncEditor({
                     <div className="flex gap-2 pr-2">
                       Switch All
                       <Switch
-                        disabled={!canEdit}
+                        disabled={!canEdit || !!catalogMissing}
                         checked={Object.keys(syncOptions.streams || {}).length > 0}
                         onChange={ch => {
                           if (ch) {

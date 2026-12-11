@@ -1,0 +1,52 @@
+// Which buttons of the console a viewer can use, decided the way the server decides it. The server refuses a mutation
+// without `editEntities` and, in a workspace carrying the `readonly` billing flag, refuses it to everyone but a Jitsu admin
+// (`verifyAccessWithRole` in lib/api.ts). A button that the server will refuse should not look available.
+
+/** A workspace locked for unpaid invoices carries the `readonly` feature flag. */
+export function isBillingLocked(featuresEnabled: readonly string[] | undefined): boolean {
+  return !!featuresEnabled?.includes("readonly");
+}
+
+/**
+ * A full sync drops every saved cursor before it starts, so the server asks for `editEntities`, and in a locked workspace
+ * for a Jitsu admin. An ordinary run and a cancel are not covered by this: they stay available.
+ *
+ * `userProperties` is the answer of `GET /api/user/properties`, `{ admin }`: the session user the console holds (cookie,
+ * OIDC or Firebase) carries no admin flag. While it is loading, or if it failed, the viewer is treated as no admin.
+ */
+export function canStartFullSync(opts: ViewerAccess): boolean {
+  return canEditNow(opts);
+}
+
+/** What the console knows of the viewer: the role, the workspace flags and the answer of `GET /api/user/properties`. */
+export type ViewerAccess = {
+  editEntities: boolean;
+  featuresEnabled: readonly string[] | undefined;
+  userProperties: { admin?: boolean } | undefined;
+};
+
+/**
+ * Whether the server accepts a call that `verifyAccessWithRole(.., "editEntities")` guards: the role allows it and, in a
+ * workspace locked for billing, the viewer is a Jitsu admin.
+ */
+export function canEditNow(opts: ViewerAccess): boolean {
+  return opts.editEntities && (!!opts.userProperties?.admin || !isBillingLocked(opts.featuresEnabled));
+}
+
+/**
+ * The Slack test notification posts to a URL taken from the request, which the server allows to editors only, and not in a
+ * workspace locked for billing (the same `editEntities` check as a full sync).
+ */
+export function notificationTestAvailable(
+  obj: { channel?: string; slackWebhookUrl?: string },
+  access: ViewerAccess
+): "manual" | false {
+  return canEditNow(access) && obj.channel === "slack" && !!obj.slackWebhookUrl ? "manual" : false;
+}
+
+/** Why a control that needs `editEntities` is off for a viewer whose role allows it: the workspace is locked for billing. */
+export function billingLockReason(access: ViewerAccess): string | undefined {
+  return access.editEntities && !canEditNow(access)
+    ? "The workspace is read-only because of a billing issue. Resolve it on the billing page to edit."
+    : undefined;
+}
