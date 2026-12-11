@@ -352,6 +352,13 @@ const ServerEnvSchema = ClientEnvSchema.extend({
 
   // Comma-separated list of allowed CNAME values for custom domains
   CUSTOM_DOMAIN_CNAMES: z.string().optional(),
+  // JITSU-304: proof of domain ownership by a TXT record. off (default) | observe (record and show, withhold nothing) | enforce.
+  // Read leniently by lib/server/domain-verification.ts: a wrong value means off, never a crash of the whole env.
+  DOMAIN_VERIFICATION: z.string().optional(),
+  // comma-separated secrets; the first issues the values, all are accepted when checking (a rotation adds a new first key)
+  DOMAIN_VERIFICATION_KEYS: z.string().optional(),
+  // comma-separated resolvers for the TXT lookups (host or host:port); default: public resolvers, not the cluster DNS
+  DOMAIN_VERIFICATION_DNS_SERVERS: z.string().optional(),
 
   // Ingestion manager service URL
   INGMGR_URL: z.string().optional(),
