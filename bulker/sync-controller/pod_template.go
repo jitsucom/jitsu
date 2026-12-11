@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/jitsucom/bulker/jitsubase/logging"
 	"github.com/jitsucom/bulker/jitsubase/utils"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -262,6 +263,39 @@ func (c *Config) syncFastShutdownEnabled(syncID string) bool {
 	return false
 }
 
+// forbidLocalSetting reads SYNC_FETCH_FORBID_LOCAL. The guard is turned off only by a clear "off" (0, false, no, off, any
+// case, surrounding spaces ignored); unset or empty keeps it on, and so does any value that is not recognised, because the
+// sidecar itself reads everything except 1, true, yes and on as off and would turn a typo ("ture", "enabled", a quoted
+// "true") into no guard at all. recognised is false only for such an unknown value, so the caller can warn about it.
+func forbidLocalSetting(raw string) (value string, recognised bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "true", true
+	case "1", "true", "yes", "on":
+		return "true", true
+	case "0", "false", "no", "off":
+		return "false", true
+	}
+	return "true", false
+}
+
+// sidecarFetchForbidLocal is the FETCH_FORBID_LOCAL value for the sync sidecar: "true" unless syncctl is configured
+// with a clear off (SYNC_FETCH_FORBID_LOCAL), see the field comment.
+func (c *Config) sidecarFetchForbidLocal() string {
+	v, _ := forbidLocalSetting(c.SyncFetchForbidLocal)
+	return v
+}
+
+// logSidecarFetchGuard states the effective guard once at start, and warns about a value it does not recognise, which
+// is treated as on.
+func (c *Config) logSidecarFetchGuard() {
+	v, recognised := forbidLocalSetting(c.SyncFetchForbidLocal)
+	if !recognised {
+		logging.Warnf("SYNCCTL_SYNC_FETCH_FORBID_LOCAL=%q is not a recognised value (use true or false); treating it as true, so the sidecar guard stays on", c.SyncFetchForbidLocal)
+	}
+	logging.Infof("sync sidecar FETCH_FORBID_LOCAL=%s", v)
+}
+
 // sourceImageAllowed reports whether a connector image may be started. With SYNC_ALLOWED_IMAGE_PREFIXES unset every
 // image is allowed.
 func (c *Config) sourceImageAllowed(pkg string) bool {
@@ -451,8 +485,16 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		v1.EnvVar{Name: "GLOBAL_INGEST_ENDPOINT", Value: c.GlobalIngestEndpoint},
 		v1.EnvVar{Name: "CONFIGS_PATH", Value: "/shared"},
 		v1.EnvVar{Name: "STARTED_BY", Value: startedBy},
+		// A webhook destination's URL comes from the customer. Keep the sidecar's outbound client away from the
+		// cluster's own network (JITSU-258). Jitsu's own ingest URLs are rewritten to LOCAL_INGEST_ENDPOINT by the
+		// webhook bulker and do not go through this guard. On by default; an operator can change it with
+		// SYNCCTL_SYNC_FETCH_FORBID_LOCAL and SYNCCTL_SYNC_FETCH_LOCAL_WHITELIST.
+		v1.EnvVar{Name: "FETCH_FORBID_LOCAL", Value: c.sidecarFetchForbidLocal()},
 		taskIDEnv,
 	)
+	if whitelist := strings.TrimSpace(c.SyncFetchLocalWhitelist); whitelist != "" {
+		sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "FETCH_LOCAL_WHITELIST", Value: whitelist})
+	}
 	// STARTED_AT is intentionally not set: the env fieldRef API can't reach
 	// pod.status.startTime, and any baked timestamp would either go stale
 	// (cron template is reused) or differ from k8s's own notion of pod start.

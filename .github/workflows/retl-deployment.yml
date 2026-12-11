@@ -4,6 +4,7 @@ on:
     paths:
       - 'helm/**'
       - 'bulker/sync-controller/**'
+      - 'bulker/sync-sidecar/**'
       - 'bulker/jitsubase/**'
       - 'bulker/go.work*'
       - '.github/workflows/retl-deployment.yml'
@@ -12,6 +13,7 @@ on:
     paths:
       - 'helm/**'
       - 'bulker/sync-controller/**'
+      - 'bulker/sync-sidecar/**'
       - 'bulker/jitsubase/**'
       - 'bulker/go.work*'
       - '.github/workflows/retl-deployment.yml'
@@ -60,3 +62,17 @@ jobs:
       # Keep the full unit suite running independently of that pre-existing issue.
       - run: go test -vet=off ./... -count=1
         working-directory: bulker/sync-controller
+
+  # Nothing else runs the sidecar's tests: the Bulker shards in lint.yml name other packages. Some of them start a
+  # real Postgres, so they need Docker (present on ubuntu-latest) and must not run with -short.
+  sync-sidecar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          cache-dependency-path: bulker/**/*.sum
+      - run: go test ./... -count=1
+        working-directory: bulker/sync-sidecar
