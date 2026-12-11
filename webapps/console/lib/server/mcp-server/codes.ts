@@ -28,6 +28,13 @@ export class OAuthCodesRepo {
     return code;
   }
 
+  // Reads a code without using it up, so the caller can check the client, the redirect URI and the PKCE proof first. A
+  // request that fails those checks must not burn the code: a public client is identified by its id alone, so anyone who
+  // knows a code could otherwise make the real client's exchange fail. consumeCode is still what makes it one-shot.
+  async peekCode(code: string): Promise<CodePayload | undefined> {
+    return this.kv.get<CodePayload>(PREFIX + code);
+  }
+
   async consumeCode(code: string): Promise<CodePayload | undefined> {
     return this.kv.getDel<CodePayload>(PREFIX + code);
   }
