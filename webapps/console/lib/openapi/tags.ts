@@ -57,6 +57,32 @@ export const tagInfos: TagInfo[] = [
     externalDocs: { url: `${DOCS_BASE}/api/sync`, description: "Sync API in Jitsu docs" },
   },
   {
+    slug: "model",
+    // Not "Models": Scalar renders its own "Models" section (the schema list) and the two would collide in the sidebar.
+    name: "Reverse ETL models",
+    description:
+      "A **model** is a single read-only `SELECT` (CTEs allowed) on a warehouse destination: Postgres, ClickHouse (HTTP or HTTPS), BigQuery, Snowflake, Redshift or MySQL, with a supported login method. " +
+      "It selects the rows that a Reverse ETL sync delivers to another destination, and names the primary key column(s) that identify a row. " +
+      "An optional cursor column makes later runs send only rows past the last saved position, which is the pair of cursor value and primary key: " +
+      "a late row with the same cursor value as the saved position is sent only if its primary key sorts after the saved key. " +
+      "Use a column that advances whenever a row changes, such as `updated_at`; a change that does not advance it is not sent again. " +
+      "A timestamp cursor can also set `lookbackSeconds`, which re-reads rows from that many seconds before the saved position, " +
+      "so a row can be sent again even if it did not change. Webhook delivery is at-least-once, and a record's `idempotencyKey` identifies its content " +
+      "(the same content always gets the same key, across runs). It is safe for dropping repeats of one delivery, but not as a permanent list of seen keys: " +
+      "a row that returns to an earlier value sends that earlier key again. To apply updates in order, select a version column such as the cursor timestamp " +
+      "in the model and list it in the sync's `data.mapping`: a column that is selected but not mapped is not sent, " +
+      "and a mapped version column makes each update's content different. " +
+      "Create a model with `POST /api/{workspaceId}/config/model`; " +
+      "the sync that uses it is created under *Reverse ETL syncs*.",
+  },
+  {
+    slug: "reverse-sync",
+    name: "Reverse ETL syncs",
+    description:
+      "A **Reverse ETL sync** sends the rows of a model from your warehouse to a destination, on a schedule or on demand. " +
+      "Create the model and the destination first (both through the Configuration endpoints), then create the sync that links them.",
+  },
+  {
     slug: "link",
     name: "Connections",
     description:

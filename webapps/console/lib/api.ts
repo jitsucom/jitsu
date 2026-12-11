@@ -825,6 +825,13 @@ export type RouteMethodSpec<
   streaming?: boolean;
   bodyExample?: any;
   resultExample?: any;
+  /**
+   * Extra error responses this route can return, by HTTP status, with a description (for example `409` for a
+   * conflict). OpenAPI only; has no effect at runtime. The spec always lists 200, 400, 401, 403 and 500 by default
+   * (without a body), and an entry here replaces the default for the same status. A declared error carries the
+   * `{ message }` JSON body that a thrown `ApiError` is sent as, so only declare statuses the route throws as `ApiError`.
+   */
+  errorResponses?: Record<number, string>;
   expand?: ExpandSpec;
   rateLimit?: RouteRateLimitSpec;
   allowDuringMaintenance?: boolean;
@@ -886,6 +893,7 @@ export function createRoute(): RouteBuilder {
             tags: spec.tags,
             bodyExample: spec.bodyExample,
             resultExample: spec.resultExample,
+            errorResponses: spec.errorResponses,
             expand: spec.expand,
           };
           return builder;

@@ -13,6 +13,7 @@ import { route as sourcesDiscover } from "../../pages/api/[workspaceId]/sources/
 import { route as sourcesRun } from "../../pages/api/[workspaceId]/sources/run";
 import { route as sourcesTasks } from "../../pages/api/[workspaceId]/sources/tasks";
 import { route as sourcesLogs } from "../../pages/api/[workspaceId]/sources/logs";
+import { route as reverseSyncs } from "../../pages/api/[workspaceId]/reverse-etl/syncs";
 
 export type PublicRouteEntry = {
   path: string;
@@ -33,6 +34,7 @@ export const publicRoutes: PublicRouteEntry[] = [
   { path: "/api/{workspaceId}/sources/run", route: sourcesRun },
   { path: "/api/{workspaceId}/sources/tasks", route: sourcesTasks },
   { path: "/api/{workspaceId}/sources/logs", route: sourcesLogs },
+  { path: "/api/{workspaceId}/reverse-etl/syncs", route: reverseSyncs },
 ];
 
 export function getPublicRoutes(): PublicRouteEntry[] {
