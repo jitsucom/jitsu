@@ -2,6 +2,8 @@ package kafkabase
 
 import (
 	"fmt"
+	"math"
+	"time"
 
 	"github.com/confluentinc/confluent-kafka-go/v2/kafka"
 	"github.com/hjson/hjson-go/v4"
@@ -60,13 +62,18 @@ type KafkaConfig struct {
 	FailoverLoggerEnvConfig `mapstructure:",squash"`
 }
 
+// maxTopicLivenessThresholdHours is the largest number of hours that fits in a time.Duration (about 292 years).
+const maxTopicLivenessThresholdHours = int(math.MaxInt64 / int64(time.Hour))
+
 // TopicLivenessThresholdHours returns the number of hours without new messages after which a topic is stale.
 // It falls back to the topic retention when KAFKA_TOPIC_LIVENESS_THRESHOLD_HOURS is not set.
+// The value is capped at maxTopicLivenessThresholdHours, so that hours * time.Hour cannot overflow.
 func (ac *KafkaConfig) TopicLivenessThresholdHours() int {
+	hours := ac.KafkaTopicRetentionHours
 	if ac.KafkaTopicLivenessThresholdHours > 0 {
-		return ac.KafkaTopicLivenessThresholdHours
+		hours = ac.KafkaTopicLivenessThresholdHours
 	}
-	return ac.KafkaTopicRetentionHours
+	return min(hours, maxTopicLivenessThresholdHours)
 }
 
 // GetKafkaConfig returns kafka config
