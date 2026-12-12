@@ -134,14 +134,26 @@ func (tm *TopicManager) Start() {
 		tm.Infof("Starting topic manager. Shard Number: %d", tm.shardNumber)
 		tm.startedAt = time.Now()
 		tm.LoadMetadata()
+		// The loop is registered before it is launched, so Close always waits for it. It is released only when the loop
+		// returns because the manager is closed, not when it panics and RunWithRestart starts it again.
+		tm.refreshLoop.Add(1)
 		safego.RunWithRestart(func() {
-			tm.refreshLoop.Add(1)
-			defer tm.refreshLoop.Done()
+			closedNormally := false
+			defer func() {
+				if closedNormally {
+					tm.refreshLoop.Done()
+				}
+			}()
 			ticker := time.NewTicker(time.Duration(tm.config.TopicManagerRefreshPeriodSec) * time.Second)
 			defer ticker.Stop()
 			for {
+				if tm.isClosed() {
+					closedNormally = true
+					return
+				}
 				select {
 				case <-tm.closed:
+					closedNormally = true
 					return
 				case changes := <-tm.repository.ChangesChannel():
 					// listener for destination changes
@@ -155,6 +167,17 @@ func (tm *TopicManager) Start() {
 				}
 			}
 		})
+	}
+}
+
+// isClosed tells whether Close has begun. A select with several ready cases picks one at random, so the refresh loop asks
+// this first: a closed manager must not start another refresh because a queued one happens to be ready as well.
+func (tm *TopicManager) isClosed() bool {
+	select {
+	case <-tm.closed:
+		return true
+	default:
+		return false
 	}
 }
 

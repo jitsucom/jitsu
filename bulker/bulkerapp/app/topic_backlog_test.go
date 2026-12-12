@@ -132,3 +132,10 @@ func TestRunLimited(t *testing.T) {
 		assert.LessOrEqual(t, calls, int32(8))
 	})
 }
+
+func TestIsClosed(t *testing.T) {
+	tm := &TopicManager{closed: make(chan struct{})}
+	assert.False(t, tm.isClosed())
+	close(tm.closed)
+	assert.True(t, tm.isClosed())
+}
