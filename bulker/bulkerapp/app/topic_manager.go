@@ -59,6 +59,8 @@ type TopicManager struct {
 
 	// backlogCache remembers for a while whether a stale-looking topic still has unread messages
 	backlogCache map[string]backlogCacheEntry
+	// backlogChecking is true while a background check of unread messages is running
+	backlogChecking bool
 
 	topicCache sync.Map // map[string]bool
 
@@ -142,6 +144,8 @@ func (tm *TopicManager) Start() {
 }
 
 func (tm *TopicManager) LoadMetadata() {
+	// the same cut-off decides which topics are checked for unread messages and which are retired
+	staleTopicsCutOff := time.Now().Add(-1 * time.Duration(tm.config.KafkaTopicRetentionHours) * time.Hour)
 	metadata, err := tm.kaftaAdminClient.GetMetadata(nil, true, tm.config.KafkaAdminMetadataTimeoutMs)
 	if err != nil {
 		metrics.TopicManagerError("load_metadata_error").Inc()
@@ -175,23 +179,22 @@ func (tm *TopicManager) LoadMetadata() {
 
 		var topicsWithBacklog types.Set[string]
 		if tm.config.StaleTopics {
-			topicsWithBacklog = tm.topicsWithBacklog(metadata, topicsLastMessageDates)
+			topicsWithBacklog = tm.topicsWithBacklog(metadata, topicsLastMessageDates, staleTopicsCutOff)
 		}
-		tm.processMetadata(metadata, topicsLastMessageDates, topicsWithBacklog)
+		tm.processMetadata(metadata, topicsLastMessageDates, topicsWithBacklog, staleTopicsCutOff)
 	}
 }
 
 // processMetadata starts and stops consumers according to the topics found in Kafka.
 // A topic whose newest message is older than the retention is stale and has no consumer, unless it still holds
 // unread messages (topicsWithBacklog): those must be read first.
-func (tm *TopicManager) processMetadata(metadata *kafka.Metadata, nonEmptyTopics map[string]*time.Time, topicsWithBacklog types.Set[string]) {
+func (tm *TopicManager) processMetadata(metadata *kafka.Metadata, nonEmptyTopics map[string]*time.Time, topicsWithBacklog types.Set[string], staleTopicsCutOff time.Time) {
 	tm.Lock()
 	defer tm.Unlock()
 	start := time.Now()
 	for k, v := range nonEmptyTopics {
 		tm.topicLastActiveDate[k] = v
 	}
-	staleTopicsCutOff := time.Now().Add(-1 * time.Duration(tm.config.KafkaTopicRetentionHours) * time.Hour)
 	var abandonedTopicsCount float64
 	var otherTopicsCount float64
 	topicsCountByMode := make(map[string]float64)

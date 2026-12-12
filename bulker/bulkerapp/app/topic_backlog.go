@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/confluentinc/confluent-kafka-go/v2/kafka"
+	"github.com/jitsucom/bulker/jitsubase/safego"
 	"github.com/jitsucom/bulker/jitsubase/types"
 )
 
@@ -30,40 +31,60 @@ type backlogCacheEntry struct {
 	checkedAt  time.Time
 }
 
+// partitionOffsets are the offsets that tell how much of a partition its consumer group has not read yet.
+type partitionOffsets struct {
+	// start and end are the first offset of the log and the offset after the last one.
+	start, end int64
+	// committed is the offset committed by the consumer group. A negative value means that the group has no committed offset.
+	committed int64
+	// failed is true when Kafka did not give the log offsets or the committed offset of the partition.
+	failed bool
+}
+
 // unreadOffsets returns the number of offsets of a partition that the consumer group has not read yet.
-// start and end are the first and the next offset of the log, committed is the offset committed by the group.
-// A negative committed offset means that the group has not committed anything: reading starts from the log start.
+// A group without a committed offset has nothing that could be called unread: it either never read the topic or its
+// offsets expired (Kafka deletes the offsets of a group that has been idle for offsets.retention.minutes), and in both
+// cases the retained log is not a backlog to be replayed.
 func unreadOffsets(start, end, committed int64) int64 {
-	position := committed
-	if position < start {
-		position = start
+	if committed < 0 {
+		return 0
 	}
+	position := max(committed, start)
 	if end <= position {
 		return 0
 	}
 	return end - position
 }
 
-// hasBacklog tells whether any partition has more unread offsets than staleBacklogTolerance.
-func hasBacklog(unreadByPartition []int64) bool {
-	for _, unread := range unreadByPartition {
-		if unread > staleBacklogTolerance {
-			return true
+// topicBacklog tells whether a topic has a backlog: more than staleBacklogTolerance unread offsets in any partition.
+// known is false when Kafka could not answer for some partition: the caller must not guess.
+func topicBacklog(partitions []partitionOffsets) (has bool, known bool) {
+	for _, p := range partitions {
+		if p.failed {
+			return false, false
+		}
+		if unreadOffsets(p.start, p.end, p.committed) > staleBacklogTolerance {
+			has = true
 		}
 	}
-	return false
+	return has, true
 }
 
 // topicsWithBacklog returns the topics that look stale (their newest message is older than the cut-off) but still hold
 // messages that their consumer group has not read yet. Such topics must keep their consumer: reading the backlog is
 // exactly what it is for, and dropping it leaves the messages unread until retention deletes them.
 //
-// Only topics whose consumer runs on this shard are checked, and an answer is reused for staleBacklogRecheckPeriod,
-// so the number of Kafka requests stays small however many idle topics the cluster has.
-func (tm *TopicManager) topicsWithBacklog(metadata *kafka.Metadata, lastMessageDates map[string]*time.Time) types.Set[string] {
+// It never waits for Kafka. It answers from what is known and starts a background check for topics that have no
+// answer or whose answer is older than staleBacklogRecheckPeriod; when the check is done, a metadata refresh is
+// requested so that the new answers are applied at once. Until a topic has an answer:
+//   - a topic that has a consumer keeps it (a drain that is in progress must not be interrupted by the first check);
+//   - a topic that has no consumer is treated as stale, as it was before the check existed.
+//
+// Only topics whose consumer runs on this shard are checked, so the number of Kafka requests stays small however many
+// idle topics the cluster has.
+func (tm *TopicManager) topicsWithBacklog(metadata *kafka.Metadata, lastMessageDates map[string]*time.Time, staleCutOff time.Time) types.Set[string] {
 	result := types.NewSet[string]()
 	now := time.Now()
-	cutoff := now.Add(-time.Duration(tm.config.KafkaTopicRetentionHours) * time.Hour)
 	partitions := make(map[string][]int32)
 	var toCheck []string
 
@@ -76,7 +97,7 @@ func (tm *TopicManager) topicsWithBacklog(metadata *kafka.Metadata, lastMessageD
 		if !ok {
 			last, ok = tm.topicLastActiveDate[topic]
 		}
-		if ok && last != nil && !last.Before(cutoff) {
+		if ok && last != nil && !last.Before(staleCutOff) {
 			// the topic is not stale
 			continue
 		}
@@ -90,18 +111,22 @@ func (tm *TopicManager) topicsWithBacklog(metadata *kafka.Metadata, lastMessageD
 		if startConsumer, _ := tm.startConsumerOnThisShard(topic, mode, destinationId, tableName, len(topicMetadata.Partitions)); !startConsumer {
 			continue
 		}
-		if entry, cached := tm.backlogCache[topic]; cached && now.Sub(entry.checkedAt) < staleBacklogRecheckPeriod {
+		entry, cached := tm.backlogCache[topic]
+		if cached {
 			if entry.hasBacklog {
 				result.Put(topic)
 			}
-			continue
+		} else if dstTopics, ok := tm.destinationTopics[destinationId]; ok && dstTopics.Contains(topic) {
+			result.Put(topic)
 		}
-		ids := make([]int32, 0, len(topicMetadata.Partitions))
-		for _, partition := range topicMetadata.Partitions {
-			ids = append(ids, partition.ID)
+		if !cached || now.Sub(entry.checkedAt) >= staleBacklogRecheckPeriod {
+			ids := make([]int32, 0, len(topicMetadata.Partitions))
+			for _, partition := range topicMetadata.Partitions {
+				ids = append(ids, partition.ID)
+			}
+			partitions[topic] = ids
+			toCheck = append(toCheck, topic)
 		}
-		partitions[topic] = ids
-		toCheck = append(toCheck, topic)
 	}
 	// forget topics that do not exist anymore
 	for topic := range tm.backlogCache {
@@ -109,42 +134,51 @@ func (tm *TopicManager) topicsWithBacklog(metadata *kafka.Metadata, lastMessageD
 			delete(tm.backlogCache, topic)
 		}
 	}
+	startCheck := len(toCheck) > 0 && !tm.backlogChecking
+	if startCheck {
+		tm.backlogChecking = true
+	}
 	tm.Unlock()
 
-	if len(toCheck) == 0 {
-		return result
+	if startCheck {
+		safego.Run(func() { tm.refreshBacklogCache(toCheck, partitions) })
 	}
+	return result
+}
+
+// refreshBacklogCache asks Kafka about the topics, stores the answers and requests a metadata refresh.
+func (tm *TopicManager) refreshBacklogCache(topics []string, partitions map[string][]int32) {
 	started := time.Now()
-	answers, err := tm.checkBacklog(toCheck, partitions)
+	answers, err := tm.checkBacklog(topics, partitions)
 	if err != nil {
 		tm.Errorf("Failed to check unread messages of stale topics: %v", err)
 	}
 	if elapsed := time.Since(started); elapsed > staleBacklogSlowCheck {
-		tm.Infof("Checking unread messages of %d stale topics took %v", len(toCheck), elapsed)
+		tm.Infof("Checking unread messages of %d stale topics took %v", len(topics), elapsed)
 	} else {
-		tm.Debugf("Checked unread messages of %d stale topics in %v", len(toCheck), elapsed)
+		tm.Debugf("Checked unread messages of %d stale topics in %v", len(topics), elapsed)
 	}
 	tm.Lock()
-	defer tm.Unlock()
-	for _, topic := range toCheck {
+	for _, topic := range topics {
 		has, known := answers[topic]
 		if !known {
-			// Kafka could not tell: keep the previous answer if there is one, otherwise behave as before the check existed
-			if entry, cached := tm.backlogCache[topic]; cached && entry.hasBacklog {
-				result.Put(topic)
-			}
+			// Kafka could not tell: the previous answer, if there is one, stays as it is. Without an answer the topic
+			// is checked again at the next refresh
 			continue
 		}
 		previous, cached := tm.backlogCache[topic]
-		tm.backlogCache[topic] = backlogCacheEntry{hasBacklog: has, checkedAt: now}
-		if has {
-			result.Put(topic)
-			if !cached || !previous.hasBacklog {
-				tm.Infof("Topic %s has no new messages for more than %d hours but still has unread messages. Consumer is kept", topic, tm.config.KafkaTopicRetentionHours)
-			}
+		tm.backlogCache[topic] = backlogCacheEntry{hasBacklog: has, checkedAt: started}
+		if has && (!cached || !previous.hasBacklog) {
+			tm.Infof("Topic %s has no new messages for more than %d hours but still has unread messages. Consumer is kept", topic, tm.config.KafkaTopicRetentionHours)
 		}
 	}
-	return result
+	tm.backlogChecking = false
+	tm.Unlock()
+	// apply the answers without waiting for the next periodic refresh
+	select {
+	case tm.refreshChan <- true:
+	default:
+	}
 }
 
 // checkBacklog asks Kafka for the log start, the log end and the committed offsets of the topics' partitions
@@ -203,6 +237,7 @@ func (tm *TopicManager) checkBacklog(topics []string, partitions map[string][]in
 		}
 	}
 
+	// committed offsets by topic and partition. A partition that Kafka failed to answer for is absent
 	committed := make(map[string]map[int32]int64, len(needCommitted))
 	var mu sync.Mutex
 	var firstErr error
@@ -232,6 +267,7 @@ func (tm *TopicManager) checkBacklog(topics []string, partitions map[string][]in
 				byPartition := make(map[int32]int64, len(group.Partitions))
 				for _, tp := range group.Partitions {
 					if tp.Error != nil {
+						// the request succeeded but not for this partition: its committed offset is unknown
 						continue
 					}
 					byPartition[tp.Partition] = int64(tp.Offset)
@@ -243,24 +279,21 @@ func (tm *TopicManager) checkBacklog(topics []string, partitions map[string][]in
 	wg.Wait()
 
 	for _, topic := range needCommitted {
-		unread := make([]int64, 0, len(partitions[topic]))
-		known := true
+		offsets := make([]partitionOffsets, 0, len(partitions[topic]))
 		for _, partition := range partitions[topic] {
-			e, okEnd := end[topicPartitionKey{topic, partition}]
-			s, okStart := start[topicPartitionKey{topic, partition}]
-			groupOffsets, okGroup := committed[topic]
-			if !okEnd || !okStart || !okGroup {
-				known = false
-				break
+			key := topicPartitionKey{topic, partition}
+			p := partitionOffsets{start: start[key], end: end[key]}
+			c, ok := committed[topic][partition]
+			if !ok {
+				// no answer for the group or for this partition: do not guess
+				p.failed = true
+			} else {
+				p.committed = c
 			}
-			c, hasCommitted := groupOffsets[partition]
-			if !hasCommitted {
-				c = -1
-			}
-			unread = append(unread, unreadOffsets(s, e, c))
+			offsets = append(offsets, p)
 		}
-		if known {
-			answers[topic] = hasBacklog(unread)
+		if has, known := topicBacklog(offsets); known {
+			answers[topic] = has
 		}
 	}
 	return answers, firstErr
