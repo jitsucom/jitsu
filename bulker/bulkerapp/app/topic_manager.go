@@ -57,6 +57,9 @@ type TopicManager struct {
 	staleTopics         types.Set[string]
 	allTopics           types.Set[string]
 
+	// backlogCache remembers for a while whether a stale-looking topic still has unread messages
+	backlogCache map[string]backlogCacheEntry
+
 	topicCache sync.Map // map[string]bool
 
 	//batch consumers by destinationId
@@ -96,6 +99,7 @@ func NewTopicManager(appContext *Context) (*TopicManager, error) {
 		kafkaBootstrapServer: appContext.config.KafkaBootstrapServers,
 		destinationTopics:    make(map[string]types.Set[string]),
 		topicLastActiveDate:  make(map[string]*time.Time),
+		backlogCache:         make(map[string]backlogCacheEntry),
 		batchProducer:        appContext.batchProducer,
 		streamProducer:       appContext.streamProducer,
 		eventsLogService:     appContext.eventsLogService,
@@ -169,11 +173,18 @@ func (tm *TopicManager) LoadMetadata() {
 			}
 		}
 
-		tm.processMetadata(metadata, topicsLastMessageDates)
+		var topicsWithBacklog types.Set[string]
+		if tm.config.StaleTopics {
+			topicsWithBacklog = tm.topicsWithBacklog(metadata, topicsLastMessageDates)
+		}
+		tm.processMetadata(metadata, topicsLastMessageDates, topicsWithBacklog)
 	}
 }
 
-func (tm *TopicManager) processMetadata(metadata *kafka.Metadata, nonEmptyTopics map[string]*time.Time) {
+// processMetadata starts and stops consumers according to the topics found in Kafka.
+// A topic whose newest message is older than the retention is stale and has no consumer, unless it still holds
+// unread messages (topicsWithBacklog): those must be read first.
+func (tm *TopicManager) processMetadata(metadata *kafka.Metadata, nonEmptyTopics map[string]*time.Time, topicsWithBacklog types.Set[string]) {
 	tm.Lock()
 	defer tm.Unlock()
 	start := time.Now()
@@ -198,7 +209,7 @@ func (tm *TopicManager) processMetadata(metadata *kafka.Metadata, nonEmptyTopics
 		var ok bool
 		if tm.config.StaleTopics {
 			lastMessageDate, ok := tm.topicLastActiveDate[topic]
-			if !ok || lastMessageDate.Before(staleTopicsCutOff) {
+			if (!ok || lastMessageDate.Before(staleTopicsCutOff)) && !topicsWithBacklog.Contains(topic) {
 				staleTopics.Put(topic)
 				tm.Debugf("Topic %s is stale. Last message date: %v", topic, lastMessageDate)
 				continue
