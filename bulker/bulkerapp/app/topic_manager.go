@@ -63,6 +63,8 @@ type TopicManager struct {
 	backlogChecking bool
 	// backlogClosing is set by Close: no background check starts after it
 	backlogClosing bool
+	// refreshLoop tracks the goroutine that refreshes metadata, so that Close can wait for it
+	refreshLoop sync.WaitGroup
 	// backlogWorker tracks the background check, so that Close can wait for it
 	backlogWorker sync.WaitGroup
 
@@ -126,6 +128,8 @@ func (tm *TopicManager) Start() {
 		tm.startedAt = time.Now()
 		tm.LoadMetadata()
 		safego.RunWithRestart(func() {
+			tm.refreshLoop.Add(1)
+			defer tm.refreshLoop.Done()
 			ticker := time.NewTicker(time.Duration(tm.config.TopicManagerRefreshPeriodSec) * time.Second)
 			defer ticker.Stop()
 			for {
@@ -782,6 +786,8 @@ func (tm *TopicManager) Close() error {
 		return nil
 	}
 	close(tm.closed)
+	// the refresh loop may be inside a Kafka call: let it finish before anything it uses is released
+	tm.refreshLoop.Wait()
 	// no background check starts after this point; wait for the one that runs before releasing what it uses
 	tm.Lock()
 	tm.backlogClosing = true

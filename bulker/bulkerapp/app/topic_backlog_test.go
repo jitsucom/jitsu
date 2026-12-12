@@ -1,6 +1,9 @@
 package app
 
 import (
+	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,4 +88,47 @@ func TestBacklogDecision(t *testing.T) {
 			assert.Equal(t, tc.expectedRecheck, recheck, "recheck")
 		})
 	}
+}
+
+func TestRunLimited(t *testing.T) {
+	items := make([]string, 200)
+	for i := range items {
+		items[i] = "topic"
+	}
+	t.Run("runs every item and never more than the limit at once", func(t *testing.T) {
+		var running, peak, calls int32
+		runLimited(context.Background(), items, 8, func(string) {
+			now := atomic.AddInt32(&running, 1)
+			for {
+				old := atomic.LoadInt32(&peak)
+				if now <= old || atomic.CompareAndSwapInt32(&peak, old, now) {
+					break
+				}
+			}
+			time.Sleep(time.Millisecond)
+			atomic.AddInt32(&calls, 1)
+			atomic.AddInt32(&running, -1)
+		})
+		assert.Equal(t, int32(200), calls)
+		assert.LessOrEqual(t, peak, int32(8))
+	})
+	t.Run("a canceled context starts nothing", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var calls int32
+		runLimited(ctx, items, 8, func(string) { atomic.AddInt32(&calls, 1) })
+		assert.Equal(t, int32(0), calls)
+	})
+	t.Run("cancellation while the slots are busy stops the remaining items", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var calls int32
+		var once sync.Once
+		runLimited(ctx, items, 4, func(string) {
+			atomic.AddInt32(&calls, 1)
+			once.Do(cancel)
+			time.Sleep(5 * time.Millisecond)
+		})
+		// the calls that were already started may finish, the rest of the 200 must not start
+		assert.LessOrEqual(t, calls, int32(8))
+	})
 }

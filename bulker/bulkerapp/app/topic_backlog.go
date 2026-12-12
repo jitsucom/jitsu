@@ -278,42 +278,36 @@ func (tm *TopicManager) checkBacklog(topics []string, partitions map[string][]in
 	committed := make(map[string]map[int32]int64, len(needCommitted))
 	var mu sync.Mutex
 	var firstErr error
-	var wg sync.WaitGroup
-	limit := make(chan struct{}, staleBacklogParallelRequests)
-	for _, topic := range needCommitted {
-		topic := topic
+	runLimited(ctx, needCommitted, staleBacklogParallelRequests, func(topic string) {
 		tps := make([]kafka.TopicPartition, 0, len(partitions[topic]))
 		for _, partition := range partitions[topic] {
 			tps = append(tps, kafka.TopicPartition{Topic: &topic, Partition: partition})
 		}
-		wg.Add(1)
-		limit <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-limit }()
-			res, err := tm.kaftaAdminClient.ListConsumerGroupOffsets(ctx, []kafka.ConsumerGroupTopicPartitions{{Group: topic, Partitions: tps}})
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				return
+		res, err := tm.kaftaAdminClient.ListConsumerGroupOffsets(ctx, []kafka.ConsumerGroupTopicPartitions{{Group: topic, Partitions: tps}})
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
 			}
-			for _, group := range res.ConsumerGroupsTopicPartitions {
-				byPartition := make(map[int32]int64, len(group.Partitions))
-				for _, tp := range group.Partitions {
-					if tp.Error != nil {
-						// the request succeeded but not for this partition: its committed offset is unknown
-						continue
-					}
-					byPartition[tp.Partition] = int64(tp.Offset)
+			return
+		}
+		for _, group := range res.ConsumerGroupsTopicPartitions {
+			byPartition := make(map[int32]int64, len(group.Partitions))
+			for _, tp := range group.Partitions {
+				if tp.Error != nil {
+					// the request succeeded but not for this partition: its committed offset is unknown
+					continue
 				}
-				committed[group.Group] = byPartition
+				byPartition[tp.Partition] = int64(tp.Offset)
 			}
-		}()
+			committed[group.Group] = byPartition
+		}
+	})
+	if firstErr == nil {
+		// groups that were not asked about because the scan was cancelled stay unknown
+		firstErr = ctx.Err()
 	}
-	wg.Wait()
 
 	for _, topic := range needCommitted {
 		offsets := make([]partitionOffsets, 0, len(partitions[topic]))
@@ -334,6 +328,35 @@ func (tm *TopicManager) checkBacklog(topics []string, partitions map[string][]in
 		}
 	}
 	return answers, firstErr
+}
+
+// runLimited calls fn for the items, at most limit calls at a time, and returns when all calls are done. When ctx is
+// canceled it stops scheduling: items that were not started are skipped, so that a scan that timed out or was
+// canceled by shutdown does not go on submitting requests.
+func runLimited(ctx context.Context, items []string, limit int, fn func(item string)) {
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, limit)
+loop:
+	for _, item := range items {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			break loop
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			if ctx.Err() != nil {
+				return
+			}
+			fn(item)
+		}()
+	}
+	wg.Wait()
 }
 
 type topicPartitionKey struct {
