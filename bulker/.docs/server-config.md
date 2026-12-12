@@ -214,6 +214,12 @@ e.g. if `BULKER_TOPIC_MANAGER_ALL_TABLE_TOKEN=all`, then a retry topic for desti
 
 Main topic retention time in hours.
 
+### `BULKER_KAFKA_TOPIC_LIVENESS_THRESHOLD_HOURS`
+
+*Optional, default value: `0` (use `BULKER_KAFKA_TOPIC_RETENTION_HOURS`)*
+
+Hours without new messages after which a topic is stale and, with `BULKER_STALE_TOPICS=true`, its consumer is removed. It does not change any topic's retention.
+
 ### `BULKER_KAFKA_TOPIC_SEGMENT_HOURS`
 
 *Optional, default value: `24` (1 day)*

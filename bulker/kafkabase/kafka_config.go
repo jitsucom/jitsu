@@ -28,6 +28,10 @@ type KafkaConfig struct {
 	KafkaTopicPrefix          string `mapstructure:"KAFKA_TOPIC_PREFIX" default:""`
 	KafkaFetchMessageMaxBytes int    `mapstructure:"KAFKA_FETCH_MESSAGE_MAX_BYTES" default:"1048576"`
 
+	// KafkaTopicLivenessThresholdHours is how long a topic may go without new messages before it counts as stale.
+	// 0 means the same as KafkaTopicRetentionHours.
+	KafkaTopicLivenessThresholdHours int `mapstructure:"KAFKA_TOPIC_LIVENESS_THRESHOLD_HOURS" default:"0"`
+
 	KafkaRetryTopicSegmentBytes              int    `mapstructure:"KAFKA_RETRY_TOPIC_SEGMENT_BYTES" default:"104857600"`
 	KafkaRetryTopicRetentionHours            int    `mapstructure:"KAFKA_RETRY_TOPIC_RETENTION_HOURS" default:"48"`
 	KafkaDeadTopicRetentionHours             int    `mapstructure:"KAFKA_DEAD_TOPIC_RETENTION_HOURS" default:"168"`
@@ -54,6 +58,15 @@ type KafkaConfig struct {
 
 	// Failover logger configuration
 	FailoverLoggerEnvConfig `mapstructure:",squash"`
+}
+
+// TopicLivenessThresholdHours returns the number of hours without new messages after which a topic is stale.
+// It falls back to the topic retention when KAFKA_TOPIC_LIVENESS_THRESHOLD_HOURS is not set.
+func (ac *KafkaConfig) TopicLivenessThresholdHours() int {
+	if ac.KafkaTopicLivenessThresholdHours > 0 {
+		return ac.KafkaTopicLivenessThresholdHours
+	}
+	return ac.KafkaTopicRetentionHours
 }
 
 // GetKafkaConfig returns kafka config
