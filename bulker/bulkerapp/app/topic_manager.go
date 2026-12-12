@@ -46,6 +46,10 @@ type TopicManager struct {
 	kafkaBootstrapServer string
 	//consumer         *kafka.Consumer
 	kaftaAdminClient *kafka.AdminClient
+	// backlogAdminClient is used only to read committed offsets of consumer groups for the stale topics check. It is
+	// derived from a consumer (see newBacklogAdminClient). Nil if it could not be created: the check is off then
+	backlogAdminClient *kafka.AdminClient
+	backlogConsumer    *kafka.Consumer
 
 	repository *Repository
 	cron       *Cron
@@ -56,6 +60,24 @@ type TopicManager struct {
 	abandonedTopics     types.Set[string]
 	staleTopics         types.Set[string]
 	allTopics           types.Set[string]
+
+	// backlogCache remembers for a while whether a stale-looking topic still has unread messages
+	backlogCache map[string]backlogCacheEntry
+	// backlogFreshSeen is when a refresh last saw a topic not stale: a scan that began before that must not store its
+	// result. Entries of topics that do not exist anymore are removed
+	backlogFreshSeen map[string]time.Time
+	// backlogChecking is true while a background check of unread messages is running
+	backlogChecking bool
+	// backlogClosing is set by Close: no background check starts after it
+	backlogClosing bool
+	// ctx is canceled by Close: Kafka admin requests of the manager use it, so that a request that is in flight does
+	// not hold the shutdown back for the whole admin timeout
+	ctx       context.Context
+	cancelCtx context.CancelFunc
+	// refreshLoop tracks the goroutine that refreshes metadata, so that Close can wait for it
+	refreshLoop sync.WaitGroup
+	// backlogWorker tracks the background check, so that Close can wait for it
+	backlogWorker sync.WaitGroup
 
 	topicCache sync.Map // map[string]bool
 
@@ -84,6 +106,17 @@ func NewTopicManager(appContext *Context) (*TopicManager, error) {
 
 	allTablesToken = appContext.config.TopicManagerAllTableToken
 
+	var backlogAdmin *kafka.AdminClient
+	var backlogConsumer *kafka.Consumer
+	if appContext.config.StaleTopics {
+		backlogAdmin, backlogConsumer, err = newBacklogAdminClient(appContext.kafkaConfig)
+		if err != nil {
+			// without it stale topics are retired by the age of their newest message alone, as before the check existed
+			base.Errorf("Unread messages of stale topics will not be checked: %v", err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
 	return &TopicManager{
 		Service:              base,
 		config:               appContext.config,
@@ -93,9 +126,13 @@ func NewTopicManager(appContext *Context) (*TopicManager, error) {
 		repository:           appContext.repository,
 		cron:                 appContext.cron,
 		kaftaAdminClient:     admin,
+		backlogAdminClient:   backlogAdmin,
+		backlogConsumer:      backlogConsumer,
 		kafkaBootstrapServer: appContext.config.KafkaBootstrapServers,
 		destinationTopics:    make(map[string]types.Set[string]),
 		topicLastActiveDate:  make(map[string]*time.Time),
+		backlogCache:         make(map[string]backlogCacheEntry),
+		backlogFreshSeen:     make(map[string]time.Time),
 		batchProducer:        appContext.batchProducer,
 		streamProducer:       appContext.streamProducer,
 		eventsLogService:     appContext.eventsLogService,
@@ -105,6 +142,8 @@ func NewTopicManager(appContext *Context) (*TopicManager, error) {
 		abandonedTopics:      types.NewSet[string](),
 		allTopics:            types.NewSet[string](),
 		closed:               make(chan struct{}),
+		ctx:                  ctx,
+		cancelCtx:            cancel,
 		refreshChan:          make(chan bool, 1),
 	}, nil
 }
@@ -115,12 +154,32 @@ func (tm *TopicManager) Start() {
 		tm.Infof("Starting topic manager. Shard Number: %d", tm.shardNumber)
 		tm.startedAt = time.Now()
 		tm.LoadMetadata()
+		// The loop is registered before it is launched, so Close always waits for it. It is released only when the loop
+		// returns because the manager is closed, not when it panics and RunWithRestart starts it again.
+		tm.refreshLoop.Add(1)
 		safego.RunWithRestart(func() {
+			closedNormally := false
+			defer func() {
+				if closedNormally {
+					tm.refreshLoop.Done()
+				}
+			}()
+			// Checked before anything that can panic (time.NewTicker panics on a non-positive period): a loop that is
+			// restarted after a panic must return once the manager is closed, or Close would wait for it forever
+			if tm.isClosed() {
+				closedNormally = true
+				return
+			}
 			ticker := time.NewTicker(time.Duration(tm.config.TopicManagerRefreshPeriodSec) * time.Second)
 			defer ticker.Stop()
 			for {
+				if tm.isClosed() {
+					closedNormally = true
+					return
+				}
 				select {
 				case <-tm.closed:
+					closedNormally = true
 					return
 				case changes := <-tm.repository.ChangesChannel():
 					// listener for destination changes
@@ -137,7 +196,20 @@ func (tm *TopicManager) Start() {
 	}
 }
 
+// isClosed tells whether Close has begun. A select with several ready cases picks one at random, so the refresh loop asks
+// this first: a closed manager must not start another refresh because a queued one happens to be ready as well.
+func (tm *TopicManager) isClosed() bool {
+	select {
+	case <-tm.closed:
+		return true
+	default:
+		return false
+	}
+}
+
 func (tm *TopicManager) LoadMetadata() {
+	// the same cut-off decides which topics are checked for unread messages and which are retired
+	staleTopicsCutOff := time.Now().Add(-1 * time.Duration(tm.config.KafkaTopicRetentionHours) * time.Hour)
 	metadata, err := tm.kaftaAdminClient.GetMetadata(nil, true, tm.config.KafkaAdminMetadataTimeoutMs)
 	if err != nil {
 		metrics.TopicManagerError("load_metadata_error").Inc()
@@ -155,7 +227,7 @@ func (tm *TopicManager) LoadMetadata() {
 				}
 			}
 			start := time.Now()
-			res, err := tm.kaftaAdminClient.ListOffsets(context.Background(), topicPartitionOffsets)
+			res, err := tm.kaftaAdminClient.ListOffsets(tm.ctx, topicPartitionOffsets)
 			if err != nil {
 				tm.Errorf("Error getting topic offsets: %v", err)
 			} else {
@@ -169,18 +241,24 @@ func (tm *TopicManager) LoadMetadata() {
 			}
 		}
 
-		tm.processMetadata(metadata, topicsLastMessageDates)
+		var topicsWithBacklog types.Set[string]
+		if tm.config.StaleTopics {
+			topicsWithBacklog = tm.topicsWithBacklog(metadata, topicsLastMessageDates, staleTopicsCutOff)
+		}
+		tm.processMetadata(metadata, topicsLastMessageDates, topicsWithBacklog, staleTopicsCutOff)
 	}
 }
 
-func (tm *TopicManager) processMetadata(metadata *kafka.Metadata, nonEmptyTopics map[string]*time.Time) {
+// processMetadata starts and stops consumers according to the topics found in Kafka.
+// A topic whose newest message is older than the retention is stale and has no consumer, unless it still holds
+// unread messages (topicsWithBacklog): those must be read first.
+func (tm *TopicManager) processMetadata(metadata *kafka.Metadata, nonEmptyTopics map[string]*time.Time, topicsWithBacklog types.Set[string], staleTopicsCutOff time.Time) {
 	tm.Lock()
 	defer tm.Unlock()
 	start := time.Now()
 	for k, v := range nonEmptyTopics {
 		tm.topicLastActiveDate[k] = v
 	}
-	staleTopicsCutOff := time.Now().Add(-1 * time.Duration(tm.config.KafkaTopicRetentionHours) * time.Hour)
 	var abandonedTopicsCount float64
 	var otherTopicsCount float64
 	topicsCountByMode := make(map[string]float64)
@@ -198,7 +276,7 @@ func (tm *TopicManager) processMetadata(metadata *kafka.Metadata, nonEmptyTopics
 		var ok bool
 		if tm.config.StaleTopics {
 			lastMessageDate, ok := tm.topicLastActiveDate[topic]
-			if !ok || lastMessageDate.Before(staleTopicsCutOff) {
+			if (!ok || lastMessageDate.Before(staleTopicsCutOff)) && !topicsWithBacklog.Contains(topic) {
 				staleTopics.Put(topic)
 				tm.Debugf("Topic %s is stale. Last message date: %v", topic, lastMessageDate)
 				continue
@@ -612,7 +690,7 @@ func (tm *TopicManager) ensureTopic(topicId string, partitions int, config map[s
 			currentPartitionsCount := len(m.Partitions)
 			if partitions > currentPartitionsCount {
 				tm.Infof("Topic %s has %d partitions. Increasing to %d", topicId, currentPartitionsCount, partitions)
-				_, err = tm.kaftaAdminClient.CreatePartitions(context.Background(), []kafka.PartitionsSpecification{
+				_, err = tm.kaftaAdminClient.CreatePartitions(tm.ctx, []kafka.PartitionsSpecification{
 					{
 						Topic:      topicId,
 						IncreaseTo: partitions,
@@ -670,7 +748,7 @@ func (tm *TopicManager) createDestinationTopic(topic string, config map[string]s
 		"compression.type": tm.config.KafkaTopicCompression,
 	}
 	utils.MapPutAll(topicConfig, config)
-	topicRes, err := tm.kaftaAdminClient.CreateTopics(context.Background(), []kafka.TopicSpecification{
+	topicRes, err := tm.kaftaAdminClient.CreateTopics(tm.ctx, []kafka.TopicSpecification{
 		{
 			Topic:         topic,
 			NumPartitions: 1,
@@ -713,7 +791,7 @@ func (tm *TopicManager) createTopic(topic string, partitions int, config map[str
 		"segment.ms":       fmt.Sprint(tm.config.KafkaTopicSegmentHours * 60 * 60 * 1000),
 	}
 	utils.MapPutAll(topicConfig, config)
-	topicRes, err := tm.kaftaAdminClient.CreateTopics(context.Background(), []kafka.TopicSpecification{
+	topicRes, err := tm.kaftaAdminClient.CreateTopics(tm.ctx, []kafka.TopicSpecification{
 		{
 			Topic:         topic,
 			NumPartitions: partitions,
@@ -764,7 +842,21 @@ func (tm *TopicManager) Close() error {
 		return nil
 	}
 	close(tm.closed)
+	tm.cancelCtx()
+	// the refresh loop may be inside a Kafka call: let it finish before anything it uses is released
+	tm.refreshLoop.Wait()
+	// no background check starts after this point; wait for the one that runs before releasing what it uses
+	tm.Lock()
+	tm.backlogClosing = true
+	tm.Unlock()
+	tm.backlogWorker.Wait()
 	close(tm.refreshChan)
+	if tm.backlogAdminClient != nil {
+		tm.backlogAdminClient.Close()
+	}
+	if tm.backlogConsumer != nil {
+		_ = tm.backlogConsumer.Close()
+	}
 	tm.kaftaAdminClient.Close()
 	//close all batch consumers
 	tm.Lock()
