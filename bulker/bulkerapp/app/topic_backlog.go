@@ -27,8 +27,25 @@ const (
 )
 
 type backlogCacheEntry struct {
+	// hasBacklog is the answer. It means something only if known is true
 	hasBacklog bool
-	checkedAt  time.Time
+	// known is false when Kafka could not answer: the attempt is remembered so that it is not repeated at once
+	known     bool
+	checkedAt time.Time
+}
+
+// backlogDecision tells whether a stale-looking topic keeps its consumer and whether Kafka must be asked again.
+// An answer is trusted only for staleBacklogRecheckPeriod. Without a trusted answer (none yet, expired or Kafka could
+// not give one) a topic that has a consumer keeps it, because a drain that is in progress must not be interrupted by
+// a missing answer, and a topic without a consumer is treated as stale, as it was before the check existed.
+func backlogDecision(entry backlogCacheEntry, cached bool, hasConsumer bool, now time.Time) (keep bool, recheck bool) {
+	if cached && now.Sub(entry.checkedAt) < staleBacklogRecheckPeriod {
+		if entry.known {
+			return entry.hasBacklog, false
+		}
+		return hasConsumer, false
+	}
+	return hasConsumer, true
 }
 
 // partitionOffsets are the offsets that tell how much of a partition its consumer group has not read yet.
@@ -74,11 +91,9 @@ func topicBacklog(partitions []partitionOffsets) (has bool, known bool) {
 // messages that their consumer group has not read yet. Such topics must keep their consumer: reading the backlog is
 // exactly what it is for, and dropping it leaves the messages unread until retention deletes them.
 //
-// It never waits for Kafka. It answers from what is known and starts a background check for topics that have no
-// answer or whose answer is older than staleBacklogRecheckPeriod; when the check is done, a metadata refresh is
-// requested so that the new answers are applied at once. Until a topic has an answer:
-//   - a topic that has a consumer keeps it (a drain that is in progress must not be interrupted by the first check);
-//   - a topic that has no consumer is treated as stale, as it was before the check existed.
+// It never waits for Kafka. It answers from what is known (see backlogDecision) and starts a background check for
+// topics that have no trusted answer; when the check has answers, a metadata refresh is requested so that they are
+// applied at once. A topic that is not stale anymore loses its answer.
 //
 // Only topics whose consumer runs on this shard are checked, so the number of Kafka requests stays small however many
 // idle topics the cluster has.
@@ -98,7 +113,8 @@ func (tm *TopicManager) topicsWithBacklog(metadata *kafka.Metadata, lastMessageD
 			last, ok = tm.topicLastActiveDate[topic]
 		}
 		if ok && last != nil && !last.Before(staleCutOff) {
-			// the topic is not stale
+			// the topic is not stale: an answer given while it was idle must not outlive the idle period
+			delete(tm.backlogCache, topic)
 			continue
 		}
 		destinationId, mode, tableName, err := ParseTopicId(topic)
@@ -112,14 +128,12 @@ func (tm *TopicManager) topicsWithBacklog(metadata *kafka.Metadata, lastMessageD
 			continue
 		}
 		entry, cached := tm.backlogCache[topic]
-		if cached {
-			if entry.hasBacklog {
-				result.Put(topic)
-			}
-		} else if dstTopics, ok := tm.destinationTopics[destinationId]; ok && dstTopics.Contains(topic) {
+		dstTopics, ok := tm.destinationTopics[destinationId]
+		keep, recheck := backlogDecision(entry, cached, ok && dstTopics.Contains(topic), now)
+		if keep {
 			result.Put(topic)
 		}
-		if !cached || now.Sub(entry.checkedAt) >= staleBacklogRecheckPeriod {
+		if recheck {
 			ids := make([]int32, 0, len(topicMetadata.Partitions))
 			for _, partition := range topicMetadata.Partitions {
 				ids = append(ids, partition.ID)
@@ -135,13 +149,21 @@ func (tm *TopicManager) topicsWithBacklog(metadata *kafka.Metadata, lastMessageD
 		}
 	}
 	startCheck := len(toCheck) > 0 && !tm.backlogChecking
+	if tm.backlogClosing {
+		startCheck = false
+	}
 	if startCheck {
 		tm.backlogChecking = true
+		// Close waits for the worker before it releases Kafka resources
+		tm.backlogWorker.Add(1)
 	}
 	tm.Unlock()
 
 	if startCheck {
-		safego.Run(func() { tm.refreshBacklogCache(toCheck, partitions) })
+		safego.Run(func() {
+			defer tm.backlogWorker.Done()
+			tm.refreshBacklogCache(toCheck, partitions)
+		})
 	}
 	return result
 }
@@ -158,23 +180,30 @@ func (tm *TopicManager) refreshBacklogCache(topics []string, partitions map[stri
 	} else {
 		tm.Debugf("Checked unread messages of %d stale topics in %v", len(topics), elapsed)
 	}
+	answered := false
 	tm.Lock()
 	for _, topic := range topics {
 		has, known := answers[topic]
 		if !known {
-			// Kafka could not tell: the previous answer, if there is one, stays as it is. Without an answer the topic
-			// is checked again at the next refresh
+			// Kafka could not tell: remember the attempt, so that the topic is asked about again only after
+			// staleBacklogRecheckPeriod and not at every refresh
+			tm.backlogCache[topic] = backlogCacheEntry{checkedAt: started}
 			continue
 		}
+		answered = true
 		previous, cached := tm.backlogCache[topic]
-		tm.backlogCache[topic] = backlogCacheEntry{hasBacklog: has, checkedAt: started}
-		if has && (!cached || !previous.hasBacklog) {
+		tm.backlogCache[topic] = backlogCacheEntry{hasBacklog: has, known: true, checkedAt: started}
+		if has && (!cached || !previous.known || !previous.hasBacklog) {
 			tm.Infof("Topic %s has no new messages for more than %d hours but still has unread messages. Consumer is kept", topic, tm.config.KafkaTopicRetentionHours)
 		}
 	}
 	tm.backlogChecking = false
 	tm.Unlock()
-	// apply the answers without waiting for the next periodic refresh
+	if !answered {
+		return
+	}
+	// apply the answers without waiting for the next periodic refresh. Close does not close refreshChan until this
+	// worker is done
 	select {
 	case tm.refreshChan <- true:
 	default:
@@ -187,6 +216,14 @@ func (tm *TopicManager) refreshBacklogCache(topics []string, partitions map[stri
 func (tm *TopicManager) checkBacklog(topics []string, partitions map[string][]int32) (map[string]bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), staleBacklogRequestTimeout)
 	defer cancel()
+	// do not hold the shutdown back for the whole request timeout
+	go func() {
+		select {
+		case <-tm.closed:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 
 	names := make([]string, len(topics))
 	copy(names, topics)

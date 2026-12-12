@@ -61,6 +61,10 @@ type TopicManager struct {
 	backlogCache map[string]backlogCacheEntry
 	// backlogChecking is true while a background check of unread messages is running
 	backlogChecking bool
+	// backlogClosing is set by Close: no background check starts after it
+	backlogClosing bool
+	// backlogWorker tracks the background check, so that Close can wait for it
+	backlogWorker sync.WaitGroup
 
 	topicCache sync.Map // map[string]bool
 
@@ -778,6 +782,11 @@ func (tm *TopicManager) Close() error {
 		return nil
 	}
 	close(tm.closed)
+	// no background check starts after this point; wait for the one that runs before releasing what it uses
+	tm.Lock()
+	tm.backlogClosing = true
+	tm.Unlock()
+	tm.backlogWorker.Wait()
 	close(tm.refreshChan)
 	tm.kaftaAdminClient.Close()
 	//close all batch consumers

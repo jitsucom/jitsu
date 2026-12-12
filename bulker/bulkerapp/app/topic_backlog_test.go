@@ -2,6 +2,7 @@ package app
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -51,6 +52,37 @@ func TestTopicBacklog(t *testing.T) {
 			has, known := topicBacklog(tc.partitions)
 			assert.Equal(t, tc.expectedHas, has)
 			assert.Equal(t, tc.expectedKnown, known)
+		})
+	}
+}
+
+func TestBacklogDecision(t *testing.T) {
+	now := time.Now()
+	fresh := now.Add(-staleBacklogRecheckPeriod / 2)
+	expired := now.Add(-2 * staleBacklogRecheckPeriod)
+	testCases := []struct {
+		desc            string
+		entry           backlogCacheEntry
+		cached          bool
+		hasConsumer     bool
+		expectedKeep    bool
+		expectedRecheck bool
+	}{
+		{desc: "no answer, consumer exists: keep it and ask", cached: false, hasConsumer: true, expectedKeep: true, expectedRecheck: true},
+		{desc: "no answer, no consumer: stale, ask", cached: false, hasConsumer: false, expectedKeep: false, expectedRecheck: true},
+		{desc: "fresh backlog answer", entry: backlogCacheEntry{hasBacklog: true, known: true, checkedAt: fresh}, cached: true, hasConsumer: false, expectedKeep: true, expectedRecheck: false},
+		{desc: "fresh no-backlog answer retires a running consumer", entry: backlogCacheEntry{known: true, checkedAt: fresh}, cached: true, hasConsumer: true, expectedKeep: false, expectedRecheck: false},
+		{desc: "expired no-backlog answer is not trusted: running consumer stays, ask again", entry: backlogCacheEntry{known: true, checkedAt: expired}, cached: true, hasConsumer: true, expectedKeep: true, expectedRecheck: true},
+		{desc: "expired backlog answer is not trusted either", entry: backlogCacheEntry{hasBacklog: true, known: true, checkedAt: expired}, cached: true, hasConsumer: false, expectedKeep: false, expectedRecheck: true},
+		{desc: "failed attempt just made: do not ask again yet, running consumer stays", entry: backlogCacheEntry{checkedAt: fresh}, cached: true, hasConsumer: true, expectedKeep: true, expectedRecheck: false},
+		{desc: "failed attempt just made, no consumer: stale, do not ask again yet", entry: backlogCacheEntry{checkedAt: fresh}, cached: true, hasConsumer: false, expectedKeep: false, expectedRecheck: false},
+		{desc: "failed attempt long ago: ask again", entry: backlogCacheEntry{checkedAt: expired}, cached: true, hasConsumer: true, expectedKeep: true, expectedRecheck: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			keep, recheck := backlogDecision(tc.entry, tc.cached, tc.hasConsumer, now)
+			assert.Equal(t, tc.expectedKeep, keep, "keep")
+			assert.Equal(t, tc.expectedRecheck, recheck, "recheck")
 		})
 	}
 }
