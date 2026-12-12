@@ -180,7 +180,7 @@ func (tm *TopicManager) processMetadata(metadata *kafka.Metadata, nonEmptyTopics
 	for k, v := range nonEmptyTopics {
 		tm.topicLastActiveDate[k] = v
 	}
-	staleTopicsCutOff := time.Now().Add(-1 * time.Duration(tm.config.KafkaTopicRetentionHours) * time.Hour)
+	staleTopicsCutOff := time.Now().Add(-1 * time.Duration(tm.config.TopicLivenessThresholdHours()) * time.Hour)
 	var abandonedTopicsCount float64
 	var otherTopicsCount float64
 	topicsCountByMode := make(map[string]float64)
