@@ -26,6 +26,33 @@ const (
 	staleBacklogParallelRequests = 8
 )
 
+// backlogConsumerGroup is the group id of the consumer that the admin client of the check is derived from. The consumer
+// never subscribes, so the group has no members and never commits anything.
+const backlogConsumerGroup = "bulker-stale-topics-backlog-check"
+
+// newBacklogAdminClient creates the admin client that reads committed offsets of consumer groups. It is derived from a
+// consumer that has a group id: librdkafka 2.16.0 handles a coordinator error in an offset lookup by dereferencing the
+// consumer group handle, which an admin client without a consumer lacks (fixed upstream after the 2.16.0 release).
+// The consumer must be closed after the admin client.
+func newBacklogAdminClient(kafkaConfig *kafka.ConfigMap) (*kafka.AdminClient, *kafka.Consumer, error) {
+	config := kafka.ConfigMap{}
+	for k, v := range *kafkaConfig {
+		config[k] = v
+	}
+	config["group.id"] = backlogConsumerGroup
+	config["enable.auto.commit"] = false
+	consumer, err := kafka.NewConsumer(&config)
+	if err != nil {
+		return nil, nil, err
+	}
+	admin, err := kafka.NewAdminClientFromConsumer(consumer)
+	if err != nil {
+		_ = consumer.Close()
+		return nil, nil, err
+	}
+	return admin, consumer, nil
+}
+
 type backlogCacheEntry struct {
 	// hasBacklog is the answer. It means something only if known is true
 	hasBacklog bool
@@ -99,6 +126,9 @@ func topicBacklog(partitions []partitionOffsets) (has bool, known bool) {
 // idle topics the cluster has.
 func (tm *TopicManager) topicsWithBacklog(metadata *kafka.Metadata, lastMessageDates map[string]*time.Time, staleCutOff time.Time) types.Set[string] {
 	result := types.NewSet[string]()
+	if tm.backlogAdminClient == nil {
+		return result
+	}
 	now := time.Now()
 	partitions := make(map[string][]int32)
 	var toCheck []string
@@ -276,7 +306,7 @@ func (tm *TopicManager) checkBacklog(topics []string, partitions map[string][]in
 		for _, partition := range partitions[topic] {
 			tps = append(tps, kafka.TopicPartition{Topic: &topic, Partition: partition})
 		}
-		res, err := tm.kaftaAdminClient.ListConsumerGroupOffsets(ctx, []kafka.ConsumerGroupTopicPartitions{{Group: topic, Partitions: tps}})
+		res, err := tm.backlogAdminClient.ListConsumerGroupOffsets(ctx, []kafka.ConsumerGroupTopicPartitions{{Group: topic, Partitions: tps}})
 		mu.Lock()
 		defer mu.Unlock()
 		if err != nil {

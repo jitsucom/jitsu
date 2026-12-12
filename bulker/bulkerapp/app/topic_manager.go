@@ -46,6 +46,10 @@ type TopicManager struct {
 	kafkaBootstrapServer string
 	//consumer         *kafka.Consumer
 	kaftaAdminClient *kafka.AdminClient
+	// backlogAdminClient is used only to read committed offsets of consumer groups for the stale topics check. It is
+	// derived from a consumer (see newBacklogAdminClient). Nil if it could not be created: the check is off then
+	backlogAdminClient *kafka.AdminClient
+	backlogConsumer    *kafka.Consumer
 
 	repository *Repository
 	cron       *Cron
@@ -99,6 +103,16 @@ func NewTopicManager(appContext *Context) (*TopicManager, error) {
 
 	allTablesToken = appContext.config.TopicManagerAllTableToken
 
+	var backlogAdmin *kafka.AdminClient
+	var backlogConsumer *kafka.Consumer
+	if appContext.config.StaleTopics {
+		backlogAdmin, backlogConsumer, err = newBacklogAdminClient(appContext.kafkaConfig)
+		if err != nil {
+			// without it stale topics are retired by the age of their newest message alone, as before the check existed
+			base.Errorf("Unread messages of stale topics will not be checked: %v", err)
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	return &TopicManager{
 		Service:              base,
@@ -109,6 +123,8 @@ func NewTopicManager(appContext *Context) (*TopicManager, error) {
 		repository:           appContext.repository,
 		cron:                 appContext.cron,
 		kaftaAdminClient:     admin,
+		backlogAdminClient:   backlogAdmin,
+		backlogConsumer:      backlogConsumer,
 		kafkaBootstrapServer: appContext.config.KafkaBootstrapServers,
 		destinationTopics:    make(map[string]types.Set[string]),
 		topicLastActiveDate:  make(map[string]*time.Time),
@@ -144,6 +160,12 @@ func (tm *TopicManager) Start() {
 					tm.refreshLoop.Done()
 				}
 			}()
+			// Checked before anything that can panic (time.NewTicker panics on a non-positive period): a loop that is
+			// restarted after a panic must return once the manager is closed, or Close would wait for it forever
+			if tm.isClosed() {
+				closedNormally = true
+				return
+			}
 			ticker := time.NewTicker(time.Duration(tm.config.TopicManagerRefreshPeriodSec) * time.Second)
 			defer ticker.Stop()
 			for {
@@ -825,6 +847,12 @@ func (tm *TopicManager) Close() error {
 	tm.Unlock()
 	tm.backlogWorker.Wait()
 	close(tm.refreshChan)
+	if tm.backlogAdminClient != nil {
+		tm.backlogAdminClient.Close()
+	}
+	if tm.backlogConsumer != nil {
+		_ = tm.backlogConsumer.Close()
+	}
 	tm.kaftaAdminClient.Close()
 	//close all batch consumers
 	tm.Lock()
