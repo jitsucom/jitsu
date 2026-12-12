@@ -61,6 +61,13 @@ type backlogCacheEntry struct {
 	checkedAt time.Time
 }
 
+// acceptBacklogResult tells whether the result of a scan that began at started still describes the topic. freshSeen is
+// when a metadata refresh last saw the topic not stale (the zero time if it has not): a scan that began before that used
+// a log end from before the new messages, and its answer would bring back "no backlog" for an idle period that is over.
+func acceptBacklogResult(freshSeen time.Time, started time.Time) bool {
+	return !freshSeen.After(started)
+}
+
 // backlogDecision tells whether a stale-looking topic keeps its consumer and whether Kafka must be asked again.
 // An answer is trusted only for staleBacklogRecheckPeriod. Without a trusted answer (none yet, expired or Kafka could
 // not give one) a topic that has a consumer keeps it, because a drain that is in progress must not be interrupted by
@@ -143,8 +150,10 @@ func (tm *TopicManager) topicsWithBacklog(metadata *kafka.Metadata, lastMessageD
 			last, ok = tm.topicLastActiveDate[topic]
 		}
 		if ok && last != nil && !last.Before(staleCutOff) {
-			// the topic is not stale: an answer given while it was idle must not outlive the idle period
+			// the topic is not stale: an answer given while it was idle must not outlive the idle period, and the
+			// result of a scan that is running now must not be stored either
 			delete(tm.backlogCache, topic)
+			tm.backlogFreshSeen[topic] = now
 			continue
 		}
 		destinationId, mode, tableName, err := ParseTopicId(topic)
@@ -178,6 +187,11 @@ func (tm *TopicManager) topicsWithBacklog(metadata *kafka.Metadata, lastMessageD
 			delete(tm.backlogCache, topic)
 		}
 	}
+	for topic := range tm.backlogFreshSeen {
+		if _, exists := metadata.Topics[topic]; !exists {
+			delete(tm.backlogFreshSeen, topic)
+		}
+	}
 	startCheck := len(toCheck) > 0 && !tm.backlogChecking
 	if tm.backlogClosing {
 		startCheck = false
@@ -201,7 +215,7 @@ func (tm *TopicManager) topicsWithBacklog(metadata *kafka.Metadata, lastMessageD
 // refreshBacklogCache asks Kafka about the topics, stores the answers and requests a metadata refresh.
 func (tm *TopicManager) refreshBacklogCache(topics []string, partitions map[string][]int32) {
 	started := time.Now()
-	answers, err := tm.checkBacklog(topics, partitions)
+	answers, skipped, err := tm.checkBacklog(topics, partitions)
 	if err != nil {
 		tm.Errorf("Failed to check unread messages of stale topics: %v", err)
 	}
@@ -213,8 +227,16 @@ func (tm *TopicManager) refreshBacklogCache(topics []string, partitions map[stri
 	answered := false
 	tm.Lock()
 	for _, topic := range topics {
+		if !acceptBacklogResult(tm.backlogFreshSeen[topic], started) {
+			// the topic got new messages after this scan began: its result describes the idle period that is over
+			continue
+		}
 		has, known := answers[topic]
 		if !known {
+			if skipped[topic] {
+				// the scan ran out of time before it asked about this topic: nothing failed, ask at the next refresh
+				continue
+			}
 			// Kafka could not tell: remember the attempt, so that the topic is asked about again only after
 			// staleBacklogRecheckPeriod and not at every refresh
 			tm.backlogCache[topic] = backlogCacheEntry{checkedAt: started}
@@ -242,8 +264,9 @@ func (tm *TopicManager) refreshBacklogCache(topics []string, partitions map[stri
 
 // checkBacklog asks Kafka for the log start, the log end and the committed offsets of the topics' partitions
 // (the consumer group of a topic has the topic's name) and tells for every topic whether it has a backlog.
-// A topic is missing from the result if Kafka could not answer for it.
-func (tm *TopicManager) checkBacklog(topics []string, partitions map[string][]int32) (map[string]bool, error) {
+// A topic is missing from the result if Kafka could not answer for it. skipped are the topics that were not asked about
+// at all because the scan ran out of time: they are not failures, and stay eligible for the next scan.
+func (tm *TopicManager) checkBacklog(topics []string, partitions map[string][]int32) (answers map[string]bool, skipped map[string]bool, err error) {
 	// tm.ctx is canceled by Close: the shutdown is not held back for the whole request timeout
 	ctx, cancel := context.WithTimeout(tm.ctx, staleBacklogRequestTimeout)
 	defer cancel()
@@ -261,14 +284,15 @@ func (tm *TopicManager) checkBacklog(topics []string, partitions map[string][]in
 	}
 	end, err := tm.listLogOffsets(ctx, latestRequest)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	start, err := tm.listLogOffsets(ctx, earliestRequest)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	answers := make(map[string]bool, len(names))
+	answers = make(map[string]bool, len(names))
+	skipped = make(map[string]bool)
 
 	// A log with no more than staleBacklogTolerance offsets cannot hold a backlog: no need to ask for committed offsets
 	var needCommitted []string
@@ -301,7 +325,7 @@ func (tm *TopicManager) checkBacklog(topics []string, partitions map[string][]in
 	committed := make(map[string]map[int32]int64, len(needCommitted))
 	var mu sync.Mutex
 	var firstErr error
-	runLimited(ctx, needCommitted, staleBacklogParallelRequests, func(topic string) {
+	asked := runLimited(ctx, needCommitted, staleBacklogParallelRequests, func(topic string) {
 		tps := make([]kafka.TopicPartition, 0, len(partitions[topic]))
 		for _, partition := range partitions[topic] {
 			tps = append(tps, kafka.TopicPartition{Topic: &topic, Partition: partition})
@@ -331,6 +355,17 @@ func (tm *TopicManager) checkBacklog(topics []string, partitions map[string][]in
 		// groups that were not asked about because the scan was cancelled stay unknown
 		firstErr = ctx.Err()
 	}
+	if len(asked) < len(needCommitted) {
+		askedSet := make(map[string]bool, len(asked))
+		for _, topic := range asked {
+			askedSet[topic] = true
+		}
+		for _, topic := range needCommitted {
+			if !askedSet[topic] {
+				skipped[topic] = true
+			}
+		}
+	}
 
 	for _, topic := range needCommitted {
 		offsets := make([]partitionOffsets, 0, len(partitions[topic]))
@@ -350,14 +385,16 @@ func (tm *TopicManager) checkBacklog(topics []string, partitions map[string][]in
 			answers[topic] = has
 		}
 	}
-	return answers, firstErr
+	return answers, skipped, firstErr
 }
 
 // runLimited calls fn for the items, at most limit calls at a time, and returns when all calls are done. When ctx is
 // canceled it stops scheduling: items that were not started are skipped, so that a scan that timed out or was
-// canceled by shutdown does not go on submitting requests.
-func runLimited(ctx context.Context, items []string, limit int, fn func(item string)) {
+// canceled by shutdown does not go on submitting requests. It returns the items fn was called for.
+func runLimited(ctx context.Context, items []string, limit int, fn func(item string)) []string {
 	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var started []string
 	slots := make(chan struct{}, limit)
 loop:
 	for _, item := range items {
@@ -376,10 +413,14 @@ loop:
 			if ctx.Err() != nil {
 				return
 			}
+			mu.Lock()
+			started = append(started, item)
+			mu.Unlock()
 			fn(item)
 		}()
 	}
 	wg.Wait()
+	return started
 }
 
 type topicPartitionKey struct {

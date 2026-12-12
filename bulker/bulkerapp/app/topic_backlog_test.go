@@ -97,7 +97,7 @@ func TestRunLimited(t *testing.T) {
 	}
 	t.Run("runs every item and never more than the limit at once", func(t *testing.T) {
 		var running, peak, calls int32
-		runLimited(context.Background(), items, 8, func(string) {
+		started := runLimited(context.Background(), items, 8, func(string) {
 			now := atomic.AddInt32(&running, 1)
 			for {
 				old := atomic.LoadInt32(&peak)
@@ -110,26 +110,30 @@ func TestRunLimited(t *testing.T) {
 			atomic.AddInt32(&running, -1)
 		})
 		assert.Equal(t, int32(200), calls)
+		assert.Len(t, started, 200)
 		assert.LessOrEqual(t, peak, int32(8))
 	})
 	t.Run("a canceled context starts nothing", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		var calls int32
-		runLimited(ctx, items, 8, func(string) { atomic.AddInt32(&calls, 1) })
+		started := runLimited(ctx, items, 8, func(string) { atomic.AddInt32(&calls, 1) })
 		assert.Equal(t, int32(0), calls)
+		assert.Empty(t, started)
 	})
 	t.Run("cancellation while the slots are busy stops the remaining items", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		var calls int32
 		var once sync.Once
-		runLimited(ctx, items, 4, func(string) {
+		started := runLimited(ctx, items, 4, func(string) {
 			atomic.AddInt32(&calls, 1)
 			once.Do(cancel)
 			time.Sleep(5 * time.Millisecond)
 		})
 		// the calls that were already started may finish, the rest of the 200 must not start
 		assert.LessOrEqual(t, calls, int32(8))
+		// what is reported as started is exactly what was called, so the rest can be told apart as skipped
+		assert.Equal(t, int(calls), len(started))
 	})
 }
 
@@ -138,4 +142,11 @@ func TestIsClosed(t *testing.T) {
 	assert.False(t, tm.isClosed())
 	close(tm.closed)
 	assert.True(t, tm.isClosed())
+}
+
+func TestAcceptBacklogResult(t *testing.T) {
+	scanStarted := time.Now()
+	assert.True(t, acceptBacklogResult(time.Time{}, scanStarted), "the topic was never seen fresh")
+	assert.True(t, acceptBacklogResult(scanStarted.Add(-time.Minute), scanStarted), "it was seen fresh before the scan began")
+	assert.False(t, acceptBacklogResult(scanStarted.Add(time.Second), scanStarted), "it got new messages after the scan began")
 }

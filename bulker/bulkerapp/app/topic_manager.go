@@ -63,6 +63,9 @@ type TopicManager struct {
 
 	// backlogCache remembers for a while whether a stale-looking topic still has unread messages
 	backlogCache map[string]backlogCacheEntry
+	// backlogFreshSeen is when a refresh last saw a topic not stale: a scan that began before that must not store its
+	// result. Entries of topics that do not exist anymore are removed
+	backlogFreshSeen map[string]time.Time
 	// backlogChecking is true while a background check of unread messages is running
 	backlogChecking bool
 	// backlogClosing is set by Close: no background check starts after it
@@ -129,6 +132,7 @@ func NewTopicManager(appContext *Context) (*TopicManager, error) {
 		destinationTopics:    make(map[string]types.Set[string]),
 		topicLastActiveDate:  make(map[string]*time.Time),
 		backlogCache:         make(map[string]backlogCacheEntry),
+		backlogFreshSeen:     make(map[string]time.Time),
 		batchProducer:        appContext.batchProducer,
 		streamProducer:       appContext.streamProducer,
 		eventsLogService:     appContext.eventsLogService,
