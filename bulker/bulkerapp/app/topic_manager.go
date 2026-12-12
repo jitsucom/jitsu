@@ -63,6 +63,10 @@ type TopicManager struct {
 	backlogChecking bool
 	// backlogClosing is set by Close: no background check starts after it
 	backlogClosing bool
+	// ctx is canceled by Close: Kafka admin requests of the manager use it, so that a request that is in flight does
+	// not hold the shutdown back for the whole admin timeout
+	ctx       context.Context
+	cancelCtx context.CancelFunc
 	// refreshLoop tracks the goroutine that refreshes metadata, so that Close can wait for it
 	refreshLoop sync.WaitGroup
 	// backlogWorker tracks the background check, so that Close can wait for it
@@ -95,6 +99,7 @@ func NewTopicManager(appContext *Context) (*TopicManager, error) {
 
 	allTablesToken = appContext.config.TopicManagerAllTableToken
 
+	ctx, cancel := context.WithCancel(context.Background())
 	return &TopicManager{
 		Service:              base,
 		config:               appContext.config,
@@ -117,6 +122,8 @@ func NewTopicManager(appContext *Context) (*TopicManager, error) {
 		abandonedTopics:      types.NewSet[string](),
 		allTopics:            types.NewSet[string](),
 		closed:               make(chan struct{}),
+		ctx:                  ctx,
+		cancelCtx:            cancel,
 		refreshChan:          make(chan bool, 1),
 	}, nil
 }
@@ -171,7 +178,7 @@ func (tm *TopicManager) LoadMetadata() {
 				}
 			}
 			start := time.Now()
-			res, err := tm.kaftaAdminClient.ListOffsets(context.Background(), topicPartitionOffsets)
+			res, err := tm.kaftaAdminClient.ListOffsets(tm.ctx, topicPartitionOffsets)
 			if err != nil {
 				tm.Errorf("Error getting topic offsets: %v", err)
 			} else {
@@ -634,7 +641,7 @@ func (tm *TopicManager) ensureTopic(topicId string, partitions int, config map[s
 			currentPartitionsCount := len(m.Partitions)
 			if partitions > currentPartitionsCount {
 				tm.Infof("Topic %s has %d partitions. Increasing to %d", topicId, currentPartitionsCount, partitions)
-				_, err = tm.kaftaAdminClient.CreatePartitions(context.Background(), []kafka.PartitionsSpecification{
+				_, err = tm.kaftaAdminClient.CreatePartitions(tm.ctx, []kafka.PartitionsSpecification{
 					{
 						Topic:      topicId,
 						IncreaseTo: partitions,
@@ -692,7 +699,7 @@ func (tm *TopicManager) createDestinationTopic(topic string, config map[string]s
 		"compression.type": tm.config.KafkaTopicCompression,
 	}
 	utils.MapPutAll(topicConfig, config)
-	topicRes, err := tm.kaftaAdminClient.CreateTopics(context.Background(), []kafka.TopicSpecification{
+	topicRes, err := tm.kaftaAdminClient.CreateTopics(tm.ctx, []kafka.TopicSpecification{
 		{
 			Topic:         topic,
 			NumPartitions: 1,
@@ -735,7 +742,7 @@ func (tm *TopicManager) createTopic(topic string, partitions int, config map[str
 		"segment.ms":       fmt.Sprint(tm.config.KafkaTopicSegmentHours * 60 * 60 * 1000),
 	}
 	utils.MapPutAll(topicConfig, config)
-	topicRes, err := tm.kaftaAdminClient.CreateTopics(context.Background(), []kafka.TopicSpecification{
+	topicRes, err := tm.kaftaAdminClient.CreateTopics(tm.ctx, []kafka.TopicSpecification{
 		{
 			Topic:         topic,
 			NumPartitions: partitions,
@@ -786,6 +793,7 @@ func (tm *TopicManager) Close() error {
 		return nil
 	}
 	close(tm.closed)
+	tm.cancelCtx()
 	// the refresh loop may be inside a Kafka call: let it finish before anything it uses is released
 	tm.refreshLoop.Wait()
 	// no background check starts after this point; wait for the one that runs before releasing what it uses

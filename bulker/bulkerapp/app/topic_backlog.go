@@ -214,16 +214,9 @@ func (tm *TopicManager) refreshBacklogCache(topics []string, partitions map[stri
 // (the consumer group of a topic has the topic's name) and tells for every topic whether it has a backlog.
 // A topic is missing from the result if Kafka could not answer for it.
 func (tm *TopicManager) checkBacklog(topics []string, partitions map[string][]int32) (map[string]bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), staleBacklogRequestTimeout)
+	// tm.ctx is canceled by Close: the shutdown is not held back for the whole request timeout
+	ctx, cancel := context.WithTimeout(tm.ctx, staleBacklogRequestTimeout)
 	defer cancel()
-	// do not hold the shutdown back for the whole request timeout
-	go func() {
-		select {
-		case <-tm.closed:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
 
 	names := make([]string, len(topics))
 	copy(names, topics)
