@@ -90,7 +90,7 @@ type Config struct {
 	EnableConsumers bool `mapstructure:"ENABLE_CONSUMERS" default:"true"`
 	// Close consumers for destinations with batch period > 60s to free up resources
 	SuspendConsumers bool `mapstructure:"SUSPEND_CONSUMERS" default:"false"`
-	// Delete consumers for topics not receiving events for longer than KAFKA_TOPIC_RETENTION_HOURS
+	// Delete consumers for topics not receiving events for longer than KAFKA_TOPIC_LIVENESS_THRESHOLD_HOURS (KAFKA_TOPIC_RETENTION_HOURS when it is not set)
 	StaleTopics bool `mapstructure:"STALE_TOPICS" default:"false"`
 	// # GRACEFUL SHUTDOWN
 	//Timeout that give running batch tasks time to finish during shutdown.
