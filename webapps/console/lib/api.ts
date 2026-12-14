@@ -27,6 +27,7 @@ import {
 } from "./server/oidc-token-service";
 import { OidcSessionData } from "./server/oidc-types";
 import { isSecure } from "./server/origin";
+import { loggableResponseObject, loggableUrl } from "./server/loggable-url";
 import {
   WorkspaceRoleType,
   hasPermission,
@@ -271,11 +272,7 @@ async function getUserFromOidcSession(req: NextApiRequest, res?: NextApiResponse
   }
 }
 
-export async function getUser(
-  res: NextApiResponse,
-  req: NextApiRequest,
-  checkRevoked?: boolean
-): Promise<SessionUser | undefined> {
+export async function getUser(res: NextApiResponse, req: NextApiRequest): Promise<SessionUser | undefined> {
   const bearerToken = getAuthBearerToken(req);
   if (bearerToken) {
     const [keyId, secret] = bearerToken.split(":");
@@ -341,7 +338,7 @@ export async function getUser(
   }
 
   if (isFirebaseEnabled()) {
-    return await getFirebaseUser(req, checkRevoked);
+    return await getFirebaseUser(req);
   }
   const session = await getServerSession(req, res, nextAuthConfig);
   return session ? getUserFromSession(session) : undefined;
@@ -410,9 +407,9 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
             log
               .atWarn()
               .log(
-                `rate limit exceeded: ${req.method} ${req.url} bucket=${rl.bucket} limit=${rl.limit} retryAfterSec=${
-                  rl.retryAfterSec
-                } user=${currentUser?.internalId ?? "anon"}`
+                `rate limit exceeded: ${req.method} ${loggableUrl(req.url)} bucket=${rl.bucket} limit=${
+                  rl.limit
+                } retryAfterSec=${rl.retryAfterSec} user=${currentUser?.internalId ?? "anon"}`
               );
             res.setHeader("Retry-After", String(rl.retryAfterSec));
             res.status(429).json({
@@ -429,7 +426,10 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
           // Fail closed: the limiter store is unavailable, so we reject rather than
           // silently letting everyone through. A future per-route failOpen flag can
           // carve exceptions when we need them.
-          log.atWarn().withCause(e).log(`rate limiter unavailable for ${req.method} ${req.url}`);
+          log
+            .atWarn()
+            .withCause(e)
+            .log(`rate limiter unavailable for ${req.method} ${loggableUrl(req.url)}`);
           res.setHeader("Retry-After", "5");
           res.status(503).json({
             error: "rate_limit_unavailable",
@@ -440,12 +440,19 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
       }
       let body = undefined;
       if (req.body && handler.types?.body) {
-        const parseResult = handler.types?.body.safeParse(
-          req.body ? prepareZodObjectForDeserialization(parseIfNeeded(req.body)) : undefined
-        );
+        // the message of a JSON parser quotes the start of what it could not read, so it is not passed on
+        let parsedBody: any;
+        try {
+          parsedBody = prepareZodObjectForDeserialization(parseIfNeeded(req.body));
+        } catch {
+          // A plain Error, as the parser's own SyntaxError was: the generic branch of the handler answers it (HTTP 500 with `error`,
+          // `details` and `stackArray`), so the answer keeps its shape, and the message does not carry the body.
+          throw new Error(`Can't parse request body for ${req.method} ${loggableUrl(req.url)}`);
+        }
+        const parseResult = handler.types?.body.safeParse(parsedBody);
 
         if (!parseResult.success) {
-          throw new ApiError(`Can't parse request body for ${req.method} ${req.url}`, {
+          throw new ApiError(`Can't parse request body for ${req.method} ${loggableUrl(req.url)}`, {
             responseObject: {
               zodError: parseResult.error,
               body: tryJson(req.body),
@@ -457,7 +464,7 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
         try {
           body = parseIfNeeded(req.body);
         } catch (e) {
-          throw new ApiError(`Body ${req.method} ${req.url} is not a JSON object: ${getErrorMessage(e)}`, {
+          throw new ApiError(`Body ${req.method} ${loggableUrl(req.url)} is not a JSON object`, {
             responseObject: {
               body: req.body,
             },
@@ -468,7 +475,7 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
       if (handler.types?.query) {
         const parseResult = safeParseWithDate(handler.types?.query, req.query);
         if (!parseResult.success) {
-          throw new ApiError(`Can't parse request query for ${req.method} ${req.url}`, {
+          throw new ApiError(`Can't parse request query for ${req.method} ${loggableUrl(req.url)}`, {
             responseObject: {
               zodError: parseResult.error,
             },
@@ -490,13 +497,13 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
           log
             .atDebug()
             .log(
-              `Api method zod mismatch at ${req.method} ${req.url}. Obj: ${JSON.stringify(
+              `Api method zod mismatch at ${req.method} ${loggableUrl(req.url)}. Obj: ${JSON.stringify(
                 result,
                 null,
                 2
               )}. Zod error: ${JSON.stringify(parseResult.error)}`
             );
-          throw new ApiError(`Response for ${req.method} ${req.url} doesn't match required schema`, {
+          throw new ApiError(`Response for ${req.method} ${loggableUrl(req.url)} doesn't match required schema`, {
             responseObject: {
               zodError: parseResult.error,
             },
@@ -520,17 +527,26 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
           log
             .atError()
             .withCause(e)
-            .log(`Request for ${req.method} ${req.url} failed - ${JSON.stringify(e.responseObject)}`);
+            .log(
+              `Request for ${req.method} ${loggableUrl(req.url)} failed - ${JSON.stringify(
+                loggableResponseObject(e.responseObject)
+              )}`
+            );
         } else {
           log
             .atError()
             .log(
-              `Request for ${req.method} ${req.url} failed - ${JSON.stringify(e.responseObject)}: ${errorBody.message}`
+              `Request for ${req.method} ${loggableUrl(req.url)} failed - ${JSON.stringify(
+                loggableResponseObject(e.responseObject)
+              )}: ${errorBody.message}`
             );
         }
         res.status(status).send(errorBody);
       } else {
-        log.atError().withCause(e).log(`Request for ${req.method} ${req.url} failed`);
+        log
+          .atError()
+          .withCause(e)
+          .log(`Request for ${req.method} ${loggableUrl(req.url)} failed`);
         res
           .status(500)
           .send({ error: tryJson(getErrorMessage(e)), details: e?.stack, stackArray: stackToArray(e?.stack) });
@@ -558,8 +574,16 @@ function stackToArray(stack?: string) {
   return lines.length > 0 ? lines.map(s => s.trim()) : undefined;
 }
 /** A key limited to one workspace or to a role has no business with anything that spans every workspace. */
-function isLimitedKey(user: SessionUser): boolean {
+export function isLimitedKey(user: SessionUser): boolean {
   return isKeyAuth(user) && !!(user.tokenWorkspaceId || user.tokenRole);
+}
+
+/**
+ * The workspace a key is limited to, if any. Lists of workspaces show only that one: the key cannot open the others, so it
+ * has no business seeing their names, slugs or feature flags.
+ */
+export function keyWorkspaceScope(user: SessionUser): string | undefined {
+  return isKeyAuth(user) ? user.tokenWorkspaceId || undefined : undefined;
 }
 
 /**
@@ -712,6 +736,45 @@ export async function verifyAccess(user: SessionUser, workspaceId: string) {
   }
 }
 
+/**
+ * Whether the profile carries the admin flag: the fallback of verifyAccess for a workspace the admin has not joined. A list
+ * for a key scoped to such a workspace uses it, since the key can open it. It is not a platform-admin check: a limited key is
+ * not a platform admin, see isPlatformAdmin.
+ */
+export async function hasAdminProfile(user: SessionUser): Promise<boolean> {
+  const userId = requireDefined(user.internalId, `internalId is not defined`);
+  return !!(await db.prisma().userProfile.findFirst({ where: { id: userId } }))?.admin;
+}
+
+/**
+ * A workspace carrying the `readonly` feature flag (set for billing enforcement, e.g. unpaid invoices, JITSU-123) rejects
+ * entity mutations at the API level; the UI lock alone is trivially bypassed with an API token. Reads stay open, and
+ * `manageUsers` deliberately stays role-gated only: inviting the teammate who holds the credit card must remain possible.
+ * Platform admins and service accounts bypass it; a limited key of an admin is not a platform admin here, whether the admin
+ * is a member of the workspace or reaches it through the admin fallback.
+ */
+async function assertNotBillingLocked(
+  user: SessionUser,
+  workspaceId: string,
+  userId: string,
+  role: WorkspaceRoleType,
+  requiredPermission: WorkspacePermissionsType
+): Promise<void> {
+  if (requiredPermission !== "editEntities" && requiredPermission !== "deleteEntities") {
+    return;
+  }
+  const workspace = await db.prisma().workspace.findFirst({
+    where: { id: workspaceId },
+    select: { featuresEnabled: true },
+  });
+  if (workspace?.featuresEnabled?.includes("readonly") && !(await isPlatformAdmin(user))) {
+    throw new ApiError(
+      `Workspace is in read-only mode due to billing issues. Please resolve them on the billing page to restore access.`,
+      { status: 403, responseObject: { workspaceId, userId, role, requiredPermission, readonly: true } }
+    );
+  }
+}
+
 export async function verifyAccessWithRole(
   user: SessionUser,
   workspaceId: string,
@@ -741,6 +804,8 @@ export async function verifyAccessWithRole(
   if (!access) {
     // Check if user is admin
     if ((await db.prisma().userProfile.findFirst({ where: { id: user.internalId } }))?.admin) {
+      // an unrestricted admin bypasses the billing lock; a limited key of an admin does not
+      await assertNotBillingLocked(user, workspaceId, userId, "owner", requiredPermission);
       return limitToTokenRole(user, {
         role: "owner",
         ...WorkspaceRolePermissions["owner"],
@@ -761,30 +826,7 @@ export async function verifyAccessWithRole(
     );
   }
 
-  // A workspace carrying the `readonly` feature flag (set for billing
-  // enforcement, e.g. unpaid invoices — JITSU-123) rejects entity mutations at
-  // the API level; the UI lock alone is trivially bypassed with an API token.
-  // Reads stay open, and `manageUsers` deliberately stays role-gated only —
-  // inviting the teammate who holds the credit card must remain possible.
-  // Jitsu admins and service accounts bypass via the short-circuits above.
-  if (requiredPermission === "editEntities" || requiredPermission === "deleteEntities") {
-    const workspace = await db.prisma().workspace.findFirst({
-      where: { id: workspaceId },
-      select: { featuresEnabled: true },
-    });
-    if (workspace?.featuresEnabled?.includes("readonly")) {
-      // Jitsu admins bypass readonly even when they hold an explicit
-      // workspaceAccess row (the earlier short-circuit only covers admins
-      // without one).
-      const isAdmin = (await db.prisma().userProfile.findFirst({ where: { id: user.internalId } }))?.admin;
-      if (!isAdmin) {
-        throw new ApiError(
-          `Workspace is in read-only mode due to billing issues. Please resolve them on the billing page to restore access.`,
-          { status: 403, responseObject: { workspaceId, userId, role, requiredPermission, readonly: true } }
-        );
-      }
-    }
-  }
+  await assertNotBillingLocked(user, workspaceId, userId, role, requiredPermission);
 
   return limitToTokenRole(user, {
     role,
