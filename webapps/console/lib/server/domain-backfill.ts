@@ -1,5 +1,5 @@
 import type { PrismaClient } from "@prisma/client";
-import { candidateNames, deletedWorkspaces, normalizeName } from "./domain-verification";
+import { candidateNames, deletedWorkspaces, markBackfillCompleted, normalizeName } from "./domain-verification";
 
 /**
  * JITSU-304 phase 1: grandfather every claim that exists today.
@@ -228,5 +228,9 @@ export async function backfillGrandfathered(
   report.conflicts.sort((a, b) => a.domain.localeCompare(b.domain));
   report.overlaps.sort((a, b) => byClaim(a.parent, b.parent) || byClaim(a.child, b.child));
   report.raced.sort(byClaim);
+  if (!dryRun) {
+    // the backfill has run to its end: from now on an empty set of served claims means that every claim was revoked, not that nothing was filled
+    await markBackfillCompleted(prisma, now);
+  }
   return report;
 }

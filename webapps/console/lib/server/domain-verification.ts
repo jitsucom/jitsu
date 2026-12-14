@@ -274,18 +274,49 @@ export async function isServedClaim(
   return row?.status === "verified" || row?.status === "grandfathered";
 }
 
+/** The name, in `GlobalProps`, of the record that a finished backfill leaves. */
+export const BACKFILL_MARKER = "domainClaimsBackfill";
+
 /**
- * The circuit breaker of `enforce`: true when the claim table holds no verified or grandfathered claim at all (the backfill has not run, or it failed).
- * Withholding every name of every workspace is an outage, not an enforcement: the export would carry no custom domain and the Caddy ask route would
+ * Records that the backfill ran to its end (not a dry run). It is how the circuit breaker below tells a claim table that was never filled from one
+ * whose claims were all revoked afterwards. `GlobalProps.name` is not unique, so this updates the rows of that name and creates one only if there is none.
+ */
+export async function markBackfillCompleted(
+  client: Pick<PrismaClient, "globalProps">,
+  now = new Date()
+): Promise<void> {
+  const value = { completedAt: now.toISOString() };
+  const updated = await client.globalProps.updateMany({ where: { name: BACKFILL_MARKER }, data: { value } });
+  if (updated.count === 0) {
+    await client.globalProps.create({ data: { name: BACKFILL_MARKER, value } });
+  }
+}
+
+export async function backfillCompleted(client: Pick<PrismaClient, "globalProps">): Promise<boolean> {
+  const marker = await client.globalProps.findFirst({ where: { name: BACKFILL_MARKER }, select: { id: true } });
+  return !!marker;
+}
+
+/**
+ * The circuit breaker of `enforce`: true when the claim table holds no verified or grandfathered claim and the backfill has never finished (it has not run,
+ * or it failed). Withholding every name of every workspace is an outage, not an enforcement: the export would carry no custom domain and the Caddy ask route would
  * refuse every certificate. The callers then behave as in `observe`, and this logs the state as an error so that it gets noticed. Same idea as
  * `enforce` without a key, which also degrades to `observe`.
+ *
+ * Once a backfill has finished (see `markBackfillCompleted`) an empty served set is no longer that state: it is what is left after an administrator revoked every
+ * claim, and enforcement stays on. Falling back to `observe` there would serve every name that has no proof, which is the opposite of what a revoke asks for.
  */
-export async function enforceWouldServeNothing(client: Pick<PrismaClient, "domainClaim">): Promise<boolean> {
+export async function enforceWouldServeNothing(
+  client: Pick<PrismaClient, "domainClaim" | "globalProps">
+): Promise<boolean> {
   const served = await client.domainClaim.findFirst({
     where: { status: { in: ["verified", "grandfathered"] } },
     select: { id: true },
   });
   if (served) {
+    return false;
+  }
+  if (await backfillCompleted(client)) {
     return false;
   }
   log
