@@ -99,6 +99,11 @@ describe("OpenAPI: Reverse ETL syncs", () => {
     // Flattening renames `details` to `details_status`, so an identity mapping of `details` sends no value.
     expect(description).toContain('`nestedObjects: "leaveAsIs"`');
     expect(description).toContain("`details_status`");
+    // The webhook row type turns a missing field into null; empty objects and arrays are not expanded.
+    expect(description).toContain("sends `null`");
+    expect(description).toContain("empty objects and arrays are kept");
+    // One blocked address blocks the whole hostname.
+    expect(description).toContain("every address its hostname resolves to must be public");
   });
 
   it("documents the create body with an example the route itself accepts", () => {

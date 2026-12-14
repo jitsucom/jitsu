@@ -53,8 +53,9 @@ export const route = createRoute()
       "(delivery is at-least-once), and give each sync its own destination; a destination already used by a sync cannot be reused. " +
       "The webhook destination's `method` must be `POST` (its default); any other method is rejected with 409. " +
       "An `http://` destination URL also needs `streamOptions.allowInsecureHttp: true`. " +
-      "The endpoint must be reachable on a public address: creating the sync only checks the URL's form, but delivery refuses private " +
-      "and internal addresses (`blocked_address`), so a sync pointed at one saves and then delivers nothing.\n" +
+      "The endpoint must be reachable on a public address, and every address its hostname resolves to must be public: creating the sync " +
+      "only checks the URL's form, but delivery refuses private and internal addresses (`blocked_address`), so a sync pointed at one " +
+      "saves and then delivers nothing.\n" +
       "- On Jitsu Cloud a webhook sync stores the rows of each run for recovery, so the workspace's storage duration " +
       "(data retention settings) must be above 0. Creating the sync succeeds either way, but with a storage duration of 0 the sync " +
       "is not scheduled and a manual run is refused with 409.\n" +
@@ -64,8 +65,8 @@ export const route = createRoute()
       "and name them with letters, digits and underscores, starting with a letter or underscore. An empty mapping is rejected. " +
       "The request schema also lists `data.objectMappings`, but a webhook sync does not support it and is rejected with 409: " +
       "shape nested objects in the model SQL and map the resulting column. A nested object built in SQL arrives as JSON only if the " +
-      'model has `nestedObjects: "leaveAsIs"` (the default); with `"flatten"` it is split into columns such as `details_status` first, ' +
-      "so mapping `details` sends no value.",
+      'model has `nestedObjects: "leaveAsIs"` (the default). With `"flatten"` a non-empty object is split into columns such as ' +
+      "`details_status` first, so mapping `details` sends `null`; empty objects and arrays are kept under their own name.",
     tags: ["reverse-sync"],
     query,
     body: z.object({ requestId: z.string().uuid(), sync: ReverseSyncInput }).strict(),
