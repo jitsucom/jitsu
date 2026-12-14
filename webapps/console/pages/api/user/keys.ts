@@ -112,11 +112,8 @@ const api: Api = {
       const data: { name?: string | null; expiresAt?: Date | null } = {};
       if (Object.prototype.hasOwnProperty.call(body, "name")) data.name = body.name ?? null;
       if (Object.prototype.hasOwnProperty.call(body, "expiresAt")) data.expiresAt = body.expiresAt ?? null;
-      const updated = await db.prisma().userApiToken.update({
-        where: { id: query.id },
-        data,
-        include: { oauthClient: { select: { name: true } } },
-      });
+      // MCP-aware update: a grant whose expiry is edited keeps its replay history in step with it (see oauth.ts).
+      const updated = await mcpServer.updateUserApiTokenWithMcpHistory(query.id, data);
       return {
         id: updated.id,
         hint: updated.hint,

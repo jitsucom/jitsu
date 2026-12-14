@@ -136,6 +136,11 @@ const ServerEnvSchema = ClientEnvSchema.extend({
   // Enable dynamic OIDC provider support
   DYNAMIC_OIDC_ENABLED: z.string().default("false").transform(isTruish),
 
+  // Let MCP clients register as public clients (token_endpoint_auth_method "none", no client secret) at /oauth/register and
+  // advertise it in the discovery document. Off, such a client gets a secret like any other, so the release can be rolled back
+  // without stranding public clients. Public clients that already exist keep working either way.
+  MCP_PUBLIC_CLIENTS_ENABLED: z.string().default("false").transform(isTruish),
+
   // Enable email/password login
   ENABLE_CREDENTIALS_LOGIN: z.string().default("false").transform(isTruish),
 

@@ -8,8 +8,9 @@ import { db } from "../db";
 import { consoleKv, type FireAndForget, type KvStore } from "../kv";
 import { clickhouse } from "../clickhouse";
 import { getServerLog } from "../log";
+import { getServerEnv } from "../serverEnv";
 import { AuthChecker } from "./auth";
-import { OAuthHandlers } from "./oauth";
+import { OAuthHandlers, PUBLIC_CLIENT_REFRESH_WINDOW_MS } from "./oauth";
 import { registerTools } from "./tools";
 import { ConfigObjectsService } from "../config-objects-service";
 import { EventsLogService } from "../events-log-service";
@@ -33,6 +34,10 @@ export interface McpServerDeps {
   pgPool?: Pool;
   accessTokenTtlSec?: number;
   refreshTokenTtlDays?: number;
+  /** Whether /oauth/register may create public clients. Defaults to the MCP_PUBLIC_CLIENTS_ENABLED env var (off). */
+  publicClientsEnabled?: () => boolean;
+  /** How long a replaced token of a public grant is kept at least, which limits its rotations (PUBLIC_CLIENT_REFRESH_LIMIT per window). Defaults to an hour, off with the rate limiter's master switch. */
+  refreshLimitWindowMs?: () => number | undefined;
   /** Override the fire-and-forget scheduler (e.g. pass `after` from next/server
    *  when running inside an App Router route handler). Defaults to a plain
    *  detached promise, safe in Pages Router and non-request contexts. */
@@ -59,6 +64,10 @@ export class McpServer {
       kv: deps.kv,
       accessTokenTtlSec: deps.accessTokenTtlSec ?? 3600,
       refreshTokenTtlDays: deps.refreshTokenTtlDays ?? 90,
+      publicClientsEnabled: deps.publicClientsEnabled ?? (() => getServerEnv().MCP_PUBLIC_CLIENTS_ENABLED),
+      refreshLimitWindowMs:
+        deps.refreshLimitWindowMs ??
+        (() => (getServerEnv().MINUTE_RATE_LIMIT_ENABLED ? PUBLIC_CLIENT_REFRESH_WINDOW_MS : undefined)),
     });
     this.auth = new AuthChecker(deps.prisma, deps.fireAndForget);
     this.configObjects = new ConfigObjectsService({ prisma: deps.prisma });
@@ -115,6 +124,12 @@ export class McpServer {
       }
     }
   };
+
+  // ─── Used by /api/user/keys PATCH handler ───────────────────────────────
+  updateUserApiTokenWithMcpHistory = (
+    refreshTokenId: string,
+    data: { name?: string | null; expiresAt?: Date | null }
+  ) => this.oauth.updateUserApiTokenWithMcpHistory(refreshTokenId, data);
 
   // ─── Used by /api/user/keys DELETE handler ──────────────────────────────
   deleteUserApiTokenWithMcpCascade = (refreshTokenId: string) =>
