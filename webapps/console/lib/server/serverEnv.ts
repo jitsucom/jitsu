@@ -136,6 +136,11 @@ const ServerEnvSchema = ClientEnvSchema.extend({
   // Enable dynamic OIDC provider support
   DYNAMIC_OIDC_ENABLED: z.string().default("false").transform(isTruish),
 
+  // Let MCP clients register as public clients (token_endpoint_auth_method "none", no client secret) at /oauth/register and
+  // advertise it in the discovery document. Off, such a client gets a secret like any other, so the release can be rolled back
+  // without stranding public clients. Public clients that already exist keep working either way.
+  MCP_PUBLIC_CLIENTS_ENABLED: z.string().default("false").transform(isTruish),
+
   // Enable email/password login
   ENABLE_CREDENTIALS_LOGIN: z.string().default("false").transform(isTruish),
 
@@ -416,6 +421,10 @@ const ServerEnvSchema = ClientEnvSchema.extend({
   MINUTE_RATE_LIMIT_ENABLED: z.string().default("true").transform(isTruish),
   AUTH_ATTEMPT_RATE_LIMIT: z.coerce.number().int().positive().default(60),
   AUTH_SESSION_RATE_LIMIT: z.coerce.number().int().positive().default(300),
+  // The per-address limits of the authentication endpoints charge the address in X-Real-IP, which the production ingress sets.
+  // A console that callers reach directly (the stock Docker Compose setup) must set this to false, or callers pick the
+  // address they are charged to; the address of the connection is used instead.
+  AUTH_TRUST_X_REAL_IP: z.string().default("true").transform(isTruish),
 
   // Base per-minute budget. All (auth class × HTTP method) limits derive
   // from this number via fixed multipliers (see MULTIPLIERS in
