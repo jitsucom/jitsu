@@ -229,8 +229,16 @@ export async function backfillGrandfathered(
   report.overlaps.sort((a, b) => byClaim(a.parent, b.parent) || byClaim(a.child, b.child));
   report.raced.sort(byClaim);
   if (!dryRun) {
-    // the backfill has run to its end: from now on an empty set of served claims means that every claim was revoked, not that nothing was filled
-    await markBackfillCompleted(prisma, now);
+    // The backfill has run to its end and a claim is served: from now on an empty set of served claims means that every claim was revoked, not
+    // that nothing was filled. A backfill that served nothing (every name is a conflict, or no name is configured) leaves no record: enforce
+    // would withhold every name of an installation that has not got one proven, which is what the circuit breaker is there to prevent.
+    const served = await prisma.domainClaim.findFirst({
+      where: { status: { in: ["verified", "grandfathered"] } },
+      select: { id: true },
+    });
+    if (served) {
+      await markBackfillCompleted(prisma, now);
+    }
   }
   return report;
 }
