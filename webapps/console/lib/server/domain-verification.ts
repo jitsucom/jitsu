@@ -618,12 +618,9 @@ export async function verifyClaim(
     await markClaimsServed(client, now);
   };
   try {
-    // together, so that the name is never without an owner in between and the old holder is not demoted if the new one cannot be recorded
-    if (lapsed) {
-      await prisma.$transaction(tx => record(tx));
-    } else {
-      await record(prisma);
-    }
+    // together, so that the name is never without an owner in between, the old holder is not demoted if the new one cannot be recorded, and a claim
+    // is never served without the record that a claim has been served (a revoke of it would then switch enforcement off)
+    await prisma.$transaction(tx => record(tx));
   } catch (e: any) {
     // the partial unique index (prisma/domain-claim.sql): another workspace was recorded between the check and the write, or the holder changed
     if (e?.code === "P2002" || e instanceof HolderChanged) {

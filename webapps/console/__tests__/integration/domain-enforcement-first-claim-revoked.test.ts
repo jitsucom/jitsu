@@ -147,4 +147,40 @@ describe("the first claim that is ever served", () => {
     const owner = await prisma().domainClaim.findFirst({ where: { domain: n, status: "verified" } });
     expect(owner?.workspaceId).toBe(taker.workspace.id);
   });
+
+  it("a verification and its record are committed together: when the record cannot be written, the claim is not left served", async () => {
+    await resetServedState();
+    const n = name("atomic");
+    const a = await streamWith(n);
+    // a client whose record write fails, on the connection itself and inside a transaction taken from it
+    const failingRecord = (real: any) => ({
+      findFirst: (...args: any[]) => real.findFirst(...args),
+      create: async () => {
+        throw new Error("the record could not be written");
+      },
+    });
+    const withFailingRecord = (client: any): any =>
+      new Proxy(client, {
+        get(target, key) {
+          if (key === "globalProps") return failingRecord(target.globalProps);
+          if (key === "$transaction") {
+            return (fn: any, ...rest: any[]) => target.$transaction((tx: any) => fn(withFailingRecord(tx)), ...rest);
+          }
+          const value = Reflect.get(target, key, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    await expect(
+      verifyClaim(withFailingRecord(prisma()), a.workspace.id, n, {
+        resolver: hosting({ [`_jitsu-challenge.${n}`]: [challengeValue(KEY, a.workspace.id, n)] }),
+        keys: [KEY],
+      })
+    ).rejects.toThrow("the record could not be written");
+    const row = await prisma().domainClaim.findUnique({
+      where: { workspaceId_domain: { workspaceId: a.workspace.id, domain: n } },
+    });
+    // a claim that is served with no record is what lets the next revoke switch enforcement off
+    expect(row?.status === "verified" || row?.status === "grandfathered").toBe(false);
+    expect(await claimsEverServed(prisma())).toBe(false);
+  });
 });
