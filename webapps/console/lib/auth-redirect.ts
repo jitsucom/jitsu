@@ -36,6 +36,29 @@ export function extractReturnUrl(req: any): string | null {
 }
 
 /**
+ * True for a path on this origin: it starts with a single "/" and cannot be read as another host.
+ */
+export function isLocalPath(url: string): boolean {
+  if (!url.startsWith("/") || url.startsWith("//")) {
+    return false;
+  }
+  // A browser reads a backslash as a slash, and drops tabs and newlines from a URL: "/\evil.example" and
+  // "/<tab>/evil.example" both mean "//evil.example", another host. No path of ours has either.
+  if (/[\\\u0000-\u001f\u007f]/.test(url)) {
+    return false;
+  }
+  // and whatever it is, it has to resolve to this origin. Once the checks above pass the parser always keeps the base origin
+  // (a brute force over hostile strings found none that leaves it), so this is defence in depth and has no test of its own.
+  // A raw backslash is refused anywhere in the string, also after "?" or "#": such a deep link falls back to "/" after sign-in,
+  // which is the safe side, and nothing in the console builds one.
+  try {
+    return new URL(url, "http://local.invalid").origin === "http://local.invalid";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Validates and sanitizes a return URL
  * we do not allow absolute URLs to prevent open redirects
  * @param returnUrl URL to validate
@@ -47,7 +70,7 @@ export function validateReturnUrl(returnUrl: string): string | undefined {
   }
 
   // Allow relative URLs
-  if (returnUrl.startsWith("/") && !returnUrl.startsWith("//")) {
+  if (isLocalPath(returnUrl)) {
     // Ensure it's not an auth page
     const authPaths = ["/signin", "/signup", "/reset-password"];
     if (authPaths.some(path => returnUrl.startsWith(path))) {
@@ -100,4 +123,48 @@ export function addReturnUrlToSignin(signinUrl: string, returnUrl: string | null
   const url = new URL(signinUrl, window.location.origin);
   url.searchParams.set("callbackUrl", validatedUrl);
   return url.toString();
+}
+
+/**
+ * The path to open for a `backTo` query value: the workspace prefix followed by the value, or undefined when the value is
+ * missing or not safe to follow (the caller then keeps its own fallback, such as the list page or router.back()).
+ *
+ * A `backTo` comes from the address bar, so it is the caller of the page who chooses it. The workspace prefix in front of it
+ * does not make it safe: a dot segment climbs out of the prefix, and a browser drops tabs and newlines from a URL, so a
+ * value built from them can turn "/<workspace>/..", then a gap, then "/host" into a protocol-relative URL of another host.
+ * The value therefore has to be a path on this origin (no control characters, no backslash, no "//"), has to have no dot
+ * segment and no square bracket in its path (plain or percent-encoded), and has to resolve under the workspace prefix.
+ */
+export function resolveBackTo(slugOrId: string, backTo: unknown): string | undefined {
+  if (typeof backTo !== "string" || !isLocalPath(backTo)) {
+    return undefined;
+  }
+  for (const segment of backTo.split(/[?#]/, 1)[0].split("/")) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return undefined;
+    }
+    if (decoded === "." || decoded === "..") {
+      return undefined;
+    }
+    // Next reads a bracketed segment of a path as a route parameter and fills it in from the query of the same address when it
+    // resolves the destination, after this check: "/[a]/x?a=.." becomes "/<workspace>/../x". No path of ours has a bracket.
+    if (/[[\]]/.test(decoded)) {
+      return undefined;
+    }
+  }
+  const target = `/${slugOrId}${backTo}`;
+  try {
+    const base = "http://local.invalid";
+    const prefix = new URL(`/${slugOrId}`, base).pathname;
+    const resolved = new URL(target, base);
+    if (resolved.origin !== base || !(resolved.pathname === prefix || resolved.pathname.startsWith(`${prefix}/`))) {
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  return target;
 }
