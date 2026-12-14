@@ -163,58 +163,79 @@ export async function backfillGrandfathered(
       where: { domain: { in: [...claimants.keys()] }, workspaceId: { in: [...gone] } },
     });
   }
+  type Outcome = "written" | "alreadyVerified" | "alreadyGrandfathered" | "raced";
+  // One claim, with the record that a claim has been served when it is the first one this run serves. Both are committed together (the caller runs this in a
+  // transaction), so that a run that stops after its first claim cannot leave a served claim without the record.
+  const promote = async (
+    client: Pick<PrismaClient, "domainClaim" | "globalProps">,
+    w: Claim,
+    withRecord: boolean
+  ): Promise<Outcome> => {
+    // The claims were read a moment ago. Only a row that is still `pending` is turned into a grandfathered one, and a name with
+    // no row gets one without touching a row that appeared since: a proof recorded in between (an editor pressing Verify) is
+    // kept, with where it matched and the value.
+    const turned = await client.domainClaim.updateMany({
+      where: { workspaceId: w.workspaceId, domain: w.domain, status: "pending" },
+      data: { status: "grandfathered", verifiedAt: now, verifiedVia: null, verifiedValue: null, lastError: null },
+    });
+    let written = turned.count > 0;
+    if (!written) {
+      const created = await client.domainClaim.createMany({
+        data: [{ workspaceId: w.workspaceId, domain: w.domain, status: "grandfathered", verifiedAt: now }],
+        skipDuplicates: true,
+      });
+      written = created.count > 0;
+    }
+    if (!written) {
+      // The insert wrote nothing: a row exists now, or another workspace owns the name (skipDuplicates also swallows the unique
+      // index of the one-owner rule). Say what is the case instead of that the workspace is covered.
+      const where = { workspaceId_domain: { workspaceId: w.workspaceId, domain: w.domain } };
+      let row = await client.domainClaim.findUnique({ where });
+      if (row?.status === "pending") {
+        // a pending claim was recorded between the update and the insert (an editor saved the stream)
+        const again = await client.domainClaim.updateMany({
+          where: { workspaceId: w.workspaceId, domain: w.domain, status: "pending" },
+          data: { status: "grandfathered", verifiedAt: now, verifiedVia: null, verifiedValue: null, lastError: null },
+        });
+        written = again.count > 0;
+        if (!written) {
+          row = await client.domainClaim.findUnique({ where });
+        }
+      }
+      if (!written) {
+        if (row?.status === "verified") return "alreadyVerified";
+        if (row?.status === "grandfathered") return "alreadyGrandfathered";
+        // no usable row of ours and nothing was written: another workspace became the owner after the check above
+        return "raced";
+      }
+    }
+    if (withRecord) {
+      await markClaimsServed(client, now);
+    }
+    return "written";
+  };
+  // true once a claim of this run is committed together with the record, so that the next ones do not look for it again
+  let recorded = false;
   for (const w of toWrite) {
     if (dryRun) {
       report.grandfathered.push(w);
       continue;
     }
     try {
-      // The claims were read a moment ago. Only a row that is still `pending` is turned into a grandfathered one, and a name with
-      // no row gets one without touching a row that appeared since: a proof recorded in between (an editor pressing Verify) is
-      // kept, with where it matched and the value.
-      const turned = await prisma.domainClaim.updateMany({
-        where: { workspaceId: w.workspaceId, domain: w.domain, status: "pending" },
-        data: { status: "grandfathered", verifiedAt: now, verifiedVia: null, verifiedValue: null, lastError: null },
-      });
-      let written = turned.count > 0;
-      if (!written) {
-        const created = await prisma.domainClaim.createMany({
-          data: [{ workspaceId: w.workspaceId, domain: w.domain, status: "grandfathered", verifiedAt: now }],
-          skipDuplicates: true,
-        });
-        written = created.count > 0;
+      const outcome = await prisma.$transaction(tx => promote(tx, w, !recorded));
+      if (outcome === "written") {
+        recorded = true;
+        report.grandfathered.push(w);
+      } else if (outcome === "alreadyVerified") {
+        report.alreadyVerified.push({ domain: w.domain, workspaceId: w.workspaceId });
+      } else if (outcome === "alreadyGrandfathered") {
+        report.alreadyGrandfathered.push({ domain: w.domain, workspaceId: w.workspaceId });
+      } else {
+        report.raced.push({ domain: w.domain, workspaceId: w.workspaceId });
       }
-      if (!written) {
-        // The insert wrote nothing: a row exists now, or another workspace owns the name (skipDuplicates also swallows the unique
-        // index of the one-owner rule). Say what is the case instead of that the workspace is covered.
-        const where = { workspaceId_domain: { workspaceId: w.workspaceId, domain: w.domain } };
-        let row = await prisma.domainClaim.findUnique({ where });
-        if (row?.status === "pending") {
-          // a pending claim was recorded between the update and the insert (an editor saved the stream)
-          const again = await prisma.domainClaim.updateMany({
-            where: { workspaceId: w.workspaceId, domain: w.domain, status: "pending" },
-            data: { status: "grandfathered", verifiedAt: now, verifiedVia: null, verifiedValue: null, lastError: null },
-          });
-          written = again.count > 0;
-          if (!written) {
-            row = await prisma.domainClaim.findUnique({ where });
-          }
-        }
-        if (!written) {
-          if (row?.status === "verified") {
-            report.alreadyVerified.push({ domain: w.domain, workspaceId: w.workspaceId });
-          } else if (row?.status === "grandfathered") {
-            report.alreadyGrandfathered.push({ domain: w.domain, workspaceId: w.workspaceId });
-          } else {
-            // no usable row of ours and nothing was written: another workspace became the owner after the check above
-            report.raced.push({ domain: w.domain, workspaceId: w.workspaceId });
-          }
-          continue;
-        }
-      }
-      report.grandfathered.push(w);
     } catch (e: any) {
-      // the partial unique index (prisma/domain-claim.sql): another workspace became the owner after the check above
+      // the partial unique index (prisma/domain-claim.sql): another workspace became the owner after the check above. The claim and the record of
+      // its transaction are rolled back together, so the next claim of this run carries the record again.
       if (e?.code !== "P2002") {
         throw e;
       }

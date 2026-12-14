@@ -12,6 +12,7 @@ import {
   applyTakeover,
   assertPendingLimit,
   deletedWorkspaces,
+  enforceWouldServeNothing,
   HolderChanged,
   normalizeName,
   planTakeover,
@@ -37,7 +38,7 @@ export function checkDomain(domain: string): boolean {
 export async function isDomainAvailable(
   domain: string,
   workspace: z.infer<typeof WorkspaceDbModel>,
-  client: Pick<PrismaClient, "$queryRaw" | "domainClaim" | "workspace"> = db.prisma()
+  client: Pick<PrismaClient, "$queryRaw" | "domainClaim" | "workspace" | "globalProps"> = db.prisma()
 ): Promise<DomainAvailability> {
   const workspaceId = workspace.id;
   const siblings = (workspace.featuresEnabled ?? [])
@@ -48,8 +49,10 @@ export async function isDomainAvailable(
   // JITSU-304 phase 2. Under enforce a name conflicts only with the SAME name held (verified or grandfathered) by another live workspace: a
   // pending claim holds nothing, and a parent and a child held by different workspaces do not conflict, because each has to be proven on its
   // own (the TXT record is at the name or at an ancestor, which only the zone's owner can edit). Wildcards are not proven in this version, so a
-  // wildcard name keeps the rule below.
-  if (verificationEnforced() && !domain.trim().startsWith("*")) {
+  // wildcard name keeps the rule below. The rule applies when enforcement is in effect, not only when the mode says so: while the circuit breaker has
+  // enforce behave as observe (nothing is served and nothing ever was) the export serves every name that a stream lists, so the old rule has to keep a
+  // second workspace from saving a name that is already in use.
+  if (verificationEnforced() && !domain.trim().startsWith("*") && !(await enforceWouldServeNothing(client))) {
     const name = normalizeName(domain);
     const holders = await client.domainClaim.findMany({
       where: { domain: name, status: { in: ["verified", "grandfathered"] }, workspaceId: { notIn: siblings } },

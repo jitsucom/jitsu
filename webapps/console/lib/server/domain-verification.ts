@@ -614,7 +614,18 @@ export async function verifyClaim(
     if (lapsed) {
       await demoteHolder(client, lapsed);
     }
-    await client.domainClaim.upsert({ where, create: { workspaceId, domain, ...verified }, update: verified });
+    // A grandfathered claim of this workspace is kept: an administrator may have granted the name while the DNS was being checked, and the grant is what
+    // keeps another workspace from taking the name over. Turning it into a verified claim would make it depend on a proof that can lapse.
+    const updated = await client.domainClaim.updateMany({
+      where: { workspaceId, domain, status: { not: "grandfathered" } },
+      data: verified,
+    });
+    if (updated.count === 0) {
+      const existing = await client.domainClaim.findUnique({ where });
+      if (!existing) {
+        await client.domainClaim.create({ data: { workspaceId, domain, ...verified } });
+      }
+    }
     await markClaimsServed(client, now);
   };
   try {
