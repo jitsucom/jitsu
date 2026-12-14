@@ -107,6 +107,8 @@ describe("enforce with no served claim at all (the backfill has not run)", () =>
           return null;
         },
       },
+      // no backfill has finished in this database: nothing is served and nothing says that it should be
+      globalProps: { findFirst: async () => null },
     };
     mode("enforce");
     expect(await enforceWouldServeNothing(fake)).toBe(true);
