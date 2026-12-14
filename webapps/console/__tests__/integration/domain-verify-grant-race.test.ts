@@ -39,3 +39,55 @@ describe("verifyClaim and an administrator's grant that lands while the DNS is b
     expect(row?.status).toBe("grandfathered");
   });
 });
+
+describe("verifyClaim and a pending claim that a configuration save records while the claim is being written", () => {
+  it("verifies that claim too: it is not left pending behind a result of verified", async () => {
+    vi.stubEnv("DOMAIN_VERIFICATION", "observe");
+    vi.stubEnv("DOMAIN_VERIFICATION_KEYS", KEY);
+    const n = name("appears");
+    const { workspace } = await seedWorkspace();
+    await prisma().configurationObject.create({
+      data: { workspaceId: workspace.id, type: "stream", config: { name: "site", domains: [n] } },
+    });
+    // The first update finds no row to turn into a verified one. A save of the stream records the pending claim at that moment, from another
+    // connection, and the lookup that follows then finds it: the write must still verify it.
+    let recorded = false;
+    const withSaveInBetween = (client: any): any =>
+      new Proxy(client, {
+        get(target, key) {
+          if (key === "$transaction") {
+            return (fn: any, ...rest: any[]) => target.$transaction((tx: any) => fn(withSaveInBetween(tx)), ...rest);
+          }
+          if (key === "domainClaim") {
+            return new Proxy(target.domainClaim, {
+              get(claims, method) {
+                if (method === "updateMany") {
+                  return async (args: any) => {
+                    const result = await claims.updateMany(args);
+                    if (!recorded && result.count === 0) {
+                      recorded = true;
+                      await prisma().domainClaim.create({ data: { workspaceId: workspace.id, domain: n } });
+                    }
+                    return result;
+                  };
+                }
+                const value = Reflect.get(claims, method, claims);
+                return typeof value === "function" ? value.bind(claims) : value;
+              },
+            });
+          }
+          const value = Reflect.get(target, key, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    const resolver: TxtResolver = async () => [[challengeValue(KEY, workspace.id, n)]];
+    const result = await verifyClaim(withSaveInBetween(prisma()), workspace.id, n, { resolver, keys: [KEY] });
+    expect(recorded).toBe(true);
+    expect(result.outcome).toBe("verified");
+    const row = await prisma().domainClaim.findUnique({
+      where: { workspaceId_domain: { workspaceId: workspace.id, domain: n } },
+    });
+    // a result of verified with the claim still pending is what would let the record of a served claim disable the rollout guard for nothing
+    expect(row?.status).toBe("verified");
+  });
+});

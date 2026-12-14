@@ -616,15 +616,29 @@ export async function verifyClaim(
     }
     // A grandfathered claim of this workspace is kept: an administrator may have granted the name while the DNS was being checked, and the grant is what
     // keeps another workspace from taking the name over. Turning it into a verified claim would make it depend on a proof that can lapse.
-    const updated = await client.domainClaim.updateMany({
-      where: { workspaceId, domain, status: { not: "grandfathered" } },
-      data: verified,
-    });
-    if (updated.count === 0) {
+    let served = false;
+    // A row that is neither there for the update nor missing for the insert can only be one that another save recorded in between (a pending claim of a stream saved
+    // now): the update is then made again, so that the claim is verified and not left pending behind a result of verified.
+    for (let attempt = 0; attempt < 3 && !served; attempt++) {
+      const updated = await client.domainClaim.updateMany({
+        where: { workspaceId, domain, status: { not: "grandfathered" } },
+        data: verified,
+      });
+      if (updated.count > 0) {
+        served = true;
+        break;
+      }
       const existing = await client.domainClaim.findUnique({ where });
       if (!existing) {
         await client.domainClaim.create({ data: { workspaceId, domain, ...verified } });
+        served = true;
+      } else if (existing.status === "grandfathered") {
+        served = true;
       }
+    }
+    if (!served) {
+      // the transaction is rolled back: nothing is reported as verified, and no record of a served claim is written for it
+      throw new Error(`The claim of ${domain} for workspace ${workspaceId} could not be recorded`);
     }
     await markClaimsServed(client, now);
   };
