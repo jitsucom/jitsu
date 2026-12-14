@@ -191,6 +191,40 @@ describe("changedConnectionTargets with the kinds of a spec", () => {
     ).toEqual([]);
   });
 
+  // The published spec of Airbyte's Qonto connector (source-qonto 0.3.23) lists LABELS, not hosts, as the choices of `endpoint`; the connector turns them into
+  // https://thirdparty.qonto.com/v2/ and a Stoplight mock, and sends the saved API key to either one. A closed list whose values are not hosts is harmless, except
+  // under a name that the old name rule already treats as a target: that guard must not go away (review of 14 Dec 2026).
+  it("keeps a closed list of labels a target when its name is one of a connection target, as in the published Qonto spec", () => {
+    const k = fieldKindsFromSpec(
+      spec({
+        endpoint: { type: "string", enum: ["Production", "Test Mocked API Server"], title: "Endpoint" },
+        server_region: { type: "string", enum: ["EU", "US"] },
+        hosts: { type: "array", items: { type: "string", enum: ["Primary", "Backup"] } },
+        ssl_server_mode: { type: "string", enum: ["require", "verify-full"] },
+        replication_method: { type: "string", enum: ["Standard", "Full refresh"] },
+        report_granularity: { type: "string", enum: ["day", "week", "month"] },
+        api_key: { type: "string", airbyte_secret: true },
+      })
+    )!;
+    for (const field of ["endpoint", "server_region", "hosts"]) {
+      expect(k.get(`credentials.${field}`), field).toBe("selector");
+    }
+    // a name with no target in it stays harmless, and so does TLS material, as in the name rule
+    for (const field of ["ssl_server_mode", "replication_method", "report_granularity"]) {
+      expect(k.get(`credentials.${field}`), field).toBe("harmless");
+    }
+    const stored = {
+      package: "airbyte/source-qonto",
+      version: "0.3.23",
+      credentials: { endpoint: "Production", api_key: "real-key" },
+    };
+    const moved = { ...stored, credentials: { endpoint: "Test Mocked API Server", api_key: MASKED_SECRET } };
+    expect(changedConnectionTargets(moved, stored, k)).toEqual(["credentials.endpoint"]);
+    expect(
+      changedConnectionTargets({ ...stored, credentials: { ...stored.credentials, api_key: MASKED_SECRET } }, stored, k)
+    ).toEqual([]);
+  });
+
   // A stored config omits a field the connector gives a default, and the editor adds that default to the submission of any edit (a rename): the value did not
   // change, so it must not ask for the secrets again (review of 7 Dec 2026, Pipedrive).
   it("does not treat the default of the spec, filled in for an omitted field, as a change", () => {

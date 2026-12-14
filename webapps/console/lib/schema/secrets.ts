@@ -174,6 +174,40 @@ function kindOfSpecField(schema: any): FieldKind {
 }
 
 /**
+ * The words that say a field holds where a connection goes. Matched as whole words of the field name (`api_endpoint`, `baseUrl`, `server_region`), never as
+ * parts of a word: "security" contains "uri", and `security_protocol` is not an address.
+ */
+const ADDRESS_WORDS = new Set([
+  "endpoint",
+  "endpoints",
+  "host",
+  "hosts",
+  "hostname",
+  "hostnames",
+  "url",
+  "urls",
+  "uri",
+  "uris",
+  "server",
+  "servers",
+  "domain",
+  "domains",
+  "address",
+  "addresses",
+]);
+const namesAnAddress = (key: string): boolean =>
+  key
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .split(/[^a-zA-Z0-9]+/)
+    .some(word => ADDRESS_WORDS.has(word.toLowerCase()));
+
+/** A field that is a closed list of values: an `enum` or a `const`, or a list of strings whose items are one. */
+function isClosedList(schema: any): boolean {
+  const closed = (s: any) => isPlainObject(s) && ("const" in s || Array.isArray(s.enum));
+  return closed(schema) || (isPlainObject(schema?.items) && closed(schema.items));
+}
+
+/**
  * Classifies every field of a connector spec (`connectionSpecification`), walking `properties`, `oneOf` and `anyOf` the way
  * {@link getServiceSecretPaths} does, so the paths are the ones of the stored config (`credentials.<path>`). When one path is declared in several options
  * the stricter kind wins. Returns nothing for a spec it cannot read: the field-name rule stays in charge then.
@@ -198,7 +232,13 @@ export function fieldKindsFromSpec(specs: any): ServiceFieldKinds | undefined {
         continue;
       }
       const path = `${basePath}.${key}`;
-      const kind = kindOfSpecField(schema);
+      let kind = kindOfSpecField(schema);
+      // A closed list of labels, not of hosts, can still choose the host: Airbyte's Qonto connector lists `Production` and `Test Mocked API Server` as its
+      // `endpoint` and sends the saved key to whichever one it maps to a host. The values do not say so, the name does: a closed list whose name says it is an
+      // address keeps being a target, as it was under the name rule before the spec was read (TLS material excluded, as in the name rule).
+      if (kind === "harmless" && isClosedList(schema) && namesAnAddress(key) && !TLS_KEY.test(key)) {
+        kind = "selector";
+      }
       set(path, kind);
       const hasDefault = (schema as any).default !== undefined && kind !== "container" && kind !== "secret";
       const declared = declarations.get(path) ?? [];

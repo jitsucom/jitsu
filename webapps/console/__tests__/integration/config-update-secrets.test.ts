@@ -499,6 +499,29 @@ describe("other kinds of connection targets", () => {
       });
     });
 
+    it("refuses the other endpoint of the published Qonto spec, whose choices are labels, with the stored key", async () => {
+      const credentials = { endpoint: "Production", api_key: "real-key" };
+      const { user, workspace, id, stored } = await seedSpecService(
+        {
+          endpoint: { type: "string", enum: ["Production", "Test Mocked API Server"] },
+          api_key: { type: "string", airbyte_secret: true },
+        },
+        credentials
+      );
+      await expect(
+        svc().update(user, workspace.id, "service", id, {
+          credentials: { endpoint: "Test Mocked API Server", api_key: MASKED_SECRET },
+        })
+      ).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/credentials\.endpoint changed/) });
+      expect(await stored()).toMatchObject({ credentials });
+      await svc().update(user, workspace.id, "service", id, {
+        credentials: { endpoint: "Test Mocked API Server", api_key: "typed-again" },
+      });
+      expect(await stored()).toMatchObject({
+        credentials: { endpoint: "Test Mocked API Server", api_key: "typed-again" },
+      });
+    });
+
     it("renames a service whose stored config omits a defaulted field the editor fills in, and still refuses another value for it", async () => {
       const { user, workspace, id, stored } = await seedSpecService(
         { ...FREE_FORM_SPEC, shop_domain: { type: "string", default: "shop.default.com" } },
