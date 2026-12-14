@@ -1,6 +1,6 @@
 import type { PrismaClient } from "@prisma/client";
 import { ApiError } from "../shared/errors";
-import { candidateNames, deletedWorkspaces, normalizeName } from "./domain-verification";
+import { candidateNames, deletedWorkspaces, markClaimsServed, normalizeName } from "./domain-verification";
 
 /**
  * JITSU-304 phase 2: what a platform admin can do with a claim, for a customer who lost DNS access or a holder that has to go.
@@ -82,7 +82,10 @@ export async function changeClaim(
   }
   const granted = { status: "grandfathered", verifiedAt: now, verifiedVia: null, verifiedValue: null, lastError: null };
   try {
-    await prisma.domainClaim.upsert({ where, create: { workspaceId, domain, ...granted }, update: granted });
+    await prisma.$transaction(async tx => {
+      await tx.domainClaim.upsert({ where, create: { workspaceId, domain, ...granted }, update: granted });
+      await markClaimsServed(tx, now);
+    });
   } catch (e: any) {
     if (e?.code === "P2002") {
       throw new ApiError(`${domain} was claimed by another workspace in the meantime`, { status: 409 });

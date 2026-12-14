@@ -5,7 +5,7 @@ import { getExport } from "../../pages/api/admin/export/[name]";
 import domainsRoute from "../../pages/api/admin/domains";
 import { changeClaim } from "../../lib/server/domain-claim-admin";
 import { backfillGrandfathered } from "../../lib/server/domain-backfill";
-import { backfillCompleted } from "../../lib/server/domain-verification";
+import { claimsEverServed } from "../../lib/server/domain-verification";
 
 // JITSU-304 phase 2: revoking the last served claim must not switch enforcement off. This file has its own database, so the claim table
 // holds only what the test below puts there.
@@ -70,7 +70,7 @@ describe("enforce after the last served claim is revoked", () => {
     const n = name("dry");
     const { stream } = await streamWith(n);
     await backfillGrandfathered(prisma(), { dryRun: true });
-    expect(await backfillCompleted(prisma())).toBe(false);
+    expect(await claimsEverServed(prisma())).toBe(false);
     enforce();
     expect(await exportedDomains(stream.id)).toEqual([n]);
     expect((await ask(n)).status).toBe(200);
@@ -83,7 +83,7 @@ describe("enforce after the last served claim is revoked", () => {
     const a = await streamWith(proven);
     // the backfill grandfathers what is configured now; the name listed after it has no claim and no proof
     await backfillGrandfathered(prisma(), { dryRun: false });
-    expect(await backfillCompleted(prisma())).toBe(true);
+    expect(await claimsEverServed(prisma())).toBe(true);
     const b = await streamWith(unproven);
     enforce();
 

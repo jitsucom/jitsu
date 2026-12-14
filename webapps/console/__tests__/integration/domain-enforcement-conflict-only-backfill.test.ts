@@ -4,7 +4,7 @@ import { deps, seedWorkspace } from "./support/harness";
 import { getExport } from "../../pages/api/admin/export/[name]";
 import domainsRoute from "../../pages/api/admin/domains";
 import { backfillGrandfathered } from "../../lib/server/domain-backfill";
-import { backfillCompleted } from "../../lib/server/domain-verification";
+import { claimsEverServed } from "../../lib/server/domain-verification";
 
 // JITSU-304 phase 2: a backfill that serves nothing must not arm enforcement. This file has its own database, so no backfill has finished in it.
 vi.mock("../../lib/server/data-domains", () => ({
@@ -67,7 +67,7 @@ describe("a backfill that serves nothing", () => {
     expect(report.grandfathered).toEqual([]);
     expect(await prisma().domainClaim.count({ where: { status: { in: ["verified", "grandfathered"] } } })).toBe(0);
     // nothing was served, so the backfill has not left what the circuit breaker needs to tell "revoked" from "never filled"
-    expect(await backfillCompleted(prisma())).toBe(false);
+    expect(await claimsEverServed(prisma())).toBe(false);
 
     vi.stubEnv("DOMAIN_VERIFICATION", "enforce");
     vi.stubEnv("DOMAIN_VERIFICATION_KEYS", "guard-key");

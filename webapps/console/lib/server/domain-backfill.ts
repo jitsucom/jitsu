@@ -1,5 +1,5 @@
 import type { PrismaClient } from "@prisma/client";
-import { candidateNames, deletedWorkspaces, markBackfillCompleted, normalizeName } from "./domain-verification";
+import { candidateNames, deletedWorkspaces, markClaimsServed, normalizeName } from "./domain-verification";
 
 /**
  * JITSU-304 phase 1: grandfather every claim that exists today.
@@ -229,15 +229,15 @@ export async function backfillGrandfathered(
   report.overlaps.sort((a, b) => byClaim(a.parent, b.parent) || byClaim(a.child, b.child));
   report.raced.sort(byClaim);
   if (!dryRun) {
-    // The backfill has run to its end and a claim is served: from now on an empty set of served claims means that every claim was revoked, not
-    // that nothing was filled. A backfill that served nothing (every name is a conflict, or no name is configured) leaves no record: enforce
-    // would withhold every name of an installation that has not got one proven, which is what the circuit breaker is there to prevent.
+    // A claim that is served now (written by this run or by an earlier one) leaves the record that one has been served: from then on an empty set of
+    // served claims means that every claim was revoked, not that nothing was filled. A backfill that served nothing (every name is a conflict, or
+    // no name is configured) leaves none, so that enforce does not withhold the names of an installation that has not got one proven.
     const served = await prisma.domainClaim.findFirst({
       where: { status: { in: ["verified", "grandfathered"] } },
       select: { id: true },
     });
     if (served) {
-      await markBackfillCompleted(prisma, now);
+      await markClaimsServed(prisma, now);
     }
   }
   return report;

@@ -274,36 +274,33 @@ export async function isServedClaim(
   return row?.status === "verified" || row?.status === "grandfathered";
 }
 
-/** The name, in `GlobalProps`, of the record that a finished backfill leaves. */
-export const BACKFILL_MARKER = "domainClaimsBackfill";
+/** The name, in `GlobalProps`, of the record that a claim has been served at least once. */
+export const SERVED_MARKER = "domainClaimsServed";
 
 /**
- * Records that the backfill ran to its end (not a dry run). It is how the circuit breaker below tells a claim table that was never filled from one
- * whose claims were all revoked afterwards. `GlobalProps.name` is not unique, so this updates the rows of that name and creates one only if there is none.
+ * Records that a claim has been served (verified or grandfathered). It is written at every place that makes a claim served: a verification, a takeover, an
+ * administrator's grant and the backfill. It is how the circuit breaker below tells a claim table that was never filled from one whose claims were all revoked
+ * afterwards. Once written it is never changed, so it is created only when none exists (`GlobalProps.name` is not unique, and a second one would be harmless).
+ * It is written inside the transaction of the write that serves the claim, where there is one.
  */
-export async function markBackfillCompleted(
-  client: Pick<PrismaClient, "globalProps">,
-  now = new Date()
-): Promise<void> {
-  const value = { completedAt: now.toISOString() };
-  const updated = await client.globalProps.updateMany({ where: { name: BACKFILL_MARKER }, data: { value } });
-  if (updated.count === 0) {
-    await client.globalProps.create({ data: { name: BACKFILL_MARKER, value } });
+export async function markClaimsServed(client: Pick<PrismaClient, "globalProps">, now = new Date()): Promise<void> {
+  if (!(await claimsEverServed(client))) {
+    await client.globalProps.create({ data: { name: SERVED_MARKER, value: { firstServedAt: now.toISOString() } } });
   }
 }
 
-export async function backfillCompleted(client: Pick<PrismaClient, "globalProps">): Promise<boolean> {
-  const marker = await client.globalProps.findFirst({ where: { name: BACKFILL_MARKER }, select: { id: true } });
+export async function claimsEverServed(client: Pick<PrismaClient, "globalProps">): Promise<boolean> {
+  const marker = await client.globalProps.findFirst({ where: { name: SERVED_MARKER }, select: { id: true } });
   return !!marker;
 }
 
 /**
- * The circuit breaker of `enforce`: true when the claim table holds no verified or grandfathered claim and the backfill has never finished (it has not run,
- * or it failed). Withholding every name of every workspace is an outage, not an enforcement: the export would carry no custom domain and the Caddy ask route would
- * refuse every certificate. The callers then behave as in `observe`, and this logs the state as an error so that it gets noticed. Same idea as
- * `enforce` without a key, which also degrades to `observe`.
+ * The circuit breaker of `enforce`: true when the claim table holds no verified or grandfathered claim and none has ever been served (the backfill has not run,
+ * or it failed, or it left every name unresolved). Withholding every name of every workspace is an outage, not an enforcement: the export would carry no custom
+ * domain and the Caddy ask route would refuse every certificate. The callers then behave as in `observe`, and this logs the state as an error so that it gets
+ * noticed. Same idea as `enforce` without a key, which also degrades to `observe`.
  *
- * Once a backfill has finished (see `markBackfillCompleted`) an empty served set is no longer that state: it is what is left after an administrator revoked every
+ * Once a claim has been served (see `markClaimsServed`) an empty served set is no longer that state: it is what is left after an administrator revoked every
  * claim, and enforcement stays on. Falling back to `observe` there would serve every name that has no proof, which is the opposite of what a revoke asks for.
  */
 export async function enforceWouldServeNothing(
@@ -316,7 +313,7 @@ export async function enforceWouldServeNothing(
   if (served) {
     return false;
   }
-  if (await backfillCompleted(client)) {
+  if (await claimsEverServed(client)) {
     return false;
   }
   log
@@ -515,7 +512,7 @@ export async function planTakeover(
 
 /** Applies a plan inside the caller's transaction: the holder drops to pending and this workspace is recorded as the verified owner. */
 export async function applyTakeover(
-  tx: Pick<PrismaClient, "domainClaim">,
+  tx: Pick<PrismaClient, "domainClaim" | "globalProps">,
   workspaceId: string,
   plan: TakeoverPlan,
   now = new Date()
@@ -534,6 +531,7 @@ export async function applyTakeover(
     create: { workspaceId, domain: plan.domain, ...verified },
     update: verified,
   });
+  await markClaimsServed(tx, now);
 }
 
 /** True when a live stream or domain object of this workspace already lists the name: it is saved, not only in an open form. */
@@ -612,11 +610,12 @@ export async function verifyClaim(
     lastCheckedAt: now,
     lastError: null,
   };
-  const record = async (client: Pick<PrismaClient, "domainClaim">) => {
+  const record = async (client: Pick<PrismaClient, "domainClaim" | "globalProps">) => {
     if (lapsed) {
       await demoteHolder(client, lapsed);
     }
     await client.domainClaim.upsert({ where, create: { workspaceId, domain, ...verified }, update: verified });
+    await markClaimsServed(client, now);
   };
   try {
     // together, so that the name is never without an owner in between and the old holder is not demoted if the new one cannot be recorded
