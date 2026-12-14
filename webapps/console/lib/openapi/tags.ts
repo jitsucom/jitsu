@@ -73,6 +73,7 @@ export const tagInfos: TagInfo[] = [
       "in the model and list it in the sync's `data.mapping`: a column that is selected but not mapped is not sent, " +
       "and a mapped version column makes each update's content different. " +
       "Create a model with `POST /api/{workspaceId}/config/model`; " +
+      "check its query and columns with *Preview a Reverse ETL model* and *Inspect a saved Reverse ETL model's columns*; " +
       "the sync that uses it is created under *Reverse ETL syncs*.",
   },
   {
@@ -80,7 +81,8 @@ export const tagInfos: TagInfo[] = [
     name: "Reverse ETL syncs",
     description:
       "A **Reverse ETL sync** sends the rows of a model from your warehouse to a destination, on a schedule or on demand. " +
-      "Create the model and the destination first (both through the Configuration endpoints), then create the sync that links them.",
+      "Create the model and the destination first (both through the Configuration endpoints), then create the sync that links them. " +
+      "Start a run with `POST /api/{workspaceId}/reverse-etl/sync` (`action: run`) and follow it with `GET /api/{workspaceId}/reverse-etl/tasks`.",
   },
   {
     slug: "link",

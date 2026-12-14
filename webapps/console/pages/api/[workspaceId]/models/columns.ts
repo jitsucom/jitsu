@@ -3,6 +3,7 @@ import { WarehouseColumn } from "@jitsu/warehouse-query/src/schema";
 import { createRoute, verifyAccessWithRole } from "../../../../lib/api";
 import { db } from "../../../../lib/server/db";
 import { modelColumns } from "../../../../lib/server/reverse-etl-models";
+import { reverseWorkspaceIdNote } from "../../../../lib/openapi/notes";
 
 export const route = createRoute()
   .GET({
@@ -10,7 +11,25 @@ export const route = createRoute()
     query: z.object({ workspaceId: z.string(), modelId: z.string().min(1) }),
     result: z.object({ columns: z.array(WarehouseColumn) }),
     summary: "Inspect a saved Reverse ETL model's columns",
+    description:
+      "Returns the columns of a saved model (`modelId`, query), which are the names a sync's `data.mapping` can use. " +
+      'With `nestedObjects: "leaveAsIs"` they are the columns of the model\'s query. With `"flatten"` or `"stringify"` the model\'s own columns ' +
+      "are not enough, so a sample of rows is read to find the nested fields, and the names returned are the ones after that step (for example `details_status`). " +
+      "The call is stopped after 30 seconds. Reverse ETL must be enabled for the workspace, and this needs the permission to edit entities. " +
+      reverseWorkspaceIdNote,
     tags: ["model"],
+    resultExample: {
+      columns: [
+        { name: "id", type: "number" },
+        { name: "status", type: "string" },
+        { name: "updated_at", type: "timestamp" },
+      ],
+    },
+    errorResponses: {
+      400: "The warehouse could not be reached or refused the query, the connection settings are invalid, or the call timed out.",
+      403: "No access to this workspace, or Reverse ETL is not enabled for it.",
+      404: "The model was not found in this workspace.",
+    },
   })
   .handler(async ({ user, query: { workspaceId, modelId }, res }) => {
     await verifyAccessWithRole(user, workspaceId, "editEntities");
