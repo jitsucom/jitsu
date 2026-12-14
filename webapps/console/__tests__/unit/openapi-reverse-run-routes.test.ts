@@ -79,8 +79,11 @@ describe("OpenAPI: update, delete and run a sync", () => {
     expect(d).toContain("pending, waiting, failed or cancelled");
     // The controller answers once the runner exists; the task row is written later by the runner's sidecar.
     expect(d).toContain("a lookup right after can come back empty");
-    // failReverseWorker inserts a FAILED task when the runner ends before it starts.
-    expect(d).toContain("Reverse runner stopped before completing submission");
+    // A run that cannot start is still recorded as FAILED, with different errors: failReverseWorker (the runner ended
+    // before it started) and Tasks.admissionFailed (the runner could not acquire the sync lease). No single message is quoted.
+    expect(d).toContain("A run that cannot start can still be listed, as `FAILED`");
+    expect(d).toContain("could not acquire the sync's lease");
+    expect(d).not.toContain('"Reverse runner stopped before completing submission"');
     expect(d).toContain("A 503 does not prove that nothing started");
     const responses = op(syncOps, "post").responses;
     expect(responses["409"]?.description).toContain("Conflict");
