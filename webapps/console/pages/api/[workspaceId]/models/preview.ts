@@ -16,8 +16,8 @@ export const route = createRoute()
       "Runs a model's query against a warehouse destination and returns a sample, so you can check the query and its columns before saving the model. " +
       "`warehouseId` is the id of a saved warehouse destination in this workspace (the model's `warehouseId`). `query` must be a single read-only `SELECT`. " +
       "At most 100 rows come back, with `truncated: true` if there were more. The call is stopped after 30 seconds. " +
-      "`columns` are the fields after `nestedObjects` is applied (default `leaveAsIs`), which are the names a sync can map; `sourceColumns` are the query's own columns, " +
-      "the ones usable as a primary key, cursor or delete column. Reverse ETL must be enabled for the workspace, and this needs the permission to edit entities. " +
+      "`columns` are the fields a sync can map, after `nestedObjects` is applied (the default `leaveAsIs` changes nothing, so they are the query's own columns). " +
+      "`sourceColumns` is returned only with `flatten` or `stringify`: it lists the query's own columns, the only ones usable as a primary key, cursor or delete column. Reverse ETL must be enabled for the workspace, and this needs the permission to edit entities. " +
       reverseWorkspaceIdNote,
     tags: ["model"],
     bodyExample: {
@@ -27,10 +27,6 @@ export const route = createRoute()
     },
     resultExample: {
       columns: [
-        { name: "id", type: "number" },
-        { name: "status", type: "string" },
-      ],
-      sourceColumns: [
         { name: "id", type: "number" },
         { name: "status", type: "string" },
       ],

@@ -13,8 +13,9 @@ export const route = createRoute()
     summary: "Inspect a saved Reverse ETL model's columns",
     description:
       "Returns the columns of a saved model (`modelId`, query), which are the names a sync's `data.mapping` can use. " +
-      'With `nestedObjects: "leaveAsIs"` they are the columns of the model\'s query. With `"flatten"` or `"stringify"` the model\'s own columns ' +
-      "are not enough, so a sample of rows is read to find the nested fields, and the names returned are the ones after that step (for example `details_status`). " +
+      'With `nestedObjects: "leaveAsIs"` they are the columns of the model\'s query. With `"flatten"` or `"stringify"` a sample of rows is read to find the nested fields. ' +
+      "`flatten` splits each nested object into columns named after its path (for example `details_status`); `stringify` keeps the name (`details`) " +
+      "and sends the object as JSON text. " +
       "The call is stopped after 30 seconds. Reverse ETL must be enabled for the workspace, and this needs the permission to edit entities. " +
       reverseWorkspaceIdNote,
     tags: ["model"],

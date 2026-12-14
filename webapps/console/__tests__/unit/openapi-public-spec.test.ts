@@ -96,7 +96,7 @@ describe("OpenAPI: Reverse ETL syncs", () => {
     // Create checks only the URL's form; delivery refuses private addresses (blocked_address).
     expect(description).toContain("reachable on a public address");
     expect(description).toContain("`blocked_address`");
-    // Flattening renames `details` to `details_status`, so an identity mapping of `details` sends no value.
+    // Flattening renames `details` to `details_status`, so an identity mapping of `details` sends null.
     expect(description).toContain('`nestedObjects: "leaveAsIs"`');
     expect(description).toContain("`details_status`");
     // The webhook row type turns a missing field into null; empty objects and arrays are not expanded.

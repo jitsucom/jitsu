@@ -11,13 +11,17 @@ export const route = createRoute()
     summary: "List Reverse ETL runs",
     description:
       "Lists the runs (tasks) of the workspace's Reverse ETL syncs, newest first, at most 100. " +
-      "Narrow the list with `syncId`, `status`, and `from` and `to` (ISO 8601 date-times that bound when the run started). " +
+      "Narrow the list with `syncId` and `status`. `from` and `to` are in the request schema, but they cannot be used at the moment: " +
+      "any value is rejected and the call fails with 500, so leave them out and filter on each run's `started_at` yourself. " +
       "`status` can be `COMPLETE` (this also matches runs stored as `SUCCESS`), `PENDING` (also matches `WAITING`), `RUNNING`, `RESUMED`, `FAILED`, `CANCELLED` or `SKIPPED`. " +
       "A `syncId` that matches no sync gives an empty list, not an error. " +
       "With `taskId`, `logs` holds that run's log lines; without it, `logs` is empty. A run has a `trigger` (`manual`, `scheduled` or `recovery`, or `null` if it was not recorded) " +
       "and `stats` (delivery counts, or `null` if the run recorded none). " +
       reverseWorkspaceIdNote,
     tags: ["reverse-sync"],
+    errorResponses: {
+      500: "Internal server error. Any value for `from` or `to` is rejected with this status; leave both out.",
+    },
     resultExample: {
       tasks: [
         {

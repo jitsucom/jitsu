@@ -75,6 +75,10 @@ describe("OpenAPI: update, delete and run a sync", () => {
     const d: string = op(syncOps, "post").description;
     for (const action of ['"action": "run"', '"action": "cancel"', '"action": "refresh"']) expect(d).toContain(action);
     expect(d).toContain("`canRefresh`");
+    // The controller and taskView both allow a refresh for PENDING, WAITING, FAILED and CANCELLED.
+    expect(d).toContain("pending, waiting, failed or cancelled");
+    // The controller answers once the runner exists; the task row is written later by the runner's sidecar.
+    expect(d).toContain("a lookup right after can come back empty");
     expect(d).toContain("A 503 does not prove that nothing started");
     const responses = op(syncOps, "post").responses;
     expect(responses["409"]?.description).toContain("Conflict");
@@ -104,6 +108,15 @@ describe("OpenAPI: list runs", () => {
     expect(example.logs).toEqual([]);
   });
 
+  it("says the from and to filters cannot be used, instead of presenting them as working", () => {
+    // safeParseWithDate turns an ISO date-time into a Date and the route's z.string().datetime() then rejects it, so no
+    // value passes (reproduced against the real helper); the failed parse is an ApiError without a status, which is 500.
+    expect(get.description).toContain("cannot be used at the moment");
+    expect(get.description).toContain("fails with 500");
+    expect(get.description).not.toContain("ISO 8601 date-times that bound");
+    expect(get.responses["500"]?.description).toContain("`from` or `to`");
+  });
+
   it("states the cap, the status aliases and when logs are returned", () => {
     expect(get.description).toContain("at most 100");
     // reverseTasks() maps COMPLETE to COMPLETE and SUCCESS, and PENDING to PENDING and WAITING.
@@ -129,6 +142,13 @@ describe("OpenAPI: preview and inspect a model", () => {
     expect(() => z.object({ columns: z.array(WarehouseColumn) }).parse(resultExample(columns))).not.toThrow();
   });
 
+  it("does not show sourceColumns in a leaveAsIs example", () => {
+    // transformNestedPreview returns early for leaveAsIs, so sourceColumns is only present for flatten and stringify.
+    expect(bodyExample(preview).nestedObjects).toBe("leaveAsIs");
+    expect(resultExample(preview).sourceColumns).toBeUndefined();
+    expect(preview.description).toContain("`sourceColumns` is returned only with `flatten` or `stringify`");
+  });
+
   it("states the preview limits and which columns are which", () => {
     // previewRowLimit is 100 and the call is aborted after 30 seconds (routes/models/preview.ts).
     expect(preview.description).toContain("At most 100 rows");
@@ -139,6 +159,8 @@ describe("OpenAPI: preview and inspect a model", () => {
 
   it("explains that flattened models return the flattened names", () => {
     expect(columns.description).toContain("`details_status`");
+    // stringify keeps the key and sends JSON text; only flatten renames.
+    expect(columns.description).toContain("`stringify` keeps the name (`details`)");
     expect(columns.description).toContain("a sample of rows");
     expect(columns.description).toContain("workspace id");
   });
