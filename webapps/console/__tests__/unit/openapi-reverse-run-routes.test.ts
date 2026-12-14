@@ -79,6 +79,8 @@ describe("OpenAPI: update, delete and run a sync", () => {
     expect(d).toContain("pending, waiting, failed or cancelled");
     // The controller answers once the runner exists; the task row is written later by the runner's sidecar.
     expect(d).toContain("a lookup right after can come back empty");
+    // failReverseWorker inserts a FAILED task when the runner ends before it starts.
+    expect(d).toContain("Reverse runner stopped before completing submission");
     expect(d).toContain("A 503 does not prove that nothing started");
     const responses = op(syncOps, "post").responses;
     expect(responses["409"]?.description).toContain("Conflict");
@@ -108,13 +110,16 @@ describe("OpenAPI: list runs", () => {
     expect(example.logs).toEqual([]);
   });
 
-  it("says the from and to filters cannot be used, instead of presenting them as working", () => {
-    // safeParseWithDate turns an ISO date-time into a Date and the route's z.string().datetime() then rejects it, so no
-    // value passes (reproduced against the real helper); the failed parse is an ApiError without a status, which is 500.
-    expect(get.description).toContain("cannot be used at the moment");
+  it("says which from and to values work, and that the others fail with 500", () => {
+    // safeParseWithDate turns a timestamp that has seconds into a Date and the route's z.string().datetime() then rejects
+    // it; one without seconds stays a string and passes (reproduced against the real helper). An offset fails the datetime
+    // check. The failed parse is an ApiError without a status, which is 500.
+    expect(get.description).toContain("only a UTC timestamp without seconds, such as `2026-12-09T08:00Z`");
     expect(get.description).toContain("fails with 500");
+    expect(get.description).not.toContain("cannot be used at the moment");
     expect(get.description).not.toContain("ISO 8601 date-times that bound");
-    expect(get.responses["500"]?.description).toContain("`from` or `to`");
+    // A 500 from a thrown non-ApiError has no `message` field, so no JSON body is declared for it.
+    expect(get.responses["500"]?.content).toBeUndefined();
   });
 
   it("states the cap, the status aliases and when logs are returned", () => {
@@ -161,6 +166,8 @@ describe("OpenAPI: preview and inspect a model", () => {
     expect(columns.description).toContain("`details_status`");
     // stringify keeps the key and sends JSON text; only flatten renames.
     expect(columns.description).toContain("`stringify` keeps the name (`details`)");
+    // An empty object is not expanded, so a sample can hold both the original name and the flattened one.
+    expect(columns.description).toContain("An empty object is kept under its own name");
     expect(columns.description).toContain("a sample of rows");
     expect(columns.description).toContain("workspace id");
   });

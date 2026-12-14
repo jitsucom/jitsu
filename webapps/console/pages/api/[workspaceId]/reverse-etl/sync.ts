@@ -80,7 +80,8 @@ export const route = createRoute()
       '- `{ "action": "run" }` starts a run now, outside the schedule. The sync must be enabled, and its model and destination must still exist. ' +
       "Only one run can be extracting or submitting at a time, so a second `run` while one is active is refused with 409. " +
       'The call returns as soon as the sync controller has created the runner, with the new run\'s `taskId` and `status: "started"`; ' +
-      "the run only appears in *List Reverse ETL runs* once the runner has started, so a lookup right after can come back empty. Look again shortly.\n" +
+      "the run only appears in *List Reverse ETL runs* once the runner has started, so a lookup right after can come back empty. " +
+      'If the runner stops before it starts, the run is listed as `FAILED` with the error "Reverse runner stopped before completing submission".\n' +
       '- `{ "action": "cancel", "taskId": "…" }` asks to stop a run that is running, waiting or pending. Any other run is refused with 409.\n' +
       '- `{ "action": "refresh", "taskId": "…" }` asks the sync controller to re-check a saved run that is pending, waiting, failed or cancelled ' +
       "(the run's `canRefresh` is `true`). Any other run is refused with 409.\n\n" +
