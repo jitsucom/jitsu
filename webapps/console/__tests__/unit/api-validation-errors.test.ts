@@ -36,26 +36,33 @@ vi.mock("../../lib/server/rate-limit", async importOriginal => ({
 
 import { createRoute } from "../../lib/api";
 
+// The routes below are synthetic: they opt out of the maintenance and read-only gate (allowDuringMaintenance), so that the tests reach body parsing
+// whatever the environment of the run is, as the API logging tests do. Without it a run with JITSU_CONSOLE_READ_ONLY set gets 503 before any body is read.
 const typed = createRoute()
   .POST({
     auth: false,
+    allowDuringMaintenance: true,
     body: z.object({ currentPassword: z.string().optional(), newPassword: z.string() }),
   })
   .handler(async () => ({ ok: true }))
   .toNextApiHandler();
 
 const untyped = createRoute()
-  .POST({ auth: false })
+  .POST({ auth: false, allowDuringMaintenance: true })
   .handler(async ({ body }) => ({ ok: true, body }))
   .toNextApiHandler();
 
 const withEnum = createRoute()
-  .POST({ auth: false, body: z.object({ mode: z.enum(["read", "write"]) }) })
+  .POST({ auth: false, allowDuringMaintenance: true, body: z.object({ mode: z.enum(["read", "write"]) }) })
   .handler(async () => ({ ok: true }))
   .toNextApiHandler();
 
 const withStreams = createRoute()
-  .POST({ auth: false, body: z.object({ streams: z.record(z.object({ mode: z.enum(["read", "write"]) })) }) })
+  .POST({
+    auth: false,
+    allowDuringMaintenance: true,
+    body: z.object({ streams: z.record(z.object({ mode: z.enum(["read", "write"]) })) }),
+  })
   .handler(async () => ({ ok: true }))
   .toNextApiHandler();
 
