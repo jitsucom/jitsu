@@ -74,7 +74,7 @@ type Operator struct {
 	functionsServerDB *FunctionsServerDB
 
 	fastStoreWorkspaceIDs map[string]struct{}
-	// workspaces whose functions-server runs UDFs in sandboxed workers (FUNCTIONS_ISOLATE_UDFS)
+	// workspaces whose functions-server runs its connection UDFs in sandboxed workers (FUNCTIONS_ISOLATE_UDFS); profile builder UDFs are not covered
 	isolateUdfsWorkspaceIDs map[string]struct{}
 
 	closed chan struct{}

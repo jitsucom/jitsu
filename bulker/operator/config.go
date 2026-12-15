@@ -60,8 +60,10 @@ type Config struct {
 
 	FastStoreWorkspaceIDs string `mapstructure:"FAST_STORE_WORKSPACE_IDS"` // comma-separated list of workspace IDs that should use mongobetween sidecar
 
-	// Comma-separated list of workspace IDs whose dedicated or premium functions-server runs UDFs in sandboxed workers
+	// Comma-separated list of workspace IDs whose dedicated or premium functions-server runs its connection UDFs in sandboxed workers
 	// (functions-server FUNCTIONS_ISOLATE_UDFS=true). Empty means none. The free class is always isolated.
+	// It covers connection UDFs only: the UDFs of a profile builder are compiled in the server process in either mode, with the permissions of that
+	// process (filesystem, environment, network), and the "mode: worker" the function server logs does not say otherwise.
 	IsolateUdfsWorkspaceIDs string `mapstructure:"ISOLATE_UDFS_WORKSPACE_IDS"`
 
 	// Profile builder timeout overrides (passed to functions-server as PB_* env vars)
