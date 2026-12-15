@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 	"testing"
@@ -124,5 +125,20 @@ func TestRedactedURLWithholdsADatabaseThatDoesNotFitAnInt(t *testing.T) {
 	}
 	if got := RedactedURL("redis://h:1/2147483647"); got != "redis://h:1/2147483647" {
 		t.Errorf("the largest database that fits is shown, got %q", got)
+	}
+}
+
+// An https:// URL for a port that speaks plain HTTP: net/http reports a fixed sentence (http.ErrSchemeMismatch) inside a url.Error that quotes the URL. The
+// sentence is the clue, the URL is not.
+func TestErrorWithoutURLKeepsTheReasonOfASchemeMismatch(t *testing.T) {
+	err := &url.Error{Op: "Get", URL: "https://deploy:s3cretpassword@config.internal:8080/config?token=TOPSECRETTOKEN", Err: http.ErrSchemeMismatch}
+	got := ErrorWithoutURL(err)
+	if got == nil || !strings.Contains(got.Error(), "server gave HTTP response to HTTPS client") {
+		t.Fatalf("the reason of the scheme mismatch should be kept, got: %v", got)
+	}
+	for _, secret := range []string{"s3cretpassword", "TOPSECRETTOKEN", "config.internal"} {
+		if strings.Contains(got.Error(), secret) {
+			t.Errorf("the message repeats %q: %v", secret, got)
+		}
 	}
 }

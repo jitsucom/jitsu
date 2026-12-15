@@ -71,9 +71,10 @@ func (r *HTTPRepository[T]) loadFromHttp(tag any) (reader io.ReadCloser, newTag 
 		_ = resp.Body.Close()
 		return nil, tag, false, nil
 	} else if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		err = fmt.Errorf("Error loading repository from %s http status: %v resp: %s", shownURL, resp.StatusCode, string(b))
+		// The body of an error answer is not part of the message: a server's error page can repeat the request (the console's catch-all API route answers
+		// a path it does not know with the URL it was asked for, a proxy can echo the Authorization header), and that is what the redaction above removed.
+		err = fmt.Errorf("Error loading repository from %s http status: %v", shownURL, resp.StatusCode)
 		return
 	}
 	if r.tagHeader == HTTPTagETag {

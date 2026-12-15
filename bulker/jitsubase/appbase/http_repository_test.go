@@ -93,6 +93,51 @@ func TestHTTPRepositoryBadStatusDoesNotRepeatTheURLSecrets(t *testing.T) {
 	}
 }
 
+// A server's error page can repeat the request: the catch-all API route of the console answers a path it does not know with the URL it was asked for, and a
+// proxy can echo the Authorization header. The body of an error answer is therefore not part of the message, whatever it says.
+func TestHTTPRepositoryErrorBodyThatEchoesTheRequestIsNotRepeated(t *testing.T) {
+	logs := captureLog(t)
+	const bearer = "BEARERTOKEN123"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("API route not found: " + req.RequestURI + " authorization=" + req.Header.Get("Authorization")))
+	}))
+	defer server.Close()
+	r := testHTTPRepository(withSecrets(server.URL))
+	r.token = bearer
+	_, _, _, err := r.loadFromHttp(nil)
+	if err == nil {
+		t.Fatal("expected an error from a 404 answer")
+	}
+	assertNoSecrets(t, "the error of a 404 answer that echoes the request", err.Error())
+	assertNoSecrets(t, "the log of a 404 answer that echoes the request", logs.String())
+	if strings.Contains(err.Error(), bearer) || strings.Contains(logs.String(), bearer) {
+		t.Errorf("the bearer token was repeated: %s", err)
+	}
+	if !strings.Contains(err.Error(), "404") {
+		t.Errorf("the error should still say the status, got: %s", err)
+	}
+}
+
+// An https:// URL for a port that speaks plain HTTP: Go's reason is a fixed sentence with no URL in it, and it is the clue an operator needs.
+func TestHTTPRepositorySchemeMismatchKeepsItsReason(t *testing.T) {
+	logs := captureLog(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	r := testHTTPRepository(withSecrets(strings.Replace(server.URL, "http://", "https://", 1)))
+	_, _, _, err := r.loadFromHttp(nil)
+	if err == nil {
+		t.Fatal("expected an error from an https URL on a plain HTTP port")
+	}
+	assertNoSecrets(t, "the error of a scheme mismatch", err.Error())
+	assertNoSecrets(t, "the log of a scheme mismatch", logs.String())
+	if !strings.Contains(err.Error(), "server gave HTTP response to HTTPS client") {
+		t.Errorf("the error should keep the reason of the scheme mismatch, got: %s", err)
+	}
+}
+
 func TestHTTPRepositoryUnparsableURLDoesNotRepeatTheURLSecrets(t *testing.T) {
 	logs := captureLog(t)
 	// a port that is not a number: http.NewRequest rejects the URL and quotes it in its error

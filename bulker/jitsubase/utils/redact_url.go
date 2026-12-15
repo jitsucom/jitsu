@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -75,6 +76,10 @@ func networkFailure(err error) bool {
 func ErrorWithoutURL(err error) error {
 	if err == nil {
 		return nil
+	}
+	// an https:// URL for a port that speaks plain HTTP: Go's reason is a fixed sentence with no URL in it, and the clue is the same, the scheme and the port
+	if errors.Is(err, http.ErrSchemeMismatch) {
+		return errors.New("server gave HTTP response to HTTPS client: check that the URL scheme (https://) and the port match the server")
 	}
 	// a server that answers a TLS client in plaintext (rediss:// for a port that speaks plain Redis): the clue is to check the scheme and the port
 	var recordHeader tls.RecordHeaderError
