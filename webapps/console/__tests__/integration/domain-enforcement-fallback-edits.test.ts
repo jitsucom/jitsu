@@ -71,6 +71,55 @@ describe("an edit that leaves a name alone, while the rollout guard is on", () =
   });
 });
 
+// An edit that starts while the guard is on keeps every name in its list. If an administrator's first grant ends the fallback before the write commits, the
+// locked check already uses the rules of enforcement and must not refuse a name that the edit leaves alone (review of 15 Dec 2026). The guard only ever moves
+// from the fallback to in force, so deciding again inside the transaction is enough.
+describe("an edit that starts in the fallback and ends in force", () => {
+  async function ownStream() {
+    const n = `flip-${id()}.example.com`;
+    const mine = await seedWorkspace();
+    const stream = await save(mine, [n]);
+    return { n, mine, stream };
+  }
+  /** The first served claim of the database, granted by an administrator just before the transaction of the write starts. */
+  function grantJustBeforeTheWrite(domain: string, to: string) {
+    const original = prisma().$transaction.bind(prisma());
+    return vi.spyOn(prisma(), "$transaction").mockImplementationOnce(((...args: any[]) =>
+      prisma()
+        .domainClaim.create({ data: { workspaceId: to, domain, status: "grandfathered", verifiedAt: new Date() } })
+        .then(() => (original as any)(...args))) as any);
+  }
+
+  it("saves a rename that leaves its name alone", async () => {
+    expect(await servedClaims()).toBe(0);
+    enforce();
+    const { n, mine, stream } = await ownStream();
+    const other = await seedWorkspace();
+    const spy = grantJustBeforeTheWrite(n, other.workspace.id);
+    await expect(
+      svc().update(mine.user, mine.workspace.id, "stream", stream.id, { name: "renamed" })
+    ).resolves.toBeUndefined();
+    spy.mockRestore();
+    expect(await servedClaims(), "the grant did happen in between").toBe(1);
+    expect(
+      ((await prisma().configurationObject.findUniqueOrThrow({ where: { id: stream.id } })).config as any).name
+    ).toBe("renamed");
+  });
+
+  it("still refuses a name that the edit attaches and the grant went to another workspace", async () => {
+    expect(await servedClaims()).toBeGreaterThanOrEqual(0);
+    enforce();
+    const { mine, stream, n } = await ownStream();
+    const other = await seedWorkspace();
+    const attached = `attached-${id()}.example.com`;
+    const spy = grantJustBeforeTheWrite(attached, other.workspace.id);
+    await expect(
+      svc().update(mine.user, mine.workspace.id, "stream", stream.id, { domains: [n, attached] })
+    ).rejects.toThrow(/already in use/);
+    spy.mockRestore();
+  });
+});
+
 describe("the same edit once enforcement is in force", () => {
   it("is not checked again for the names it leaves alone (control)", async () => {
     // one served claim anywhere ends the fallback

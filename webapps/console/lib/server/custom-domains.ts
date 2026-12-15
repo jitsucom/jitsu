@@ -162,7 +162,8 @@ export async function writeClaimingDomains<T>(
   // that stream that does not touch the name (its name, a write key) saves the whole merged object: claiming every name of it again would send the former holder
   // to the takeover of a name that the current holder proves, and refuse the edit. A name that was already on the stored object is not claimed again; every
   // other mode keeps the rule as it was.
-  const already = (await enforcementInForce(prisma)) ? new Set(claimedDomains(type, opts.existing)) : new Set<string>();
+  const stored = new Set(claimedDomains(type, opts.existing));
+  const already = (await enforcementInForce(prisma)) ? stored : new Set<string>();
   const attached = domains.filter(d => !already.has(d));
   // JITSU-304 phase 2: a name held by another workspace's verified claim is taken over by this save if the new workspace proves it in DNS and the holder's
   // proof is gone. DNS is looked at HERE, before the transaction (it must not run while the global lock is held); the changes are made INSIDE it, so a
@@ -204,6 +205,12 @@ export async function writeClaimingDomains<T>(
     }
     for (const domain of attached) {
       if (!(await isDomainAvailable(domain, workspace, tx)).available) {
+        // The list above was made while the rollout guard was on if it holds a name that the edit leaves alone, and the availability check has just used the rules of
+        // enforcement: an administrator's first grant ended the fallback in between. The guard only ever moves from the fallback to in force, so deciding again here is
+        // enough: a name that was already on the stored object is then not claimed again, as if the edit had started in force.
+        if (stored.has(domain) && (await enforcementInForce(tx))) {
+          continue;
+        }
         throw new ApiError(`Domain ${domain} is already in use by other workspace`);
       }
     }
