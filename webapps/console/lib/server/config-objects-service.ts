@@ -18,8 +18,8 @@ import { configObjectAuditLog } from "./audit-log";
 import { productTelemetryEnabled, trackTelemetryEvent, withProductAnalytics } from "./telemetry";
 import { scheduleSync, validateSyncSchedule } from "./sync";
 import { getEeServerConnection, isEEAvailable, serviceTokenHeaders } from "./ee";
-import { checkOrAddToIngress, claimedDomains, writeClaimingDomains } from "./custom-domains";
-import { isServedClaim, verificationEnforced } from "./domain-verification";
+import { checkOrAddToIngress, writeClaimingDomains } from "./custom-domains";
+import { isSavedName, isServedClaim, verificationEnforced } from "./domain-verification";
 import { authClientIp } from "./rate-limit/auth";
 
 /**
@@ -27,20 +27,6 @@ import { authClientIp } from "./rate-limit/auth";
  * here, after the commit, as the save of a name that was verified before would have made them: a REST or CLI takeover has no editor that calls domain-check
  * afterwards. A failure is logged and does not undo the save; the next domain-check makes the entry.
  */
-/** The names of this object that are already served (enforce): the input filter makes their ingress entries before the write, so the save must not make them twice. */
-async function namesServedBefore(prisma: PrismaClient, workspaceId: string, type: string, object: unknown) {
-  const served = new Set<string>();
-  if (!verificationEnforced()) {
-    return served;
-  }
-  for (const d of new Set(claimedDomains(type, object))) {
-    if (await isServedClaim(prisma, workspaceId, d)) {
-      served.add(d);
-    }
-  }
-  return served;
-}
-
 /**
  * What a save provisions after it has committed: the names it took over, and, under enforce, every name it attached, whose claim is read again now. The filter
  * of the stream reads the claim before the transaction and makes no entry for a name that is pending then; a verification that commits between that read and the
@@ -52,9 +38,9 @@ async function provisionAfterSave(
   workspaceId: string,
   takenOver: string[],
   attached: string[],
-  servedBefore: Set<string>
+  provisioned: Set<string>
 ) {
-  attached = attached.filter(n => !servedBefore.has(n)); // the filter has made the entry of a name that was served when it ran
+  attached = attached.filter(n => !provisioned.has(n)); // the filter has sent these to the ingress manager itself
   await provisionTakenOver(
     prisma,
     workspaceId,
@@ -85,6 +71,11 @@ export async function provisionTakenOver(
       // the claim may have been revoked since the save committed (an admin, or a takeover by another workspace): enforce would refuse the entry then
       if (verificationEnforced() && !(await isServedClaim(prisma, workspaceId, domain))) {
         log.atInfo().log(`Not provisioning ${domain}: workspace ${workspaceId} no longer holds a served claim on it`);
+        continue;
+      }
+      // Deleting a stream leaves the claims of its names as they are, so the claim does not say that the name is still configured: it is read again before every request.
+      if (verificationEnforced() && !(await isSavedName(prisma, workspaceId, domain))) {
+        log.atInfo().log(`Not provisioning ${domain}: workspace ${workspaceId} no longer lists it`);
         continue;
       }
       // the lookup above is part of the budget: the time left is measured after it, not before
@@ -404,8 +395,8 @@ export class ConfigObjectsService {
     // visible side effect has already happened. Nothing is lost by checking
     // first: domainsOf() trims and lowercases exactly as the filter does.
     await assertCustomDomainsAllowed(user, workspace, type, object, undefined, opts.req);
-    const servedBefore = await namesServedBefore(this.prisma, workspaceId, type, object);
-    object = await configObjectType.inputFilter(object, "create", workspace);
+    const provisioned = new Set<string>();
+    object = await configObjectType.inputFilter(object, "create", workspace, undefined, provisioned);
     const inspectedWarehouse =
       type === "model" ? await validateModelForSave(this.prisma, workspaceId, object) : undefined;
     const id = object.id;
@@ -426,7 +417,7 @@ export class ConfigObjectsService {
           attachedNames,
         })
       : modelMutation(this.prisma, workspaceId, type, createRow));
-    await provisionAfterSave(this.prisma, workspaceId, takenOver, attachedNames, servedBefore);
+    await provisionAfterSave(this.prisma, workspaceId, takenOver, attachedNames, provisioned);
 
     if (["destination", "service"].includes(type)) {
       const count = await this.prisma.configurationObject.count({
@@ -515,8 +506,8 @@ export class ConfigObjectsService {
     // the caller may have it. Only a domain that is not already on the object
     // is refused.
     await assertCustomDomainsAllowed(user, workspace, type, parsed, prevVersion, opts.req);
-    const servedBefore = await namesServedBefore(this.prisma, workspaceId, type, parsed);
-    const filtered = await configObjectType.inputFilter(parsed, "update", workspace, prevVersion);
+    const provisioned = new Set<string>();
+    const filtered = await configObjectType.inputFilter(parsed, "update", workspace, prevVersion, provisioned);
     const inspectedWarehouse =
       type === "model" ? await validateModelForSave(this.prisma, workspaceId, filtered) : undefined;
     delete filtered.id;
@@ -572,7 +563,7 @@ export class ConfigObjectsService {
           attachedNames,
         })
       : modelMutation(this.prisma, workspaceId, type, updateRow));
-    await provisionAfterSave(this.prisma, workspaceId, takenOver, attachedNames, servedBefore);
+    await provisionAfterSave(this.prisma, workspaceId, takenOver, attachedNames, provisioned);
     await trackTelemetryEvent("config-object-update", { objectType: type });
     // Emit for HTTP and MCP callers alike; origin (ui/api/cli/mcp) is stamped by withProductAnalytics.
     await withProductAnalytics(p => p.track("update_object", objectAnalyticsProps(type, id, filtered)), {

@@ -476,6 +476,28 @@ describe("provisioning after a takeover commits", () => {
     expect(ingress.calls).toEqual([]);
   });
 
+  // Deleting a stream leaves the claims of its names as they are, so the claim alone does not say that a name is still configured (review of 15 Dec 2026).
+  it("asks for the entry of a name only while this workspace still lists it", async () => {
+    enforce();
+    const w = await seedWorkspace();
+    const [first, second] = [`list-one-${id()}.example.com`, `list-two-${id()}.example.com`];
+    for (const n of [first, second]) {
+      await prisma().domainClaim.create({
+        data: { workspaceId: w.workspace.id, domain: n, status: "verified", verifiedAt: new Date() },
+      });
+    }
+    const stream = await save2(w, [first, second]);
+    ingress.calls.length = 0; // the save itself provisioned what it provisioned: this is about the helper
+    // an editor deletes the only stream while the first name is being provisioned
+    ingress.onCall = async d => {
+      if (d === first) {
+        await prisma().configurationObject.update({ where: { id: stream.id }, data: { deleted: true } });
+      }
+    };
+    await provisionTakenOver(prisma(), w.workspace.id, [first, second]);
+    expect(ingress.calls).toEqual([first]);
+  });
+
   it("asks for the entry of a name only while this workspace still holds a served claim on it", async () => {
     enforce();
     const w = await seedWorkspace();
@@ -485,6 +507,9 @@ describe("provisioning after a takeover commits", () => {
         data: { workspaceId: w.workspace.id, domain: n, status: "verified", verifiedAt: new Date() },
       });
     }
+    // the names are listed, as they are for every caller: the helper asks for an entry only for a name that is served and still listed
+    await save2(w, [first, second]);
+    ingress.calls.length = 0;
     // an admin removes the second claim while the first is being provisioned
     ingress.onCall = async d => {
       if (d === first) {
@@ -677,6 +702,29 @@ describe("a save and a verification that commit in the wrong order (enforce)", (
           data: { status: "verified", verifiedAt: new Date(), verifiedVia: n, verifiedValue: "proof" },
         })
         .then(() => (original as any)(...args))) as any);
+    await save(b, n);
+    spy.mockRestore();
+    expect(await rowOf(b.workspace.id, n)).toMatchObject({ status: "verified" });
+    expect(ingress.calls).toEqual([n]);
+  });
+
+  // The service read the claim as pending, a verification committed, and the filter then read it as served and made the entry: the save must not make it again
+  // after the commit. It is the filter that says what it sent to the ingress manager (review of 15 Dec 2026).
+  it("makes the entry of a name once when the claim becomes served between the service's read and the filter's", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const n = `once-${id()}.example.com`;
+    const b = await seedWorkspace();
+    await prisma().domainClaim.create({ data: { workspaceId: b.workspace.id, domain: n, status: "pending" } });
+    const original = prisma().domainClaim.findUnique.bind(prisma().domainClaim);
+    const spy = vi.spyOn(prisma().domainClaim, "findUnique").mockImplementationOnce(((args: any) =>
+      original(args).then(async (row: any) => {
+        await prisma().domainClaim.update({
+          where: { workspaceId_domain: { workspaceId: b.workspace.id, domain: n } },
+          data: { status: "verified", verifiedAt: new Date(), verifiedVia: n, verifiedValue: "proof" },
+        });
+        return row;
+      })) as any);
     await save(b, n);
     spy.mockRestore();
     expect(await rowOf(b.workspace.id, n)).toMatchObject({ status: "verified" });

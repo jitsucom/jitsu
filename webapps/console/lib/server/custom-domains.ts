@@ -134,7 +134,7 @@ export async function isDomainAvailableForSave(
 }
 
 /** Domains an object of this type claims: stream `domains`, domain `name`. */
-export function claimedDomains(type: string, object: any): string[] {
+function claimedDomains(type: string, object: any): string[] {
   const names = type === "stream" ? object?.domains : type === "domain" ? [object?.name] : [];
   return (names ?? []).filter(Boolean).map((d: string) => d.trim().toLowerCase());
 }

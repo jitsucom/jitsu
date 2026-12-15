@@ -256,7 +256,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       return merged;
     },
 
-    inputFilter: async (obj, _, workspace, existing) => {
+    inputFilter: async (obj, _, workspace, existing, provisioned) => {
       const workspaceId = workspace.id;
       // Under enforce a name that is already on the stored stream is not claimed again, as in writeClaimingDomains: after a takeover (and an administrator's grant to the
       // new holder) the former holder's stream still lists the name, and an edit that does not touch it must save. Only the names the edit attaches are checked.
@@ -309,6 +309,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
           continue;
         }
         try {
+          provisioned?.add(domainToCheck);
           const ingressStatus = await checkOrAddToIngress(domainToCheck);
           log.atInfo().log(`Ingress status for ${domainToCheck}: ${JSON.stringify(ingressStatus)}`);
           if (!ingressStatus) {
