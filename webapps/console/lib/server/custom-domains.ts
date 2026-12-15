@@ -7,6 +7,7 @@ import { WorkspaceDbModel } from "../../prisma/schema";
 import { Prisma, PrismaClient } from "@prisma/client";
 import { ApiError } from "../shared/errors";
 import { getServerEnv } from "./serverEnv";
+import { recordPendingClaims, verificationActive } from "./domain-verification";
 
 type DomainAvailability = { available: true; usedInWorkspaces?: never } | { available: false; usedInWorkspace: string };
 
@@ -101,7 +102,13 @@ export async function writeClaimingDomains<T>(
         throw new ApiError(`Domain ${domain} is already in use by other workspace`);
       }
     }
-    return write(tx);
+    const written = await write(tx);
+    // JITSU-304: remember that this workspace claims the names, to show and later check their proof of ownership.
+    // Nothing is withheld because of it while DOMAIN_VERIFICATION is observe, and nothing at all while it is off.
+    if (verificationActive()) {
+      await recordPendingClaims(tx, workspace.id, domains);
+    }
+    return written;
   });
 }
 
