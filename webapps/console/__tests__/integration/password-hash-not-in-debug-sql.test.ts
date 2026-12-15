@@ -8,7 +8,7 @@ import { deps } from "./support/harness";
 
 // The Prisma client is a process-wide singleton that reads the flag when it is created, so the flag is set before anything is imported.
 vi.hoisted(() => {
-  process.env.CONSOLE_DATABASE_DEBUG = "true";
+  vi.stubEnv("CONSOLE_DATABASE_DEBUG", "true");
 });
 
 const recorded = vi.hoisted(() => {
