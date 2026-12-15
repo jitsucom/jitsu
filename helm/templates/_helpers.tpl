@@ -209,7 +209,7 @@ when helm upgrades (lookup): the upgrade rolls exactly the pods that read what c
 there is no cluster and the checksum is the one of nothing.
 
 There is one checksum for EACH credential and a pod carries only the one it reads. Console and ingest read ROTOR_AUTH_KEY (the client key); rotor and profiles
-read ROTOR_RAW_AUTH_TOKENS (the list a server accepts). Adding a second accepted token is a rotation that keeps the client key valid: it must roll rotor and
+read ROTOR_RAW_AUTH_TOKENS and ROTOR_AUTH_TOKENS (the lists a server accepts, raw and hashed). Adding a second accepted token is a rotation that keeps the client key valid: it must roll rotor and
 profiles, and not the console, which uses the Recreate strategy and would go offline.
 */}}
 {{- define "jitsu-dev.rotorKeyChecksum" -}}
@@ -219,5 +219,7 @@ profiles, and not the console, which uses the Recreate strategy and would go off
 
 {{- define "jitsu-dev.rotorTokensChecksum" -}}
 {{- $secret := lookup "v1" "Secret" .Release.Namespace "jitsu-secrets" | default dict -}}
-{{- dig "data" "ROTOR_RAW_AUTH_TOKENS" "" $secret | sha256sum -}}
+{{- /* Both lists: rotor reads the hashed one (ROTOR_AUTH_TOKENS) and the raw one at start and gives the hashed one precedence, so a change of either must roll
+       rotor and profiles. The values are base64, which has no "|", so the two cannot run into each other. */ -}}
+{{- printf "%s|%s" (dig "data" "ROTOR_RAW_AUTH_TOKENS" "" $secret) (dig "data" "ROTOR_AUTH_TOKENS" "" $secret) | sha256sum -}}
 {{- end -}}

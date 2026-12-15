@@ -88,5 +88,23 @@ class RotorTokenWiringTest(unittest.TestCase):
                 self.assertFalse({key, tokens} & set(annotations(service)), service)
 
 
+    # Rotor gives the hashed list (ROTOR_AUTH_TOKENS) precedence over the raw one, and reads both from the secret at start. A secret whose hashed list and
+    # client key were changed while the raw list stayed the same rolled the console and left rotor and profiles with the old hashes, so the new key got a 401
+    # (review of 15 Dec 2026). The checksum of what rotor and profiles read covers both lists. `helm template` has no cluster, so `lookup` returns nothing
+    # offline and the checksum itself cannot be compared here: this reads the helper, and the render below shows it still renders.
+    def test_the_rotor_tokens_checksum_covers_the_hashed_list_too(self):
+        helpers = (CHART / "templates" / "_helpers.tpl").read_text()
+        start = helpers.index('define "jitsu-dev.rotorTokensChecksum"')
+        block = helpers[start : helpers.index("{{- end -}}", start)]
+        self.assertIn("ROTOR_RAW_AUTH_TOKENS", block)
+        self.assertIn("ROTOR_AUTH_TOKENS", block.replace("ROTOR_RAW_AUTH_TOKENS", ""))
+        # the client key has its own checksum, on the pods that read it: it is not mixed into this one
+        self.assertNotIn("ROTOR_AUTH_KEY", block)
+        docs = render({})
+        for service in ("rotor", "profiles"):
+            template = docs[("Deployment", service)]["spec"]["template"]["metadata"]["annotations"]
+            self.assertRegex(template["jitsu.com/rotor-tokens-checksum"], r"^[0-9a-f]{64}$", service)
+
+
 if __name__ == "__main__":
     unittest.main()
