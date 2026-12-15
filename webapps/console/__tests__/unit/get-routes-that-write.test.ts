@@ -31,19 +31,24 @@ const WRITING_SQL = /\b(insert|update|delete|merge|truncate|alter|create|drop)\b
 
 /**
  * True when the SQL writes. A keyword inside a string literal or a quoted identifier is text (`SELECT 'update'`, `SELECT "update"` and SELECT `update` are reads), so
- * those are blanked first. They are read as tokens, left to right, in one pass: a single-quoted literal, a double-quoted identifier or a backtick-quoted identifier
- * takes its quotes with it, so an apostrophe in an identifier or a backtick in a string cannot pair with a quote of another token and hide the statement between them.
+ * those are blanked first. They are read as tokens, left to right, in one pass: a single-quoted literal, a double-quoted identifier, a backtick-quoted identifier or
+ * a dollar-quoted string ($tag$ ... $tag$, a tag being any identifier, a non-ASCII letter included, and not directly after an identifier character: col$a$ is one
+ * identifier) takes its quotes with it, so a quote or a $ inside one token cannot
+ * pair with a quote of another and hide the statement between them: the apostrophe of a "team's rows", the backtick in a string, the $ of a JSONPath.
  *
- * Nothing is blanked where the pairing cannot be trusted, and the keywords are judged as they stand: a backslash (an E'' string), a `$` that is not a parameter
- * marker (dollar quoting; a tag can be any identifier, a non-ASCII letter included), or a comment (which can hold a quote). And if a quote is left over after the
- * pairing, something did not pair as expected: the same.
+ * Nothing is blanked where the pairing cannot be trusted, and the keywords are judged as they stand: a backslash (an E'' string) or a comment (which can hold a quote)
+ * anywhere in the text; and a quote or a $ that is not a parameter marker ($1) left over after the pairing, which means something did not pair as expected.
  */
 function writingSql(sql: string): boolean {
-  if (/\\|\$(?!\d)|--|\/\*/.test(sql)) {
+  if (/\\|--|\/\*/.test(sql)) {
     return WRITING_SQL.test(sql);
   }
-  const blanked = sql.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`/g, quoted => quoted[0] + quoted[0]);
-  return WRITING_SQL.test(/['"`]/.test(blanked.replace(/''|""|``/g, "")) ? sql : blanked);
+  const blanked = sql.replace(
+    /'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|(?<![\p{L}\p{N}_$])\$((?:[\p{L}_][\p{L}\p{N}_]*)?)\$[\s\S]*?\$\1\$/gu,
+    quoted => (quoted[0] === "$" ? "''" : quoted[0] + quoted[0])
+  );
+  const leftOver = /['"`]|\$(?!\d)/.test(blanked.replace(/''|""|``/g, ""));
+  return WRITING_SQL.test(leftOver ? sql : blanked);
 }
 
 export type GetSpec = { style: "Api" | "createRoute"; flagged: boolean; writes: string[] };
@@ -232,6 +237,11 @@ describe("the analysis of a route file", () => {
       `SELECT $é$"$é$; UPDATE t SET a = 1 WHERE b = $é$"$é$`,
       // a quote left over after the pairing means it did not go as expected
       `select 'a'' ; delete from t`,
+      // a dollar quote that directly follows an identifier character is not an opener: col$a$ is one identifier, and what follows it is not inside a string
+      "SELECT col$a$ FROM t; DELETE FROM t; SELECT $a$ x $a$",
+      "SELECT é$a$ FROM t; DELETE FROM t; SELECT $a$ x $a$",
+      // two of them: nothing is left over for the net to see, so only the rule about identifiers keeps the DELETE in view
+      "SELECT col$a$ FROM t; DELETE FROM t; SELECT 1 AS y$a$",
     ];
     for (const sql of writes) {
       expect(violationsOf(getSpecsOf(sqlRoute(sql), "g.ts")), sql).toHaveLength(1);
@@ -244,6 +254,14 @@ describe("the analysis of a route file", () => {
       // a backtick is ordinary text inside a PostgreSQL string, and an identifier of its own outside one
       "SELECT 'use `update` to change it' AS help",
       "SELECT `update` FROM t",
+      // a $ inside a literal is text (a JSONPath), and a dollar-quoted string is a token like the other three, whatever its tag
+      `SELECT jsonb_path_exists('{"update":1}'::jsonb, '$.update')`,
+      "SELECT $$update$$ AS word",
+      `SELECT $tag$say "hi" and 'update'$tag$ AS t`,
+      "SELECT $é$update$é$ AS word",
+      `SELECT * FROM t WHERE id = $1 AND name = 'update'`,
+      // the text between a tag and the same tag is the string, a semicolon and a keyword included
+      "SELECT $a$ x $b$; delete from t; $a$ AS text",
     ];
     for (const sql of reads) {
       expect(violationsOf(getSpecsOf(sqlRoute(sql), "h.ts")), sql).toHaveLength(0);
