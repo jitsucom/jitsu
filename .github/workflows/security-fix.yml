@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      CODEX_VERSION: "0.170.0" # Same CLI as the pinned AI review workflow
+      CODEX_VERSION: "0.177.4"
     permissions:
       contents: write
       pull-requests: write
@@ -157,7 +157,11 @@ jobs:
 
           1. Identify open PRs targeting newjitsu that touch dependency files,
              regardless of their title:
-             gh pr list --base newjitsu --state open --limit 200 --json number,title,files --jq '.[] | select(any(.files[]; .path | test("(^|/)(package(-lock)?[.]json|pnpm-(lock|workspace)[.]yaml|go[.](mod|sum|work([.]sum)?))$"))) | [.number,.title]'
+             gh api --paginate 'repos/{owner}/{repo}/pulls?base=newjitsu&state=open&per_page=100' --jq '.[].number'
+             For each PR number, fetch all file pages before filtering:
+             gh api --paginate 'repos/{owner}/{repo}/pulls/PR_NUMBER/files?per_page=100' --jq '.[].filename'
+             Check package.json, package-lock.json, pnpm-lock.yaml,
+             pnpm-workspace.yaml, go.mod, go.sum and go.work.sum at any depth.
              Check the actual manifest and lockfile diffs before counting a fix
              as covered. Skip only covered copies. Report the PR number and any
              gaps, including other runtime lockfiles. Leave existing PRs intact.
@@ -330,8 +334,12 @@ jobs:
           - Rotor ships a separate Node install alongside bundled dependencies.
             If affected, update services/rotor/runtime-deps/package.json and run
             `npm install --package-lock-only --ignore-scripts --workspaces=false`
-            then `npm ci --omit=dev --workspaces=false` in that directory. Commit
-            its package-lock.json. Verify native peers load and document any
+            then `npm ci --ignore-scripts --omit=dev --workspaces=false` in that
+            directory. Check the installed versions and peer ranges with
+            `npm ls --all --omit=dev --workspaces=false`. This job has repository
+            write credentials. Never run Rotor runtime install scripts or load
+            new native packages here. Leave native installation to the separate
+            Rotor build in PR CI. Commit package-lock.json and document any
             changes to minimum server versions, URI options or timeouts.
 
           ### Go packages (Go workspace at bulker/)
@@ -350,7 +358,10 @@ jobs:
           - Let Go maintain checksums. Never delete hashes by hand.
           - If backup-writer changes, verify it outside the workspace with
             `GOWORK=off CGO_ENABLED=0 go -C bulker/backup-writer build -mod=readonly -o /dev/null .`.
-            Generate missing sums with `GOWORK=off go -C bulker/backup-writer mod download`.
+            If a checksum is missing, use the exact module path and version from
+            the updated graph, including the v prefix. For each missing module,
+            run `GOWORK=off go -C bulker/backup-writer mod download MODULE@VERSION`,
+            then retry the read-only build and commit the generated sums.
             If Firebase changes, copy the firebase and airbytecdk modules into
             a temporary directory and build with only those two workspace
             members as in bulker/connectors/firebase.Dockerfile.
@@ -414,9 +425,7 @@ jobs:
         # (@openai/codex-linux-x64) sometimes gets skipped, producing:
         #   "Missing optional dependency @openai/codex-linux-x64"
         # Force a clean reinstall with --include=optional before the action.
-        # Pinned to the same CLI release as `codex-version` below (and as
-        # ai-review.yml in jitsucom/github-workflows) so the workaround can't
-        # pull a newer CLI than the action itself installs.
+        # Both installation paths use the job-level CODEX_VERSION pin.
         run: |
           set -euo pipefail
           npm uninstall -g @openai/codex >/dev/null 2>&1 || true
@@ -444,9 +453,6 @@ jobs:
           output-file: .github/codex/security-fix.output.md
           model: gpt-6.3-astra
           effort: high
-          # Same CLI release as ai-review.yml in jitsucom/github-workflows —
-          # verified clean with v1.11; keeps a CLI release from changing
-          # behaviour under us.
           codex-version: ${{ env.CODEX_VERSION }}
           # danger-full-access: no approval gating — required because the agent
           # needs to run `pnpm install`, `go get`, `git commit`, `gh pr create`
