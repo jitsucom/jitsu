@@ -560,6 +560,7 @@ export class ConfigObjectsService {
           clientIp: clientIpOf(opts.req),
           takenOver,
           existing: prevVersion,
+          existingId: id,
           attachedNames,
         })
       : modelMutation(this.prisma, workspaceId, type, updateRow));

@@ -154,7 +154,15 @@ export async function writeClaimingDomains<T>(
   // takenOver: filled, after the commit, with the names this save took over from another workspace, so the caller can provision them.
   // existing: the object as it is stored, for an update. Under enforce a name that is already on it is not claimed again (see `attached` below).
   // attachedNames: filled, after the commit, with the names this write attaches, so the caller can look at their claims again (see provisionAfterSave).
-  opts: { clientIp?: string | null; takenOver?: string[]; existing?: unknown; attachedNames?: string[] } = {}
+  // existingId: the stored object that an update changes. Which names are "unchanged" is decided from that row as it is stored when the write runs, under the lock;
+  // `existing` (read before the transaction, and possibly out of date) only decides which names are looked at before it.
+  opts: {
+    clientIp?: string | null;
+    takenOver?: string[];
+    existing?: unknown;
+    existingId?: string;
+    attachedNames?: string[];
+  } = {}
 ): Promise<T> {
   const domains = claimedDomains(type, object);
   if (domains.length === 0) return write(prisma);
@@ -203,12 +211,27 @@ export async function writeClaimingDomains<T>(
         throw e;
       }
     }
-    for (const domain of attached) {
+    // What is stored now, read under the lock that the write itself takes on the row (it updates it next): another edit may have removed a name while this one
+    // waited, and a copy read before the transaction would let the write put it back after another workspace has been given it.
+    let storedNow = new Set<string>();
+    if (opts.existingId) {
+      const rows = await tx.$queryRaw<{ config: unknown }[]>`
+        select config from newjitsu."ConfigurationObject"
+        where id = ${opts.existingId} and "workspaceId" = ${workspace.id} and deleted = false
+        for update
+      `;
+      storedNow = new Set(claimedDomains(type, rows[0]?.config));
+    }
+    const inForceNow = await enforcementInForce(tx);
+    for (const domain of domains) {
+      const unchanged = storedNow.has(domain);
+      if (unchanged && inForceNow) {
+        continue; // already on the stored object: not claimed again (see above)
+      }
       if (!(await isDomainAvailable(domain, workspace, tx)).available) {
-        // The list above was made while the rollout guard was on if it holds a name that the edit leaves alone, and the availability check has just used the rules of
-        // enforcement: an administrator's first grant ended the fallback in between. The guard only ever moves from the fallback to in force, so deciding again here is
-        // enough: a name that was already on the stored object is then not claimed again, as if the edit had started in force.
-        if (stored.has(domain) && (await enforcementInForce(tx))) {
+        // The rules of enforcement have just been used on a name that the edit leaves alone, and the rollout guard was on when this was decided: an administrator's
+        // first grant ended the fallback in between. The guard only ever moves from the fallback to in force, so deciding again here is enough.
+        if (unchanged && (await enforcementInForce(tx))) {
           continue;
         }
         throw new ApiError(`Domain ${domain} is already in use by other workspace`);

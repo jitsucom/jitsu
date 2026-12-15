@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
 import { ConfigObjectsService } from "../../lib/server/config-objects-service";
 import { writeClaimingDomains } from "../../lib/server/custom-domains";
+import { claimsEverServed, SERVED_MARKER } from "../../lib/server/domain-verification";
 
 // JITSU-304 phase 2: while the rollout guard is on (DOMAIN_VERIFICATION=enforce, and no claim has ever been served), the export publishes the names as they are
 // stored and nothing but the conflict check keeps two workspaces off one name. An edit that leaves a name alone is skipped by that check only when
@@ -75,6 +76,13 @@ describe("an edit that leaves a name alone, while the rollout guard is on", () =
 // locked check already uses the rules of enforcement and must not refuse a name that the edit leaves alone (review of 15 Dec 2026). The guard only ever moves
 // from the fallback to in force, so deciding again inside the transaction is enough.
 describe("an edit that starts in the fallback and ends in force", () => {
+  // each test starts in the fallback: the claims of the earlier ones (and the record that a claim was served) are removed, and the state is asserted
+  beforeEach(async () => {
+    await prisma().domainClaim.deleteMany({});
+    await prisma().globalProps.deleteMany({ where: { name: SERVED_MARKER } });
+    expect(await servedClaims(), "no served claim at the start").toBe(0);
+    expect(await claimsEverServed(prisma()), "and none was ever served").toBe(false);
+  });
   async function ownStream() {
     const n = `flip-${id()}.example.com`;
     const mine = await seedWorkspace();
@@ -107,7 +115,6 @@ describe("an edit that starts in the fallback and ends in force", () => {
   });
 
   it("still refuses a name that the edit attaches and the grant went to another workspace", async () => {
-    expect(await servedClaims()).toBeGreaterThanOrEqual(0);
     enforce();
     const { mine, stream, n } = await ownStream();
     const other = await seedWorkspace();
@@ -117,6 +124,48 @@ describe("an edit that starts in the fallback and ends in force", () => {
       svc().update(mine.user, mine.workspace.id, "stream", stream.id, { domains: [n, attached] })
     ).rejects.toThrow(/already in use/);
     spy.mockRestore();
+  });
+});
+
+// "Unchanged" is decided from the stream as it is stored when the write runs, under the lock, and not from the copy that was read before the transaction: another
+// edit may have removed the name while this one waited, and another workspace may have saved it and received the first served claim. The stale copy would let the
+// write put the removed name back (review of 15 Dec 2026).
+describe("an edit whose copy of the stored stream is out of date", () => {
+  const write = async () => "written";
+
+  it("does not take a name as unchanged when the stream no longer lists it", async () => {
+    const mine = await seedWorkspace();
+    const kept = `kept-${id()}.example.com`;
+    const stream = await save(mine, [kept]); // what is stored now: it does not list the name below
+    const gone = `removed-${id()}.example.com`;
+    const other = await seedWorkspace();
+    await prisma().domainClaim.create({
+      data: { workspaceId: other.workspace.id, domain: gone, status: "grandfathered", verifiedAt: new Date() },
+    });
+    enforce();
+    await expect(
+      writeClaimingDomains(prisma(), mine.workspace as any, "stream", { domains: [kept, gone] }, write, {
+        existing: { domains: [kept, gone] }, // the copy read before the transaction still listed it
+        existingId: stream.id,
+      })
+    ).rejects.toThrow(/already in use/);
+  });
+
+  it("still takes a name as unchanged when the stored stream lists it (control)", async () => {
+    const mine = await seedWorkspace();
+    const n = `still-${id()}.example.com`;
+    const stream = await save(mine, [n]);
+    const other = await seedWorkspace();
+    await prisma().domainClaim.create({
+      data: { workspaceId: other.workspace.id, domain: n, status: "grandfathered", verifiedAt: new Date() },
+    });
+    enforce();
+    await expect(
+      writeClaimingDomains(prisma(), mine.workspace as any, "stream", { domains: [n] }, write, {
+        existing: { domains: [n] },
+        existingId: stream.id,
+      })
+    ).resolves.toBe("written");
   });
 });
 
