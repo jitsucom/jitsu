@@ -135,7 +135,11 @@ func (c *Config) CalculateOperatorConfigHash() string {
 	h.Write([]byte(fmt.Sprintf("%d", c.PBWarehouseTimeoutMs)))
 	h.Write([]byte(fmt.Sprintf("%d", c.PBUdfTimeoutMs)))
 
-	h.Write([]byte(c.WarehouseLocalWhitelist))
+	// Written with a name and only when set: the fields above are joined without a boundary, so a value that begins
+	// with a digit could otherwise be read as the end of the number before it. An unset value leaves the hash as it was.
+	if c.WarehouseLocalWhitelist != "" {
+		h.Write([]byte("\x00WAREHOUSE_LOCAL_WHITELIST=" + c.WarehouseLocalWhitelist + "\x00"))
+	}
 
 	// HPA config
 	h.Write([]byte(fmt.Sprintf("%t", c.HPAEnabled)))

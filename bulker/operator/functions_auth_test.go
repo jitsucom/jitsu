@@ -25,6 +25,12 @@ func TestWarehouseWhitelistTriggersReconciliation(t *testing.T) {
 	if initial == config.CalculateOperatorConfigHash() {
 		t.Fatal("a change of the warehouse whitelist must reconcile existing functions deployments")
 	}
+	// the list must not run into the number hashed before it
+	a := &Config{PBUdfTimeoutMs: 300000, WarehouseLocalWhitelist: "ch.internal"}
+	b := &Config{PBUdfTimeoutMs: 30000, WarehouseLocalWhitelist: "0ch.internal"}
+	if a.CalculateOperatorConfigHash() == b.CalculateOperatorConfigHash() {
+		t.Fatal("different settings must not share a hash")
+	}
 }
 
 func TestWarehouseWhitelistReachesFunctionsServer(t *testing.T) {

@@ -72,6 +72,22 @@ describe("warehouseGuardFromEnv", () => {
   });
 });
 
+describe("an IPv6 address in the whitelist", () => {
+  it.each(["fd00:0:0:0:0:0:0:20", "[fd00::20]", "FD00:0000::0020"])(
+    "%s allows every spelling of the address",
+    entry => {
+      const guard = warehouseGuardFromEnv({ FETCH_FORBID_LOCAL: "true", WAREHOUSE_LOCAL_WHITELIST: entry })!;
+      expect(isBlockedLiteralHost("fd00::20", guard)).toBe(false);
+      expect(isBlockedLiteralHost("[fd00:0:0:0:0:0:0:20]", guard)).toBe(false);
+      expect(isBlockedLiteralHost("fd00::21", guard)).toBe(true);
+    }
+  );
+
+  it("still refuses a mapped loopback address written in full", () => {
+    expect(isBlockedLiteralHost("0:0:0:0:0:ffff:7f00:1", { allowedHosts: [] })).toBe(true);
+  });
+});
+
 describe("parseHostPort", () => {
   it("accepts host and host:port", () => {
     expect(parseHostPort("ch.example.com")).toEqual({ host: "ch.example.com", port: undefined });

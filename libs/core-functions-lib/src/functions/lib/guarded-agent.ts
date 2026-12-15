@@ -7,13 +7,23 @@ type Resolved = { address: string; family: number };
 
 /**
  * Host as it is compared against FETCH_LOCAL_WHITELIST: lowercase, without the brackets of an IPv6 literal (the URL
- * parser keeps them in `hostname`, the socket layer does not), so `[::1]` and `::1` are the same entry.
+ * parser keeps them in `hostname`, the socket layer does not), so `[::1]` and `::1` are the same entry. An IPv6
+ * literal is brought to the form the URL parser writes, so `fd00:0:0:0:0:0:0:20` and `fd00::20` are the same too.
  */
 export function normalizeHostname(host: string): string {
-  return host
+  const normalized = host
     .trim()
     .toLowerCase()
     .replace(/^\[|\]$/g, "");
+  if (!net.isIPv6(normalized)) {
+    return normalized;
+  }
+  try {
+    return new URL(`http://[${normalized}]`).hostname.slice(1, -1);
+  } catch {
+    // e.g. a zone id, which a URL does not take
+    return normalized;
+  }
 }
 
 export interface GuardedAgentOptions {
