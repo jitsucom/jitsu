@@ -16,7 +16,7 @@ import {
 } from "./index";
 import { assertDefined, createHash, deepCopy, deepMerge, requireDefined } from "juava";
 import { checkDomain, checkOrAddToIngress, isDomainAvailableForSave } from "../server/custom-domains";
-import { isServedClaim, verificationEnforced } from "../server/domain-verification";
+import { enforcementInForce, isServedClaim, verificationEnforced } from "../server/domain-verification";
 import { ZodType, ZodTypeDef } from "zod";
 import { getServerLog } from "../server/log";
 import { getWildcardDomains } from "../../pages/api/[workspaceId]/domain-check";
@@ -260,8 +260,9 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       const workspaceId = workspace.id;
       // Under enforce a name that is already on the stored stream is not claimed again, as in writeClaimingDomains: after a takeover (and an administrator's grant to the
       // new holder) the former holder's stream still lists the name, and an edit that does not touch it must save. Only the names the edit attaches are checked.
+      // While the rollout guard is on the names are published as they are stored, so the rule applies only when enforcement is in force (enforcementInForce).
       const already = new Set<string>(
-        verificationEnforced() && Array.isArray(existing?.domains)
+        (await enforcementInForce(db.prisma())) && Array.isArray(existing?.domains)
           ? existing.domains
               .filter((d: unknown): d is string => typeof d === "string")
               .map((d: string) => d.trim().toLowerCase())
@@ -434,7 +435,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       // so a name claimed by another workspace would route that workspace's events here
       // Under enforce the name the stored object already has is not claimed again (see the stream filter and writeClaimingDomains).
       const unchanged =
-        verificationEnforced() &&
+        (await enforcementInForce(db.prisma())) &&
         typeof existing?.name === "string" &&
         existing.name.trim().toLowerCase() === domainToCheck;
       const domainAvailability = unchanged

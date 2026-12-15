@@ -264,6 +264,15 @@ export async function servedClaims(client: Pick<PrismaClient, "domainClaim">): P
   return new Set(rows.map(r => servedKey(r.workspaceId, r.domain)));
 }
 
+/**
+ * Is enforcement in force, that is: DOMAIN_VERIFICATION=enforce and the claims are what decides which names are served? While the rollout guard is on (see
+ * enforceWouldServeNothing) the export publishes every name as it is stored, and the conflict check between workspaces is all that keeps a name from being
+ * served for two of them, so nothing that relaxes that check may apply then.
+ */
+export async function enforcementInForce(client: Pick<PrismaClient, "domainClaim" | "globalProps">): Promise<boolean> {
+  return verificationEnforced() && !(await enforceWouldServeNothing(client));
+}
+
 /** True when this workspace has proven the name (verified) or had it grandfathered: the only claims that may be served or provisioned. */
 export async function isServedClaim(
   client: Pick<PrismaClient, "domainClaim">,

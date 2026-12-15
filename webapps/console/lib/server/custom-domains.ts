@@ -13,6 +13,7 @@ import {
   assertPendingLimit,
   deletedWorkspaces,
   enforceWouldServeNothing,
+  enforcementInForce,
   HolderChanged,
   normalizeName,
   planTakeover,
@@ -160,7 +161,7 @@ export async function writeClaimingDomains<T>(
   // that stream that does not touch the name (its name, a write key) saves the whole merged object: claiming every name of it again would send the former holder
   // to the takeover of a name that the current holder proves, and refuse the edit. A name that was already on the stored object is not claimed again; every
   // other mode keeps the rule as it was.
-  const already = verificationEnforced() ? new Set(claimedDomains(type, opts.existing)) : new Set<string>();
+  const already = (await enforcementInForce(prisma)) ? new Set(claimedDomains(type, opts.existing)) : new Set<string>();
   const attached = domains.filter(d => !already.has(d));
   // JITSU-304 phase 2: a name held by another workspace's verified claim is taken over by this save if the new workspace proves it in DNS and the holder's
   // proof is gone. DNS is looked at HERE, before the transaction (it must not run while the global lock is held); the changes are made INSIDE it, so a
