@@ -134,7 +134,7 @@ export async function isDomainAvailableForSave(
 }
 
 /** Domains an object of this type claims: stream `domains`, domain `name`. */
-function claimedDomains(type: string, object: any): string[] {
+export function claimedDomains(type: string, object: any): string[] {
   const names = type === "stream" ? object?.domains : type === "domain" ? [object?.name] : [];
   return (names ?? []).filter(Boolean).map((d: string) => d.trim().toLowerCase());
 }
@@ -153,7 +153,8 @@ export async function writeClaimingDomains<T>(
   write: (db: Prisma.TransactionClient) => Promise<T>,
   // takenOver: filled, after the commit, with the names this save took over from another workspace, so the caller can provision them.
   // existing: the object as it is stored, for an update. Under enforce a name that is already on it is not claimed again (see `attached` below).
-  opts: { clientIp?: string | null; takenOver?: string[]; existing?: unknown } = {}
+  // attachedNames: filled, after the commit, with the names this write attaches, so the caller can look at their claims again (see provisionAfterSave).
+  opts: { clientIp?: string | null; takenOver?: string[]; existing?: unknown; attachedNames?: string[] } = {}
 ): Promise<T> {
   const domains = claimedDomains(type, object);
   if (domains.length === 0) return write(prisma);
@@ -219,6 +220,7 @@ export async function writeClaimingDomains<T>(
     return result;
   });
   opts.takenOver?.push(...plans.map(p => p.domain));
+  opts.attachedNames?.push(...new Set(attached));
   return written;
 }
 

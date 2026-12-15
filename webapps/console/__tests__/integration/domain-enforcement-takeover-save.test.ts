@@ -1,3 +1,4 @@
+import { waitUntilBlocked } from "./support/lock-wait";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -521,9 +522,10 @@ describe("a save by a workspace that is being deleted at the same time (enforce)
       () => "saved",
       (e: Error) => e.message
     );
-    await new Promise(resolve => setTimeout(resolve, 600));
+    const blocked = await waitUntilBlocked(prisma());
     release();
     await deleter;
+    expect(blocked, "the save waited on the lock").toBe(true);
     expect(await saving).toMatch(/already in use/);
     expect(await rowOf(a.workspace.id, n)).toMatchObject({ status: "verified" });
   });
@@ -653,5 +655,41 @@ describe("editing a stream whose name was taken over by another workspace (enfor
     );
     const stored = (await prisma().configurationObject.findUnique({ where: { id: stream.id } }))?.config as any;
     expect(stored.domains, "nothing was saved").toEqual([n]);
+  });
+});
+
+// The save provisions a name only when its claim is served when the filter reads it. A verification that commits after that read and before the save does
+// leaves nobody to provision the name: the verify route found the name not saved yet (the replacement stream was still uncommitted), and the save had already
+// decided. The save reads the claims again after it has committed (review of 15 Dec 2026).
+describe("a save and a verification that commit in the wrong order (enforce)", () => {
+  it("provisions a name whose claim became served between the filter and the commit of the save", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const n = `replace-${id()}.example.com`;
+    const b = await seedWorkspace();
+    await prisma().domainClaim.create({ data: { workspaceId: b.workspace.id, domain: n, status: "pending" } });
+    // the verification commits just before the transaction of the save starts, after the filter has read the pending claim
+    const original = prisma().$transaction.bind(prisma());
+    const spy = vi.spyOn(prisma(), "$transaction").mockImplementationOnce(((...args: any[]) =>
+      prisma()
+        .domainClaim.update({
+          where: { workspaceId_domain: { workspaceId: b.workspace.id, domain: n } },
+          data: { status: "verified", verifiedAt: new Date(), verifiedVia: n, verifiedValue: "proof" },
+        })
+        .then(() => (original as any)(...args))) as any);
+    await save(b, n);
+    spy.mockRestore();
+    expect(await rowOf(b.workspace.id, n)).toMatchObject({ status: "verified" });
+    expect(ingress.calls).toEqual([n]);
+  });
+
+  it("makes no entry for a name whose claim is still pending after the save (control)", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const n = `still-pending-${id()}.example.com`;
+    const b = await seedWorkspace();
+    await save(b, n);
+    expect(await rowOf(b.workspace.id, n)).toMatchObject({ status: "pending" });
+    expect(ingress.calls).toEqual([]);
   });
 });

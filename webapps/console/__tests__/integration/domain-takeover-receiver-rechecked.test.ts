@@ -1,3 +1,4 @@
+import { waitUntilBlocked } from "./support/lock-wait";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
@@ -108,10 +109,11 @@ describe("a takeover through the verify route (takeover: true)", () => {
     });
     await deletedInTransaction;
     const verifying = verifyClaim(prisma(), taker.id, n, { resolver: takerDns, keys: [KEY], takeover: true });
-    await new Promise(resolve => setTimeout(resolve, 600));
+    const blocked = await waitUntilBlocked(prisma());
     release();
     await deleter;
     const result = await verifying;
+    expect(blocked, "the verification waited on the lock").toBe(true);
     expect(result.outcome).toBe("held_by_other_workspace");
     expect((await claimOf(holder.id, n))?.status, "the holder keeps the name").toBe("verified");
     expect((await claimOf(taker.id, n))?.status ?? "none").not.toBe("verified");
@@ -132,10 +134,11 @@ describe("a takeover through the verify route (takeover: true)", () => {
     });
     await deletedInTransaction;
     const verifying = verifyClaim(prisma(), taker.id, n, { resolver: takerDns, keys: [KEY], takeover: true });
-    await new Promise(resolve => setTimeout(resolve, 600));
+    const blocked = await waitUntilBlocked(prisma());
     release();
     await deleter;
     const result = await verifying;
+    expect(blocked, "the verification waited on the lock").toBe(true);
     expect(result.outcome).toBe("held_by_other_workspace");
     expect((await claimOf(holder.id, n))?.status, "the holder keeps the name").toBe("verified");
     expect((await claimOf(taker.id, n))?.status ?? "none").not.toBe("verified");
