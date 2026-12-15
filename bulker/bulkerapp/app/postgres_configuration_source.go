@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"github.com/jackc/pgx/v5"
 	"github.com/jitsucom/bulker/bulkerapp/metrics"
 	"github.com/jitsucom/bulker/jitsubase/appbase"
@@ -323,7 +322,13 @@ func configSourceID(configSource, sqlQuery string) string {
 	if err != nil || cfg.Host == "" {
 		return ""
 	}
-	// what selects the rows: the server, the database, the schema the pool puts on the search_path, and the query (its whitespace does not matter)
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s|%s|%s", cfg.Host, cfg.Port, cfg.Database, pg.SchemaOf(configSource), strings.Join(strings.Fields(sqlQuery), " "))))
+	// What selects the rows: the server, the database, the schema the pool puts on the search_path, and the query exactly as written. They are hashed as a JSON
+	// array, whose strings are quoted and escaped, so no value can move the boundary between two fields; and the query is not normalized, because whitespace
+	// inside a quoted identifier names another table. A query that is only reformatted looks like another source, which costs the fallback once.
+	tuple, err := json.Marshal([]any{cfg.Host, cfg.Port, cfg.Database, pg.SchemaOf(configSource), sqlQuery})
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(tuple)
 	return hex.EncodeToString(sum[:8])
 }

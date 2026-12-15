@@ -361,6 +361,14 @@ func TestConfigSourceIDNamesTheDatabaseWithoutItsCredentials(t *testing.T) {
 			t.Errorf("%s must give a different id", name)
 		}
 	}
+	// text that selects other rows must not collide: whitespace inside a quoted identifier names another table, and a separator in a name must not
+	// move a boundary between two fields (review of 15 Dec 2026)
+	if configSourceID("postgres://x:y@db.internal:5432/jitsu", `select * from "enriched connections"`) == configSourceID("postgres://x:y@db.internal:5432/jitsu", `select * from "enriched  connections"`) {
+		t.Errorf("a query with another quoted identifier must give a different id")
+	}
+	if configSourceID("postgres://x:y@db.internal:5432/cfg%7Ctenant?schema=live", query) == configSourceID("postgres://x:y@db.internal:5432/cfg?schema=tenant|live", query) {
+		t.Errorf("a separator inside the database name must not collide with one inside the schema")
+	}
 	// the URL form and the key=value form of the same database agree
 	if kv := configSourceID("host=db.internal port=5432 dbname=jitsu user=x password=SECRETVALUE", query); kv == "" || kv != configSourceID("postgres://x:y@db.internal:5432/jitsu", query) {
 		t.Errorf("the URL and key=value forms of the same database should agree: %q", kv)
