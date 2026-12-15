@@ -60,6 +60,11 @@ if args[:3] == ["get", "secret", "jitsu-secrets"]:
                 key = path.split("{.data.")[1].rstrip("}")
                 if key in os.environ.get("FAIL_READ", "").split(","):
                     sys.exit(1)  # a transient failure of kubectl: the read fails, it is not an empty answer
+                stale = json.loads(os.environ.get("STALE_READS", "{}"))
+                if key in stale:
+                    # an operator changed the value after this read: the file already holds the new one, the answer is the old one
+                    print(base64.b64encode(stale[key].encode()).decode(), end="")
+                    continue
                 file = secret / key
                 if file.exists():
                     print(base64.b64encode(file.read_bytes()).decode(), end="")
@@ -132,11 +137,11 @@ class EnsureSecretsTest(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in (self.root / "calls").read_text().splitlines()]
 
-    def run_secrets(self, deployments=("rotor", "profiles"), fail_restart="", fail_lookup="", fail_read="", fail_first_lookup="", expect_failure=False):
+    def run_secrets(self, deployments=("rotor", "profiles"), fail_restart="", fail_lookup="", fail_read="", fail_first_lookup="", stale_reads=None, expect_failure=False):
         (self.root / "deployments").write_text("\n".join(deployments))
         (self.root / "calls").write_text("")
         (self.root / "lookups").unlink(missing_ok=True)
-        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", SECRETS_TEST_ROOT=str(self.root), NAMESPACE="test", FAIL_RESTART=fail_restart, FAIL_LOOKUP=fail_lookup, FAIL_READ=fail_read, FAIL_FIRST_LOOKUP=fail_first_lookup)
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", SECRETS_TEST_ROOT=str(self.root), NAMESPACE="test", FAIL_RESTART=fail_restart, FAIL_LOOKUP=fail_lookup, FAIL_READ=fail_read, FAIL_FIRST_LOOKUP=fail_first_lookup, STALE_READS=json.dumps(stale_reads or {}))
         result = subprocess.run(["bash", str(SCRIPT), "secrets"], env=env, capture_output=True, text=True, timeout=60)
         self.output = result.stdout + result.stderr
         if expect_failure:
@@ -221,7 +226,8 @@ class EnsureSecretsTest(unittest.TestCase):
         self.secret_file("ROTOR_AUTH_KEY", "rotor-client-key")
         self.run_secrets()
         self.assertEqual(self.value("ROTOR_AUTH_KEY"), "rotor-client-key")
-        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "")
+        # a provisioned secret is not written back, so a raw key that was never there is not created either
+        self.assertFalse((self.root / "secret" / "ROTOR_RAW_AUTH_TOKENS").exists())
         self.assertEqual(self.value("ROTOR_AUTH_TOKENS"), "salt.hash")
 
     def test_a_hashed_list_that_is_only_separators_counts_as_missing(self):
@@ -238,31 +244,27 @@ class EnsureSecretsTest(unittest.TestCase):
     def test_moving_another_token_to_the_front_warns_that_the_clients_will_switch(self):
         self.secret_file("RAW_AUTH_TOKENS", "tokenNEW,tokenOLD")
         self.secret_file("BULKER_AUTH_KEY", "tokenOLD")
-        # rotor's copy, seeded from the shared token by an earlier run
         self.secret_file("ROTOR_RAW_AUTH_TOKENS", "tokenOLD")
         self.secret_file("ROTOR_AUTH_KEY", "tokenOLD")
         self.run_secrets()
         # the behavior is unchanged: every client key is the first token
         self.assertEqual(self.value("BULKER_AUTH_KEY"), "tokenNEW")
-        self.assertIn("[WARN]", self.output)
-        self.assertIn("RAW_AUTH_TOKENS", self.output)
-        # Every service reads the secret only when it starts, and only rotor's own credentials have a checksum that rolls pods: a changed list or client key
-        # (BULKER_AUTH_KEY, SYNCCTL_AUTH_KEY) reaches a running pod when it is restarted. So the order has a restart after each of its three steps, the clients
-        # after the switch and the servers after the removal included (review of 15 Dec 2026).
         warning = " ".join(line for line in self.output.splitlines() if "[WARN]" in line)
-        self.assertGreaterEqual(len(re.findall(r"(?i)restart all services", warning)), 3, warning)
-        for step in ("after the old one", "to the front", "remove the old one"):
-            self.assertIn(step, warning)
-        # `restart` returns when the rollout is requested, not when the new pods are ready: the next step waits for it. And rotor and profiles hold their own copy of
-        # the shared token (review of 15 Dec 2026).
-        self.assertIn("rollout status", warning)
-        self.assertIn("ROTOR_RAW_AUTH_TOKENS", warning)
+        self.assertIn("[WARN]", warning)
+        # what the script can say, and nothing it cannot verify: which variables, that every service reads the secret only when it starts, that a server must accept a
+        # token before a client sends it, and that other services keep a copy of their own (rotor and profiles, the Reverse ETL runners) which it does not rotate
+        # (reviews of 15 Dec 2026: every runbook step the script gave drew another service that holds a copy)
+        for said in ("RAW_AUTH_TOKENS", "BULKER_AUTH_KEY", "only when it starts", "accept", "own copy", "Reverse ETL"):
+            self.assertIn(said, warning)
+        self.assertRegex(warning, r"(?i)restart")
+        for not_said in ("To rotate:", "ROTOR_RAW_AUTH_TOKENS", "empty"):
+            self.assertNotIn(not_said, warning)
         for secret in ("tokenNEW", "tokenOLD"):
             self.assertNotIn(secret, self.output)
 
     # On a default install this script seeded rotor's list and key from the shared token and keeps them as provisioned, so rotating the shared token does not
-    # rotate them: rotor and profiles still accept the old token. The way to move them is to empty ROTOR_RAW_AUTH_TOKENS and run the script again: it seeds the
-    # list and the key from the new first token (review of 15 Dec 2026).
+    # rotate them: rotor and profiles still accept the old token. Emptying ROTOR_RAW_AUTH_TOKENS makes the script seed the list and the key again from the new first
+    # token, which is a shortcut for a throwaway cluster (review of 15 Dec 2026).
     def test_rotors_seeded_copy_of_the_shared_token_stays_until_it_is_emptied(self):
         self.secret_file("RAW_AUTH_TOKENS", "tokenOLD")
         self.run_secrets()
@@ -280,38 +282,8 @@ class EnsureSecretsTest(unittest.TestCase):
         self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "tokenNEW")
         self.assertEqual(self.value("ROTOR_AUTH_KEY"), "tokenNEW")
 
-    # The warning tells the operator to move rotor's copy only when it IS the copy this script seeded from the shared token. A list that was provisioned for rotor
-    # (its own tokens, or only hashes) is not theirs to empty: following that would replace it and ROTOR_AUTH_KEY with the first shared token (review of 15 Dec 2026).
-    def test_the_warning_names_rotors_copy_only_when_it_was_seeded_from_the_shared_token(self):
-        cases = {
-            "seeded from the shared token": ({"ROTOR_RAW_AUTH_TOKENS": "tokenOLD", "ROTOR_AUTH_KEY": "tokenOLD"}, True),
-            "its own raw list": ({"ROTOR_RAW_AUTH_TOKENS": "custom-rotor-token", "ROTOR_AUTH_KEY": "custom-rotor-token"}, False),
-            "only a hashed list": ({"ROTOR_AUTH_TOKENS": "salt.hash", "ROTOR_AUTH_KEY": "rotor-client-key"}, False),
-            # rotor gives the hashed list precedence, so adding a raw token to the seeded copy would not authorize anything
-            "a seeded raw list and an active hashed list": (
-                {"ROTOR_RAW_AUTH_TOKENS": "tokenOLD", "ROTOR_AUTH_TOKENS": "salt.hash", "ROTOR_AUTH_KEY": "tokenOLD"},
-                False,
-            ),
-            "no copy yet": ({}, False),
-        }
-        for name, (rotor, names_it) in cases.items():
-            with self.subTest(name):
-                for key in ("ROTOR_RAW_AUTH_TOKENS", "ROTOR_AUTH_TOKENS", "ROTOR_AUTH_KEY"):
-                    self.secret_file(key, "")
-                self.secret_file("RAW_AUTH_TOKENS", "tokenNEW,tokenOLD")
-                self.secret_file("BULKER_AUTH_KEY", "tokenOLD")
-                for key, value in rotor.items():
-                    self.secret_file(key, value)
-                self.run_secrets()
-                warning = " ".join(line for line in self.output.splitlines() if "[WARN]" in line)
-                self.assertIn("[WARN]", warning)
-                if names_it:
-                    self.assertIn("ROTOR_RAW_AUTH_TOKENS", warning)
-                else:
-                    self.assertNotIn("ROTOR_RAW_AUTH_TOKENS", warning, name)
-
-    # The documented way to move rotor's copy without a window of 401s: rotor and console roll independently, so it is moved in stages, each a change of the secret.
-    # It only works if the script keeps what is provisioned at every stage.
+    # Rotor and console roll independently, so whoever moves rotor's copy by hand does it in stages, each a change of the secret. The script has to leave what is
+    # provisioned alone at every stage, and it does.
     def test_rotors_copy_can_be_moved_in_stages_by_hand(self):
         self.secret_file("RAW_AUTH_TOKENS", "tokenOLD")
         self.run_secrets()
@@ -331,18 +303,13 @@ class EnsureSecretsTest(unittest.TestCase):
         self.run_secrets()
         self.assertEqual((self.value("ROTOR_RAW_AUTH_TOKENS"), self.value("ROTOR_AUTH_KEY")), ("tokenNEW", "tokenNEW"))
 
-    # Editing jitsu-secrets does not change a Deployment revision, so `kubectl rollout status` after an edit alone reports success for the pods that are already
-    # running (review of 15 Dec 2026). The stages of rotor's copy therefore name what starts the rollout. This reads the comment, not the behavior: it is a contract
-    # on the text, and the stage test above is the one that runs the script.
-    def test_the_stages_of_rotors_copy_name_what_starts_a_rollout(self):
+    # The comment above first_token says what the script can know and names what it does not rotate. This is a contract on the words (the behavior is tested above).
+    def test_the_comment_names_the_copies_the_script_does_not_rotate(self):
         script = SCRIPT.read_text()
-        start = script.index("# Rotor and profiles hold their own copy")
-        block = script[start : script.index("# The first token of a list;")]
-        self.assertIn("dev-deploy.sh deploy", block)
-        self.assertIn("rollout status", block)
-        # the three stages and the shortcut are all still described
-        for stage in ("(a)", "(b)", "(c)", "throwaway dev cluster"):
-            self.assertIn(stage, block)
+        start = script.index("# What this script says about RAW_AUTH_TOKENS")
+        block = script[start : script.index("strip_rotor_blanks() {")]
+        for said in ("envFrom", "dev-deploy.sh deploy", "ROTOR_RAW_AUTH_TOKENS", "ROTOR_AUTH_KEY", "RETL_CONSOLE_TOKEN"):
+            self.assertIn(said, block)
 
     def test_no_warning_when_the_clients_keep_sending_the_same_token(self):
         for name, raw in {"a single token": "tokenOLD", "a token added after it": "tokenOLD,tokenNEW"}.items():
@@ -394,6 +361,32 @@ class EnsureSecretsTest(unittest.TestCase):
                 self.run_secrets()
                 self.assertEqual(self.value(list_key), "\ufeffown-token")
                 self.assertEqual(self.value("ROTOR_AUTH_KEY"), "own-key")
+
+    # The patch is a merge patch of what the script read earlier. A value that rotor already holds is the operator's, not the script's: an operator who removes the old
+    # token from rotor's list or moves its key between the read and the patch must not have the old value written back (review of 15 Dec 2026). The script writes
+    # rotor's two keys only when it seeds them. The stub answers the read with the old value and the file already holds the new one.
+    def test_a_provisioned_rotor_value_changed_during_the_run_is_not_written_back(self):
+        self.secret_file("RAW_AUTH_TOKENS", "tokenA")
+        self.secret_file("ROTOR_RAW_AUTH_TOKENS", "tokenNEW")
+        self.secret_file("ROTOR_AUTH_KEY", "tokenNEW")
+        self.run_secrets(stale_reads={"ROTOR_RAW_AUTH_TOKENS": "tokenOLD,tokenNEW", "ROTOR_AUTH_KEY": "tokenOLD"})
+        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "tokenNEW")
+        self.assertEqual(self.value("ROTOR_AUTH_KEY"), "tokenNEW")
+
+    # Which token is the shared one is decided by the rule rotor uses for a blank entry: an entry that is only a byte-order mark is not a token for rotor, and seeding
+    # rotor with it makes rotor and profiles refuse to start (review of 15 Dec 2026).
+    def test_the_shared_token_is_the_first_entry_rotor_reads_as_a_token(self):
+        self.secret_file("RAW_AUTH_TOKENS", "\ufeff,\u00a0, tokenA ,tokenB")
+        self.run_secrets()
+        for key in ("ROTOR_RAW_AUTH_TOKENS", "ROTOR_AUTH_KEY", "BULKER_AUTH_KEY", "SYNCCTL_AUTH_KEY"):
+            self.assertEqual(self.value(key), "tokenA", key)
+
+    def test_a_shared_list_of_blanks_for_rotor_counts_as_missing(self):
+        self.secret_file("RAW_AUTH_TOKENS", "\ufeff,\u00a0")
+        self.run_secrets()
+        token = self.value("BULKER_AUTH_KEY")
+        self.assertRegex(token, r"^[0-9a-f]{32}$")
+        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), token)
 
     def test_a_key_that_is_simply_absent_is_still_seeded(self):
         self.secret_file("RAW_AUTH_TOKENS", "existing-token")

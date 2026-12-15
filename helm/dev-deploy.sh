@@ -588,35 +588,20 @@ clean_tokens() {
     printf '%s' "$out"
 }
 
-# Rotating RAW_AUTH_TOKENS: the first token is the one every client sends (BULKER_AUTH_KEY, SYNCCTL_AUTH_KEY, ...). Every service reads jitsu-secrets only when it
-# starts (envFrom), and only rotor's own credentials have a checksum that rolls pods, so a changed list or client key reaches a running pod when it is restarted.
-# `restart` returns when the rollout is requested, not when the new pods are ready: each step waits for it (kubectl rollout status deployment/<service>).
-# The order is: (1) add the new token AFTER the old one, run this script, restart all services and wait for them, so that the servers accept both; (2) move the
-# new token to the front, run this script, restart all services and wait, so that the clients send the new one; (3) remove the old one, run this script, restart
-# all services and wait, so that the servers stop accepting it. Moving the new token to the front before step 1 is done switches the clients before the servers
-# accept it, and removing the old one before step 2 is done cuts off a client that still sends it. The script warns when a run switches the clients.
-# Rotor and profiles hold their own copy: on a default install this script seeded ROTOR_RAW_AUTH_TOKENS and ROTOR_AUTH_KEY from the shared token and keeps them
-# as provisioned, so the three steps leave rotor and profiles accepting the old token. Rotor and console roll independently, so a new console pod can send a new key
-# to an old rotor pod: move the copy in stages. Each stage is a change of the secret, then `./dev-deploy.sh deploy` (it runs this script and a helm upgrade, whose
-# checksums roll exactly the pods that read what changed) or a restart of the services named, and only then a wait with kubectl rollout status: a change of the secret
-# alone leaves every Deployment revision as it is, and rollout status then reports success for the pods that are already running. (a) ROTOR_RAW_AUTH_TOKENS=<old>,<new>,
-# so that rotor and profiles accept both; (b) ROTOR_AUTH_KEY=<new>, so that console and ingest send it; (c) ROTOR_RAW_AUTH_TOKENS=<new>. The script keeps all three
-# values as they are provisioned. In a throwaway dev cluster the shortcut is to empty ROTOR_RAW_AUTH_TOKENS and run this script again: it seeds the list and the key
-# from the new first token in one update, and /profileevents answers 401 for a short while as the pods roll. A rotor list that was provisioned by hand is rotated by
-# hand, in the same stages. None of this applies while ROTOR_AUTH_TOKENS holds a hashed list: rotor gives it precedence over the raw one.
+# What this script says about RAW_AUTH_TOKENS, and no more. The first token of the list is the one every client sends (BULKER_AUTH_KEY, SYNCCTL_AUTH_KEY, ...); the
+# servers accept every token of it. Every service reads jitsu-secrets only when it starts (envFrom), and editing the secret does not roll a Deployment: a changed list
+# or key reaches a running pod through `./dev-deploy.sh deploy` (whose checksums roll the pods that read rotor's credentials) or through a restart. So a token has to be
+# accepted by the servers before the clients send it, and the script warns when a run changes the token the clients send. It does not rotate a token across the
+# services. Several keep a copy of their own, which whoever provisioned it rotates: rotor and profiles (ROTOR_RAW_AUTH_TOKENS, ROTOR_AUTH_TOKENS and ROTOR_AUTH_KEY, which
+# the script seeds from the shared token once and then leaves alone) and the Reverse ETL runners (RETL_CONSOLE_TOKEN, in their runtime Secret, which has to follow the
+# console's SYNCCTL_AUTH_KEY).
 # The first token of a list; nothing when the list holds no token. RAW_AUTH_TOKENS is the list a server accepts (several tokens while one is rotated); what a
-# client sends is ONE token, so every client key is derived from this.
-first_token() {
-    local cleaned
-    cleaned=$(clean_tokens "$1")
-    printf '%s' "${cleaned%%,*}"
-}
-
-# Whether a list of rotor tokens holds a token, by the rule rotor applies: it drops the entries that JavaScript's trim() leaves empty, and trim() also removes the
-# byte-order mark and the Unicode spaces. The shell's [:space:] does not remove the mark, and decides the other spaces by the locale of whoever runs the script, so a
-# list that rotor reads as empty could count as populated here and skip the seeding; rotor and profiles then refuse to start. The marks are removed byte by byte,
-# so the answer does not depend on the locale. Only this decision follows rotor: what is written to the secret is still the output of clean_tokens.
-has_rotor_token() {
+# client sends is ONE token, so every client key is derived from this. An entry that rotor reads as blank is not a token here either: rotor drops the entries that
+# JavaScript's trim() leaves empty, and trim() also removes the byte-order mark and the Unicode spaces. The shell's [:space:] does not remove the mark, and decides the
+# other spaces by the locale of whoever runs the script, so the marks are removed byte by byte before the entry is judged. A shared token that started with such an
+# entry would otherwise be the token rotor is seeded with, and rotor and profiles would refuse to start. Only the choice follows rotor: the entry that is returned
+# is the one clean_tokens wrote.
+strip_rotor_blanks() {
     local value="$1" mark
     local marks=(
         $'\xef\xbb\xbf' $'\xc2\xa0' $'\xe1\x9a\x80'
@@ -627,7 +612,27 @@ has_rotor_token() {
     for mark in "${marks[@]}"; do
         value=${value//"$mark"/}
     done
-    [ -n "$(first_token "$value")" ]
+    printf '%s' "$value"
+}
+
+first_token() {
+    local cleaned entries entry probe
+    cleaned=$(clean_tokens "$1")
+    IFS=, read -ra entries <<< "$cleaned" || true
+    for entry in "${entries[@]}"; do
+        probe=$(strip_rotor_blanks "$entry")
+        probe="${probe#"${probe%%[![:space:]]*}"}"
+        if [ -n "$probe" ]; then
+            printf '%s' "$entry"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# Whether a list holds a token, by the rule rotor applies.
+has_rotor_token() {
+    [ -n "$(first_token "$1")" ]
 }
 
 ensure_secrets() {
@@ -665,22 +670,22 @@ ensure_secrets() {
     # syncctl read the list only when they start, so one that has not been restarted with the new token answers 401. Saying so is all the script does: which
     # token comes first is the operator's switch. No token is printed.
     if [ -n "$current_client" ] && [ "$current_client" != "$client_token" ]; then
-        local rotor_note=""
-        # rotor's raw list is the copy this script seeded when it equals the token the clients send now; any other list was provisioned for rotor and is not to be emptied
-        # and only while no hashed list is active: rotor gives a hashed list precedence, so a raw token added next to the old one would authorize nothing
-        if [ -n "$rotor_tokens" ] && [ "$rotor_tokens" = "$current_client" ] && ! has_rotor_token "$rotor_hashed"; then
-            rotor_note=" Rotor and profiles keep their own copy of the shared token (ROTOR_RAW_AUTH_TOKENS and ROTOR_AUTH_KEY), which this rotation does not move: move it in stages (see the comment above first_token)."
-        fi
-        log_warn "The first token of RAW_AUTH_TOKENS is not the one the clients send now (BULKER_AUTH_KEY): the console, rotor and the other clients will send the new first token once they restart. Every service reads the secret only when it starts, so a token has to be accepted by the servers before the clients send it. To rotate: add the new token after the old one and restart all services; move it to the front and restart all services; remove the old one and restart all services. Wait for each rollout to finish (kubectl rollout status deployment/<service>) before the next step.$rotor_note"
+        log_warn "The first token of RAW_AUTH_TOKENS is not the one the clients send now (BULKER_AUTH_KEY): the console, rotor and the other clients will send the new first token once they restart. Every service reads the secret only when it starts, so the servers have to accept a token before the clients send it: restart them, and wait for the rollouts, before you switch the clients. Several services keep an own copy of a token that this script does not rotate (rotor and profiles, the Reverse ETL runners): see the comment above first_token."
     fi
 
+    # Rotor's two keys are written only when this script seeds them. What rotor already holds is the operator's: a merge patch of the value read a moment ago would
+    # write it back over a change made since (an old token removed from the list, a key moved), and the old token would be accepted again.
+    local write_rotor_list=0 write_rotor_key=0
     if ! has_rotor_token "$rotor_tokens" && ! has_rotor_token "$rotor_hashed"; then
         # no list of any kind: seed the raw one from the shared token
         rotor_tokens="$client_token"
         # The client key must match the token seeded here, whatever it was before.
         rotor_key="$client_token"
+        write_rotor_list=1
+        write_rotor_key=1
     elif [ -z "$rotor_key" ]; then
         rotor_key="$client_token"
+        write_rotor_key=1
     fi
 
     # Build the payload with --from-literal so arbitrary token characters are
@@ -688,14 +693,19 @@ ensure_secrets() {
     local literals=(
         --from-literal="RAW_AUTH_TOKENS=$auth_token"
         --from-literal="BULKER_AUTH_KEY=$client_token"
-        --from-literal="ROTOR_AUTH_KEY=$rotor_key"
-        --from-literal="ROTOR_RAW_AUTH_TOKENS=$rotor_tokens"
         --from-literal="SYNCCTL_AUTH_KEY=$client_token"
         --from-literal="CONSOLE_RAW_AUTH_TOKENS=$auth_token"
         --from-literal="REPOSITORY_AUTH_TOKEN=service-admin-account:$client_token"
         --from-literal="CONSOLE_TOKEN=service-admin-account:$client_token"
         --from-literal="CONFIG_SOURCE_HTTP_AUTH_TOKEN=service-admin-account:$client_token"
     )
+
+    if [ "$write_rotor_list" -eq 1 ]; then
+        literals+=(--from-literal="ROTOR_RAW_AUTH_TOKENS=$rotor_tokens")
+    fi
+    if [ "$write_rotor_key" -eq 1 ]; then
+        literals+=(--from-literal="ROTOR_AUTH_KEY=$rotor_key")
+    fi
 
     if [ -n "$existing" ]; then
         # merge-patch so any extra keys a user added to the secret
