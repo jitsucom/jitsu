@@ -161,7 +161,7 @@ jobs:
              For each PR number, fetch all file pages before filtering:
              gh api --paginate 'repos/{owner}/{repo}/pulls/PR_NUMBER/files?per_page=100' --jq '.[].filename'
              Check package.json, package-lock.json, pnpm-lock.yaml,
-             pnpm-workspace.yaml, go.mod, go.sum and go.work.sum at any depth.
+             pnpm-workspace.yaml, go.mod, go.sum, go.work and go.work.sum at any depth.
              Check the actual manifest and lockfile diffs before counting a fix
              as covered. Skip only covered copies. Report the PR number and any
              gaps, including other runtime lockfiles. Leave existing PRs intact.
@@ -242,7 +242,7 @@ jobs:
              stack BEFORE creating the PR. Do NOT push incremental commits per
              alert — one branch, one commit per stack, one PR per stack.
           7. After applying fixes, verify nothing regressed before opening the PR:
-             - npm: verify the regenerated lock with `pnpm install --frozen-lockfile`.
+             - npm: verify the regenerated lock with `pnpm install --frozen-lockfile --ignore-scripts`.
                Run `pnpm codegen` then `pnpm typecheck` for changed workspace
                dependencies. Check affected runtime paths and peer dependencies.
              - Go: after work sync, build every changed workspace member with
@@ -325,7 +325,7 @@ jobs:
             it — only ever UP. If the declared/resolved version is already >=
             FIXED_VER, leave it untouched (already satisfied).
           - After any change to a pnpm workspace manifest or pnpm-workspace.yaml,
-            run `pnpm install --no-frozen-lockfile`
+            run `pnpm install --no-frozen-lockfile --ignore-scripts`
             at the repo root. Omitting --no-frozen-lockfile breaks in CI because pnpm
             defaults to --frozen-lockfile when CI=true and refuses to update
             pnpm-lock.yaml when overrides / catalog / workspace config has changed.
