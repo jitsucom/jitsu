@@ -150,11 +150,18 @@ export async function writeClaimingDomains<T>(
   type: string,
   object: unknown,
   write: (db: Prisma.TransactionClient) => Promise<T>,
-  // takenOver: filled, after the commit, with the names this save took over from another workspace, so the caller can provision them
-  opts: { clientIp?: string | null; takenOver?: string[] } = {}
+  // takenOver: filled, after the commit, with the names this save took over from another workspace, so the caller can provision them.
+  // existing: the object as it is stored, for an update. Under enforce a name that is already on it is not claimed again (see `attached` below).
+  opts: { clientIp?: string | null; takenOver?: string[]; existing?: unknown } = {}
 ): Promise<T> {
   const domains = claimedDomains(type, object);
   if (domains.length === 0) return write(prisma);
+  // The names this write ATTACHES. Under enforce a takeover leaves the name on the former holder's stream, withheld from routing and not removed, and an edit of
+  // that stream that does not touch the name (its name, a write key) saves the whole merged object: claiming every name of it again would send the former holder
+  // to the takeover of a name that the current holder proves, and refuse the edit. A name that was already on the stored object is not claimed again; every
+  // other mode keeps the rule as it was.
+  const already = verificationEnforced() ? new Set(claimedDomains(type, opts.existing)) : new Set<string>();
+  const attached = domains.filter(d => !already.has(d));
   // JITSU-304 phase 2: a name held by another workspace's verified claim is taken over by this save if the new workspace proves it in DNS and the holder's
   // proof is gone. DNS is looked at HERE, before the transaction (it must not run while the global lock is held); the changes are made INSIDE it, so a
   // save that fails anywhere takes the takeover with it. The attempts count against the workspace and the client address, like the verify route.
@@ -162,7 +169,7 @@ export async function writeClaimingDomains<T>(
   if (verificationEnforced()) {
     // each hostname once (a stream may list one twice), and the first one that cannot be taken over refuses the save: it would be refused anyway, and
     // the checks of the others would only use up the allowance of the workspace
-    for (const domain of new Set(domains)) {
+    for (const domain of new Set(attached)) {
       const availability = await isDomainAvailable(domain, workspace);
       if (availability.available || availability.claimStatus !== "verified") continue;
       if (!allowVerifyAttempt(workspace.id, Date.now(), opts.clientIp)) {
@@ -193,7 +200,7 @@ export async function writeClaimingDomains<T>(
         throw e;
       }
     }
-    for (const domain of domains) {
+    for (const domain of attached) {
       if (!(await isDomainAvailable(domain, workspace, tx)).available) {
         throw new ApiError(`Domain ${domain} is already in use by other workspace`);
       }

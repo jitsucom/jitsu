@@ -453,3 +453,60 @@ describe("a save whose holder disappears while it is being checked (enforce)", (
     expect(await streamsOf(b.workspace.id)).toBe(1);
   });
 });
+
+// After a takeover the former holder's stream still lists the name: it is withheld from routing, not removed. An edit of that stream that does not touch the name
+// (its name, a write key) must still save: the save used to claim every name of the merged stream again, and the current holder's proof refused it. Only a name
+// the edit ATTACHES is claimed (review of 15 Dec 2026).
+describe("editing a stream whose name was taken over by another workspace (enforce)", () => {
+  async function takenOverStream() {
+    enforce();
+    await oneOwnerIndex();
+    const n = `edited-${id()}.example.com`;
+    const a = await holderOf(n);
+    // through the service, as a user saves it: the update validates the merged stream, which needs what the service adds when it creates one
+    const stream = await svc().create(
+      a.user,
+      a.workspace.id,
+      "stream",
+      { name: "original", domains: [n] },
+      { generateId: true }
+    );
+    const b = await seedWorkspace();
+    dns.records.set(host(n), [[challengeValue(KEY, b.workspace.id, n)]]);
+    await save(b, n);
+    expect(await rowOf(b.workspace.id, n), "the taker holds the name").toMatchObject({ status: "verified" });
+    expect(await rowOf(a.workspace.id, n), "the former holder dropped to pending").toMatchObject({ status: "pending" });
+    return { n, a, b, stream };
+  }
+
+  it("saves an edit that does not touch the name", async () => {
+    const { a, stream, n } = await takenOverStream();
+    await expect(
+      svc().update(a.user, a.workspace.id, "stream", stream.id, { name: "renamed" })
+    ).resolves.toBeUndefined();
+    const stored = (await prisma().configurationObject.findUnique({ where: { id: stream.id } }))?.config as any;
+    expect(stored.name).toBe("renamed");
+    expect(stored.domains, "the name is still listed, and still withheld").toEqual([n]);
+  });
+
+  it("still refuses a name that the edit attaches and another workspace holds", async () => {
+    const { a, b, stream, n } = await takenOverStream();
+    const other = `attached-${id()}.example.com`;
+    await prisma().domainClaim.create({
+      data: {
+        workspaceId: b.workspace.id,
+        domain: other,
+        status: "verified",
+        verifiedAt: new Date(),
+        verifiedVia: other,
+        verifiedValue: challengeValue(KEY, b.workspace.id, other),
+      },
+    });
+    dns.records.set(host(other), [[challengeValue(KEY, b.workspace.id, other)]]);
+    await expect(svc().update(a.user, a.workspace.id, "stream", stream.id, { domains: [n, other] })).rejects.toThrow(
+      /already in use/
+    );
+    const stored = (await prisma().configurationObject.findUnique({ where: { id: stream.id } }))?.config as any;
+    expect(stored.domains, "nothing was saved").toEqual([n]);
+  });
+});

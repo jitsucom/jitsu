@@ -528,6 +528,7 @@ export class ConfigObjectsService {
       ? writeClaimingDomains(this.prisma, workspace, type, filtered, updateRow, {
           clientIp: clientIpOf(opts.req),
           takenOver,
+          existing: prevVersion,
         })
       : modelMutation(this.prisma, workspaceId, type, updateRow));
     await provisionTakenOver(this.prisma, workspaceId, takenOver);

@@ -33,13 +33,14 @@ export default createRoute()
     // backfill and the export read), and a slug that moves to another workspace in between cannot move the write with it.
     const found = await db.prisma().workspace.findFirst({
       where: { OR: [{ id: idOrSlug }, { slug: idOrSlug }] },
-      select: { id: true },
+      select: { id: true, deleted: true },
     });
     const workspaceId = found?.id ?? idOrSlug;
     // recording a result is a change to the workspace, like provisioning an ingress entry: membership alone is not enough.
     // An unknown workspace is refused here the same way as one the caller is not a member of.
     await verifyAccessWithRole(user, workspaceId, "editEntities");
-    if (!found) {
+    // a deleted workspace keeps its access records and objects: it is answered as an unknown one, and never gets to take a name over
+    if (!found || found.deleted) {
       throw new ApiError(`Workspace ${idOrSlug} not found`, { status: 404 });
     }
     if (!verificationActive()) {

@@ -415,8 +415,17 @@ export async function verificationInfo(
 export type VerifyOutcome = "verified" | "not_found" | "held_by_other_workspace" | "error" | "unsupported";
 
 const HELD = "held by another workspace";
-/** The holder's claim changed between the check of its proof and the write: the check no longer says anything about it. */
+/** The holder's claim, or the workspace that was to receive the name, changed between the checks and the write: the checks no longer say anything about it. */
 export class HolderChanged extends Error {}
+
+/**
+ * Is the workspace that is about to receive a name still there? A deleted workspace keeps its objects (they only stop routing), so an editor of one still passes the
+ * checks of the verify route and its stream still lists the name: it must not take a name over from a live holder.
+ */
+async function workspaceIsLive(client: Pick<PrismaClient, "workspace">, workspaceId: string): Promise<boolean> {
+  const row = await client.workspace.findUnique({ where: { id: workspaceId }, select: { deleted: true } });
+  return !!row && !row.deleted;
+}
 const LAPSED = "the proof is no longer in DNS: the name was taken over by a workspace that proves it";
 
 /**
@@ -524,11 +533,14 @@ export async function planTakeover(
 
 /** Applies a plan inside the caller's transaction: the holder drops to pending and this workspace is recorded as the verified owner. */
 export async function applyTakeover(
-  tx: Pick<PrismaClient, "domainClaim" | "globalProps">,
+  tx: Pick<PrismaClient, "domainClaim" | "globalProps" | "workspace">,
   workspaceId: string,
   plan: TakeoverPlan,
   now = new Date()
 ): Promise<void> {
+  if (!(await workspaceIsLive(tx, workspaceId))) {
+    throw new HolderChanged();
+  }
   await demoteHolder(tx, plan.holder);
   const verified = {
     status: "verified",
@@ -622,8 +634,18 @@ export async function verifyClaim(
     lastCheckedAt: now,
     lastError: null,
   };
-  const record = async (client: Pick<PrismaClient, "domainClaim" | "globalProps">) => {
+  const record = async (
+    client: Pick<PrismaClient, "domainClaim" | "globalProps" | "workspace" | "configurationObject">
+  ) => {
     if (lapsed) {
+      // The receiving side is looked at again here, in the transaction that demotes the holder: the route checked that the name is saved before two DNS lookups, and an
+      // edit or a deletion during them, or a workspace that is deleted, must not take the name from a live holder.
+      if (
+        !(await workspaceIsLive(client, workspaceId)) ||
+        (opts.takeover === true && !(await isSavedName(client, workspaceId, domain)))
+      ) {
+        throw new HolderChanged();
+      }
       await demoteHolder(client, lapsed);
     }
     // A grandfathered claim of this workspace is kept: an administrator may have granted the name while the DNS was being checked, and the grant is what
