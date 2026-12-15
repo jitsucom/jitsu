@@ -4,6 +4,8 @@ import { deps, seedWorkspace } from "./support/harness";
 import claimsRoute from "../../pages/api/admin/domain-claims";
 import reportRoute from "../../pages/api/admin/domains-report";
 import { getExport } from "../../pages/api/admin/export/[name]";
+import { changeClaim } from "../../lib/server/domain-claim-admin";
+import { waitUntilBlocked } from "./support/lock-wait";
 
 // JITSU-304 phase 2: the support path. A platform admin can grant a workspace a name without a DNS proof (recorded as grandfathered: served, not
 // re-checked, not taken over) or remove a claim, and each action leaves an audit entry. Real handlers, real API keys, real database.
@@ -281,5 +283,87 @@ describe("GET /api/admin/domains-report", () => {
     expect(Object.keys(row)).not.toContain("ownership");
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();
+  });
+});
+
+// The admin path takes the name as the verification and configuration APIs do, and reports the transition that it really made (review of 15 Dec 2026).
+describe("changeClaim", () => {
+  it("refuses to grant a name that is not a valid hostname, and writes nothing for it", async () => {
+    const { workspace } = await seedWorkspace();
+    for (const bad of [
+      `bad label-${id()}.example.com`,
+      `-lead-${id()}.example.com`,
+      `dots..${id()}.example.com`,
+      `under_score-${id()}.example.com`,
+    ]) {
+      await expect(changeClaim(prisma(), "grant", workspace.id, bad), bad).rejects.toMatchObject({ status: 400 });
+    }
+    expect(await prisma().domainClaim.count({ where: { workspaceId: workspace.id } })).toBe(0);
+  });
+
+  it("still removes a claim that is stored under a name the grant would refuse (control)", async () => {
+    const { workspace } = await seedWorkspace();
+    const odd = `odd label-${id()}.example.com`;
+    await prisma().domainClaim.create({
+      data: { workspaceId: workspace.id, domain: odd, status: "verified", verifiedAt: new Date() },
+    });
+    await expect(changeClaim(prisma(), "remove", workspace.id, odd)).resolves.toMatchObject({
+      before: "verified",
+      after: "pending",
+    });
+  });
+
+  // A second connection holds an uncommitted promotion of the claim to verified (what a Verify that commits between the read and the write does).
+  async function whileVerifyIsCommitting(workspaceId: string, domain: string, act: () => Promise<any>) {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => (release = resolve));
+    let promoted!: () => void;
+    const promotedInTransaction = new Promise<void>(resolve => (promoted = resolve));
+    const verify = prisma().$transaction(
+      async tx => {
+        await tx.domainClaim.update({
+          where: { workspaceId_domain: { workspaceId, domain } },
+          data: { status: "verified", verifiedAt: new Date(), verifiedVia: domain, verifiedValue: "proof" },
+        });
+        promoted();
+        await gate;
+      },
+      { timeout: 20_000 }
+    );
+    await promotedInTransaction;
+    const acting = act();
+    const blocked = await waitUntilBlocked(prisma(), 3000);
+    release();
+    await verify;
+    return { result: await acting, blocked };
+  }
+
+  it("audits a grant as verified to grandfathered when a verification promoted the claim after the admin looked", async () => {
+    const { workspace } = await seedWorkspace();
+    const n = `grant-${id()}.example.com`;
+    await prisma().domainClaim.create({ data: { workspaceId: workspace.id, domain: n, status: "pending" } });
+    const { result, blocked } = await whileVerifyIsCommitting(workspace.id, n, () =>
+      changeClaim(prisma(), "grant", workspace.id, n)
+    );
+    expect(blocked, "the grant waited for the verification").toBe(true);
+    expect(result).toMatchObject({ before: "verified", after: "grandfathered" });
+  });
+
+  it("removes a claim that a verification promoted after the admin looked, instead of leaving it served", async () => {
+    const { workspace } = await seedWorkspace();
+    const n = `remove-${id()}.example.com`;
+    await prisma().domainClaim.create({ data: { workspaceId: workspace.id, domain: n, status: "pending" } });
+    const { result, blocked } = await whileVerifyIsCommitting(workspace.id, n, () =>
+      changeClaim(prisma(), "remove", workspace.id, n)
+    );
+    expect(blocked, "the removal waited for the verification").toBe(true);
+    expect(result).toMatchObject({ before: "verified", after: "pending" });
+    expect(
+      (
+        await prisma().domainClaim.findUniqueOrThrow({
+          where: { workspaceId_domain: { workspaceId: workspace.id, domain: n } },
+        })
+      ).status
+    ).toBe("pending");
   });
 });

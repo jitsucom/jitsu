@@ -1,5 +1,6 @@
 import type { PrismaClient } from "@prisma/client";
 import { ApiError } from "../shared/errors";
+import { checkDomain } from "./custom-domains";
 import { candidateNames, deletedWorkspaces, markClaimsServed, normalizeName } from "./domain-verification";
 
 /**
@@ -20,6 +21,26 @@ export type ClaimChange = {
   before: "none" | "pending" | "verified" | "grandfathered";
   after: "none" | "pending" | "grandfathered";
 };
+
+type Statuses = ClaimChange["before"];
+
+/**
+ * The status of the claim as it is stored now, read with a row lock that is kept until the transaction ends. The audit entry says what the action changed, so
+ * the state it reports has to be the one the write replaces: a verification that commits between a plain read and the write would otherwise be recorded as the
+ * state before (or, for a removal, would leave the claim served because the read had seen it as pending).
+ */
+async function lockedStatus(
+  tx: Pick<PrismaClient, "$queryRaw">,
+  workspaceId: string,
+  domain: string
+): Promise<Statuses> {
+  const rows = await tx.$queryRaw<{ status: string }[]>`
+    select status from newjitsu."DomainClaim"
+    where "workspaceId" = ${workspaceId} and domain = ${domain}
+    for update
+  `;
+  return (rows[0]?.status ?? "none") as Statuses;
+}
 
 export async function changeClaim(
   prisma: PrismaClient,
@@ -42,24 +63,32 @@ export async function changeClaim(
     throw new ApiError(`Workspace ${workspaceId} not found`, { status: 404 });
   }
   const where = { workspaceId_domain: { workspaceId, domain } };
-  const existing = await prisma.domainClaim.findUnique({ where });
-  const before = (existing?.status ?? "none") as ClaimChange["before"];
 
   if (action === "remove") {
-    if (existing?.status === "verified" || existing?.status === "grandfathered") {
-      await prisma.domainClaim.update({
-        where,
-        data: {
-          status: "pending",
-          verifiedAt: null,
-          verifiedVia: null,
-          verifiedValue: null,
-          lastError: "the claim was removed by an administrator",
-        },
-      });
-      return { action, workspaceId, domain, before, after: "pending" };
-    }
-    return { action, workspaceId, domain, before, after: existing ? "pending" : "none" };
+    // a name that is stored can be removed whatever it looks like; only a grant has to be a name that can be used
+    return prisma.$transaction(async tx => {
+      const before = await lockedStatus(tx, workspaceId, domain);
+      if (before === "verified" || before === "grandfathered") {
+        await tx.domainClaim.update({
+          where,
+          data: {
+            status: "pending",
+            verifiedAt: null,
+            verifiedVia: null,
+            verifiedValue: null,
+            lastError: "the claim was removed by an administrator",
+          },
+        });
+        return { action, workspaceId, domain, before, after: "pending" } as ClaimChange;
+      }
+      return { action, workspaceId, domain, before, after: before === "none" ? "none" : "pending" } as ClaimChange;
+    });
+  }
+
+  // the validation of the configuration and verification APIs: candidateNames only checks the shape and the length, and a grant of a name that cannot be used would
+  // also write the record that a claim has been served, which ends the rollout fallback for every other name
+  if (!checkDomain(domain)) {
+    throw new ApiError(`${rawDomain} is not a valid domain name`, { status: 400 });
   }
 
   const holders = await prisma.domainClaim.findMany({
@@ -81,8 +110,10 @@ export async function changeClaim(
     await prisma.domainClaim.deleteMany({ where: { domain, workspaceId: { in: [...gone] } } });
   }
   const granted = { status: "grandfathered", verifiedAt: now, verifiedVia: null, verifiedValue: null, lastError: null };
+  let before: Statuses = "none";
   try {
     await prisma.$transaction(async tx => {
+      before = await lockedStatus(tx, workspaceId, domain);
       await tx.domainClaim.upsert({ where, create: { workspaceId, domain, ...granted }, update: granted });
       await markClaimsServed(tx, now);
     });
