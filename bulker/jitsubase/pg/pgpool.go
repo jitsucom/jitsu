@@ -88,12 +88,13 @@ func poolConfig(url string, opts ...PoolOption) (*pgxpool.Config, error) {
 		if errors.As(err, &pathErr) {
 			return nil, fmt.Errorf("Unable to create postgres connection pool: cannot read a file named by the connection string %s: %s %s: %v\n", utils.RedactedURL(url), pathErr.Op, pathErr.Path, pathErr.Err)
 		}
+		// An sslmode that is not valid is also reported as a TLS failure, and sends the operator to the setting, not to the files; the value is not repeated.
+		// It can come from the connection string or from PGSSLMODE when the string has none, and the error cannot tell which, so it names both.
+		if isInvalidSSLMode(err) {
+			return nil, fmt.Errorf("Unable to create postgres connection pool: the sslmode of the connection string %s, or of the PGSSLMODE environment variable, is not valid (use disable, allow, prefer, require, verify-ca or verify-full)\n", utils.RedactedURL(url))
+		}
 		// A certificate file that exists and does not load (invalid PEM, a key that does not match): pgx reports it as a TLS configuration failure, and the
 		// category is what the operator needs, to replace what is mounted. The text itself is not repeated.
-		// An sslmode that is not valid is also reported as a TLS failure, and sends the operator to the setting, not to the files; the value is not repeated.
-		if isInvalidSSLMode(err) {
-			return nil, fmt.Errorf("Unable to create postgres connection pool: the sslmode of the connection string %s is not valid (use disable, allow, prefer, require, verify-ca or verify-full)\n", utils.RedactedURL(url))
-		}
 		if isTLSConfigFailure(err) {
 			return nil, fmt.Errorf("Unable to create postgres connection pool: cannot configure TLS from the connection string %s (check the certificate files it names)\n", utils.RedactedURL(url))
 		}

@@ -68,6 +68,9 @@ func TestPoolConfigErrorDoesNotRepeatTheConnectionString(t *testing.T) {
 	// An sslmode that is not one of the six is not a problem with a certificate: pgx reports it under the same "failed to configure TLS" as an unloadable
 	// certificate, with its own fixed reason, and the operator needs to be sent to the setting and not to the files (review of 15 Dec 2026). The value is not repeated.
 	t.Run("an sslmode that is not valid", func(t *testing.T) {
+		// PGSSLROOTCERT=system makes pgx force the mode to verify-full before it validates it, so a developer machine that has it set would parse these
+		// URLs without an error: the test starts from an environment without it (review of 15 Dec 2026).
+		t.Setenv("PGSSLROOTCERT", "")
 		for name, setup := range map[string]func(t *testing.T) string{
 			"in the URL": func(t *testing.T) string {
 				return "postgres://user:POOL-MODE-SECRET@db.internal/jitsu?sslmode=BOGUS-MODE-VALUE"
@@ -82,7 +85,8 @@ func TestPoolConfigErrorDoesNotRepeatTheConnectionString(t *testing.T) {
 				if err == nil {
 					t.Fatalf("expected the sslmode to be rejected")
 				}
-				for _, want := range []string{"sslmode", "db.internal", "verify-full"} {
+				// the value can come from the URL or from PGSSLMODE, and the message does not know which: it names both
+				for _, want := range []string{"sslmode", "PGSSLMODE", "db.internal", "verify-full"} {
 					if !strings.Contains(err.Error(), want) {
 						t.Errorf("the error should say %q: %v", want, err)
 					}
