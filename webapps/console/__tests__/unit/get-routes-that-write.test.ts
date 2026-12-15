@@ -30,18 +30,20 @@ const PRISMA_RAW = /(^|\.)Prisma\.raw$/;
 const WRITING_SQL = /\b(insert|update|delete|merge|truncate|alter|create|drop)\b/i;
 
 /**
- * True when the SQL writes. A keyword inside a string literal or a quoted identifier is text (`SELECT 'update'` and `SELECT "update"` are reads), so both are
- * blanked first, but only when pairing quotes cannot go wrong: a backslash (an E'' string), dollar quoting, a comment (which can hold an apostrophe) or a backtick
- * (MySQL quoting, which is not read) makes a quote count unreliable, and then nothing is blanked and the keyword is judged as before. An unpaired quote is left
- * in place for the same reason.
+ * True when the SQL writes. A keyword inside a string literal or a quoted identifier is text (`SELECT 'update'`, `SELECT "update"` and SELECT `update` are reads), so
+ * those are blanked first. They are read as tokens, left to right, in one pass: a single-quoted literal, a double-quoted identifier or a backtick-quoted identifier
+ * takes its quotes with it, so an apostrophe in an identifier or a backtick in a string cannot pair with a quote of another token and hide the statement between them.
+ *
+ * Nothing is blanked where the pairing cannot be trusted, and the keywords are judged as they stand: a backslash (an E'' string), a `$` that is not a parameter
+ * marker (dollar quoting; a tag can be any identifier, a non-ASCII letter included), or a comment (which can hold a quote). And if a quote is left over after the
+ * pairing, something did not pair as expected: the same.
  */
 function writingSql(sql: string): boolean {
-  const pairable = !/\\|\$\w*\$|--|\/\*|`/.test(sql);
-  // One pass, left to right: a single-quoted literal or a double-quoted identifier, whichever starts first, takes its quotes with it. Two separate passes would
-  // let the apostrophes of a "team's rows" that is used twice pair up across the statement and blank the UPDATE between them. Neither can hold a command.
-  return WRITING_SQL.test(
-    pairable ? sql.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"/g, m => (m[0] === "'" ? "''" : '""')) : sql
-  );
+  if (/\\|\$(?!\d)|--|\/\*/.test(sql)) {
+    return WRITING_SQL.test(sql);
+  }
+  const blanked = sql.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`/g, quoted => quoted[0] + quoted[0]);
+  return WRITING_SQL.test(/['"`]/.test(blanked.replace(/''|""|``/g, "")) ? sql : blanked);
 }
 
 export type GetSpec = { style: "Api" | "createRoute"; flagged: boolean; writes: string[] };
@@ -224,8 +226,12 @@ describe("the analysis of a route file", () => {
       `select 'x'; update "t" set "a" = 1`,
       `select "abc; delete from t`,
       `select 'it''s' AS x, "a'b" FROM t; drop table t`,
-      // a backtick-quoted identifier (MySQL) can hold an apostrophe too, and its quoting is not read: nothing is blanked
+      // a backtick-quoted identifier (MySQL) can hold an apostrophe too: it is a token of its own, so the apostrophes of two of them cannot pair across the write
       "SELECT `a'b` FROM t; delete from t; SELECT `c'd` FROM t",
+      // a dollar-quote tag is any identifier, a non-ASCII letter included: the double quotes of the two dollar-quoted values must not pair across the UPDATE
+      `SELECT $é$"$é$; UPDATE t SET a = 1 WHERE b = $é$"$é$`,
+      // a quote left over after the pairing means it did not go as expected
+      `select 'a'' ; delete from t`,
     ];
     for (const sql of writes) {
       expect(violationsOf(getSpecsOf(sqlRoute(sql), "g.ts")), sql).toHaveLength(1);
@@ -235,6 +241,9 @@ describe("the analysis of a route file", () => {
       `SELECT 'say "hi' AS x, "drop" FROM t`,
       `SELECT "it's" FROM t WHERE a = 'update'`,
       `SELECT "a""b" FROM "delete" WHERE c = 'x''y'`,
+      // a backtick is ordinary text inside a PostgreSQL string, and an identifier of its own outside one
+      "SELECT 'use `update` to change it' AS help",
+      "SELECT `update` FROM t",
     ];
     for (const sql of reads) {
       expect(violationsOf(getSpecsOf(sqlRoute(sql), "h.ts")), sql).toHaveLength(0);
