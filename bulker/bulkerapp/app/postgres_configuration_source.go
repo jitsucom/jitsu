@@ -39,10 +39,13 @@ type PostgresConfigurationSource struct {
 	inited           atomic.Bool
 	cacheDir         string
 	sourceID         string
-	sqlQuery         string
-	connections      atomic.Pointer[map[string]*DestinationConfig]
-	lastModified     atomic.Pointer[time.Time]
-	closed           chan struct{}
+	// the snapshot in memory came from a cache that is not this source's (loadCached serves it while the database is down): it is served, and never carried
+	// into a refresh as "the last good configuration"
+	cacheIsForeign atomic.Bool
+	sqlQuery       string
+	connections    atomic.Pointer[map[string]*DestinationConfig]
+	lastModified   atomic.Pointer[time.Time]
+	closed         chan struct{}
 }
 
 type RepositoryCache struct {
@@ -63,7 +66,7 @@ func NewPostgresConfigurationSource(appconfig *Config) (*PostgresConfigurationSo
 		refreshPeriodSec: appconfig.ConfigRefreshPeriodSec,
 		changesChan:      make(chan bool, 1),
 		cacheDir:         appconfig.CacheDir,
-		sourceID:         configSourceID(appconfig.ConfigSource),
+		sourceID:         configSourceID(appconfig.ConfigSource, appconfig.ConfigSourceSQLQuery),
 		sqlQuery:         appconfig.ConfigSourceSQLQuery,
 		closed:           make(chan struct{}),
 	}
@@ -105,6 +108,7 @@ func (r *PostgresConfigurationSource) loadCached() {
 		return
 	}
 	r.connections.Store(&repositoryCache.Connections)
+	r.cacheIsForeign.Store(r.sourceID == "" || repositoryCache.Source != r.sourceID)
 	r.inited.Store(true)
 	r.Infof("Loaded cached repository data: %d bytes, last modified: %v", fileSize, stat.ModTime())
 }
@@ -162,7 +166,7 @@ func (r *PostgresConfigurationSource) refresh(notify bool) {
 	// file is read once, only when a row fails: a database that answers does not make Bulker read it, and this refresh is about to overwrite it.
 	previous := map[string]*DestinationConfig{}
 	restarted := true
-	if p := r.connections.Load(); p != nil {
+	if p := r.connections.Load(); p != nil && !r.cacheIsForeign.Load() {
 		previous = *p
 		restarted = false
 	}
@@ -205,6 +209,7 @@ func (r *PostgresConfigurationSource) refresh(notify bool) {
 	} else if errors.Is(err, pgx.ErrNoRows) || lastModified.IsZero() {
 		//Failed to load repository last updated date. Probably database has no records yet.
 		r.connections.Store(&connections)
+		r.cacheIsForeign.Store(false)
 		r.inited.Store(true)
 		return
 	}
@@ -252,6 +257,7 @@ func (r *PostgresConfigurationSource) refresh(notify bool) {
 		}
 	}
 	r.connections.Store(&connections)
+	r.cacheIsForeign.Store(false)
 	r.inited.Store(true)
 	r.lastModified.Store(&lastModified)
 	if r.cacheDir != "" {
@@ -306,10 +312,10 @@ func (r *PostgresConfigurationSource) GetDestinationConfig(id string) *Destinati
 	return connections[id]
 }
 
-// configSourceID names the database a source reads, for the cache file: a short hash of the server, the port and the database name. Credentials and options
-// are left out, so a rotated password does not make the cache look foreign, and nothing secret is written to the file. A string that cannot be read gives "",
+// configSourceID names what a source reads, for the cache file: a short hash of the server, the port, the database name, the schema and the query that selects
+// the configuration rows. Credentials and other options are left out, so a rotated password does not make the cache look foreign, and nothing secret is written to the file. A string that cannot be read gives "",
 // which never matches: a source that cannot say what it is does not trust a cache, and a cache does not trust it.
-func configSourceID(configSource string) string {
+func configSourceID(configSource, sqlQuery string) string {
 	if strings.TrimSpace(configSource) == "" {
 		return "" // pgx would read an empty string as its defaults (localhost, from the environment) and the id would look valid
 	}
@@ -317,6 +323,7 @@ func configSourceID(configSource string) string {
 	if err != nil || cfg.Host == "" {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s", cfg.Host, cfg.Port, cfg.Database)))
+	// what selects the rows: the server, the database, the schema the pool puts on the search_path, and the query (its whitespace does not matter)
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s|%s|%s", cfg.Host, cfg.Port, cfg.Database, pg.SchemaOf(configSource), strings.Join(strings.Fields(sqlQuery), " "))))
 	return hex.EncodeToString(sum[:8])
 }

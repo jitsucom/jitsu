@@ -40,6 +40,9 @@ func WithStatementTimeout(timeout time.Duration) PoolOption {
 // greedy and swallowed every subsequent query param into the schema name.
 var schemaRegex = regexp.MustCompile(`(?:search_path|schema)=([^&#\s$]+)`)
 
+// SchemaOf is the schema (search_path) that NewPGPool applies for a connection string, or "" if it sets none.
+func SchemaOf(url string) string { return extractSchema(url) }
+
 func extractSchema(url string) string {
 	parts := schemaRegex.FindStringSubmatch(url)
 	if len(parts) == 2 {

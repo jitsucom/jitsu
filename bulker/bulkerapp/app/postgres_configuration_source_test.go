@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path"
 	"strings"
@@ -49,9 +50,19 @@ func (f fakeLastUpdated) Scan(dest ...any) error {
 	return nil
 }
 
-type fakeConfigDB struct{ rows [][3]string }
+type fakeConfigDB struct {
+	rows [][3]string
+	down bool // the database does not answer
+}
+
+type fakeDownRow struct{}
+
+func (fakeDownRow) Scan(...any) error { return errors.New("connection refused") }
 
 func (f *fakeConfigDB) QueryRow(context.Context, string, ...any) pgx.Row {
+	if f.down {
+		return fakeDownRow{}
+	}
 	return fakeLastUpdated{at: time.Now()}
 }
 func (f *fakeConfigDB) Query(context.Context, string, ...any) (pgx.Rows, error) {
@@ -328,28 +339,95 @@ func TestRefreshDoesNotRestoreFromACacheOfAnotherDatabase(t *testing.T) {
 	}
 }
 
-// The fingerprint of CONFIG_SOURCE names the server and the database and nothing that is secret, and it differs when either changes.
+// The fingerprint of CONFIG_SOURCE names what selects the configuration rows (the server, the port, the database, the schema of the search_path and the query)
+// and nothing that is secret, and it differs when any of them changes.
 func TestConfigSourceIDNamesTheDatabaseWithoutItsCredentials(t *testing.T) {
-	one := configSourceID("postgres://deploy:s3cretpassword@db.internal:5432/jitsu?sslmode=require&password=TOPSECRETTOKEN")
-	same := configSourceID("postgres://other:differentpassword@db.internal:5432/jitsu")
+	const query = "select * from enriched_connections"
+	one := configSourceID("postgres://deploy:s3cretpassword@db.internal:5432/jitsu?sslmode=require&password=TOPSECRETTOKEN&schema=prod", query)
+	same := configSourceID("postgres://other:differentpassword@db.internal:5432/jitsu?schema=prod", query)
 	if one == "" || one != same {
-		t.Errorf("the same server and database should give the same id whatever the credentials: %q vs %q", one, same)
+		t.Errorf("the same server, database, schema and query should give the same id whatever the credentials: %q vs %q", one, same)
 	}
-	for _, other := range []string{
-		"postgres://deploy:s3cretpassword@db.clone.internal:5432/jitsu",
-		"postgres://deploy:s3cretpassword@db.internal:5433/jitsu",
-		"postgres://deploy:s3cretpassword@db.internal:5432/jitsu_clone",
+	for name, other := range map[string]string{
+		"another host":        configSourceID("postgres://deploy:s3cretpassword@db.clone.internal:5432/jitsu?schema=prod", query),
+		"another port":        configSourceID("postgres://deploy:s3cretpassword@db.internal:5433/jitsu?schema=prod", query),
+		"another database":    configSourceID("postgres://deploy:s3cretpassword@db.internal:5432/jitsu_clone?schema=prod", query),
+		"another schema":      configSourceID("postgres://deploy:s3cretpassword@db.internal:5432/jitsu?schema=staging", query),
+		"no schema":           configSourceID("postgres://deploy:s3cretpassword@db.internal:5432/jitsu", query),
+		"another search_path": configSourceID("postgres://deploy:s3cretpassword@db.internal:5432/jitsu?search_path=staging", query),
+		"another query":       configSourceID("postgres://deploy:s3cretpassword@db.internal:5432/jitsu?schema=prod", "select * from staging_connections"),
 	} {
-		if configSourceID(other) == one {
-			t.Errorf("a different server, port or database must give a different id: %s", other)
+		if other == one {
+			t.Errorf("%s must give a different id", name)
 		}
 	}
-	for _, secret := range []string{"s3cretpassword", "TOPSECRETTOKEN", "deploy"} {
+	// the URL form and the key=value form of the same database agree
+	if kv := configSourceID("host=db.internal port=5432 dbname=jitsu user=x password=SECRETVALUE", query); kv == "" || kv != configSourceID("postgres://x:y@db.internal:5432/jitsu", query) {
+		t.Errorf("the URL and key=value forms of the same database should agree: %q", kv)
+	}
+	for _, secret := range []string{"s3cretpassword", "TOPSECRETTOKEN", "deploy", "enriched_connections"} {
 		if strings.Contains(one, secret) {
 			t.Errorf("the id repeats %q: %s", secret, one)
 		}
 	}
-	if configSourceID("not a connection string ::") != "" || configSourceID("") != "" {
+	if configSourceID("not a connection string ::", query) != "" || configSourceID("", query) != "" {
 		t.Errorf("a string that cannot be read must give no id")
+	}
+}
+
+// The first query fails after CONFIG_SOURCE was switched to another database: loadCached serves the cache of the previous one, because that is what the cache is
+// for. When the new database answers, a row that does not parse must not find those entries as "the last good configuration", and the refresh must not stamp
+// them with the new source (review of 15 Dec 2026).
+func TestRefreshAfterStartupRecoveryDoesNotCarryAForeignCacheIntoTheNewSource(t *testing.T) {
+	dir := t.TempDir()
+	cache := `{"source":"db-one","destinations":{"d1":` + goodEnabledRow + `}}`
+	if err := os.WriteFile(path.Join(dir, "repository.json"), []byte(cache), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := newTestSource([][3]string{{"d1", "destination", brokenEnabled}, {"d2", "destination", goodRow}})
+	r.cacheDir = dir
+	r.sourceID = "db-two"
+	r.dbpool.(*fakeConfigDB).down = true
+
+	r.refresh(false) // the database does not answer: the cache is served
+	if (*r.connections.Load())["d1"] == nil {
+		t.Fatalf("the cache should be served while the database is down")
+	}
+
+	r.dbpool.(*fakeConfigDB).down = false
+	r.refresh(false) // the database answers, and the row of d1 does not parse
+
+	connections := *r.connections.Load()
+	if connections["d1"] != nil {
+		t.Errorf("the entry of the other database's cache must not survive a refresh of this source, got %v", connections["d1"])
+	}
+	if connections["d2"] == nil {
+		t.Errorf("a destination whose row parses should load")
+	}
+	written, err := os.ReadFile(path.Join(dir, "repository.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(written), `"d1"`) {
+		t.Errorf("the other database's destination was stamped into the cache of this source:\n%s", written)
+	}
+}
+
+// The same, when the cache is one of this source's own: it is trusted, so the destination keeps its last good configuration through the same sequence.
+func TestRefreshAfterStartupRecoveryKeepsTheOwnCacheEntry(t *testing.T) {
+	dir := t.TempDir()
+	cache := `{"source":"db-one","destinations":{"d1":` + goodEnabledRow + `}}`
+	if err := os.WriteFile(path.Join(dir, "repository.json"), []byte(cache), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := newTestSource([][3]string{{"d1", "destination", brokenEnabled}})
+	r.cacheDir = dir
+	r.sourceID = "db-one"
+	r.dbpool.(*fakeConfigDB).down = true
+	r.refresh(false)
+	r.dbpool.(*fakeConfigDB).down = false
+	r.refresh(false)
+	if got := (*r.connections.Load())["d1"]; got == nil || !got.UsesBulker {
+		t.Errorf("an entry of this source's own cache should be kept for a row that stops parsing, got %v", got)
 	}
 }
