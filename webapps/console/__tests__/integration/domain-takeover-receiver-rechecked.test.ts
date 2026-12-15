@@ -117,6 +117,30 @@ describe("a takeover through the verify route (takeover: true)", () => {
     expect((await claimOf(taker.id, n))?.status ?? "none").not.toBe("verified");
   });
 
+  // The check that the receiving workspace is live is a read too: a workspace deleted at the same time must not receive the name. A second connection holds an
+  // uncommitted delete of the workspace while the verification runs (review of 15 Dec 2026).
+  it("a workspace that is being deleted at the same time does not receive the name", async () => {
+    const { n, holder, taker, takerDns } = await holderAndTaker("racingws");
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => (release = resolve));
+    let deleted!: () => void;
+    const deletedInTransaction = new Promise<void>(resolve => (deleted = resolve));
+    const deleter = prisma().$transaction(async tx => {
+      await tx.workspace.update({ where: { id: taker.id }, data: { deleted: true } });
+      deleted();
+      await gate;
+    });
+    await deletedInTransaction;
+    const verifying = verifyClaim(prisma(), taker.id, n, { resolver: takerDns, keys: [KEY], takeover: true });
+    await new Promise(resolve => setTimeout(resolve, 600));
+    release();
+    await deleter;
+    const result = await verifying;
+    expect(result.outcome).toBe("held_by_other_workspace");
+    expect((await claimOf(holder.id, n))?.status, "the holder keeps the name").toBe("verified");
+    expect((await claimOf(taker.id, n))?.status ?? "none").not.toBe("verified");
+  });
+
   it("a name that is only in an open form (takeover: false) never takes a name over, as before", async () => {
     const { n, holder, taker, takerDns } = await holderAndTaker("openform");
     const result = await verifyClaim(prisma(), taker.id, n, { resolver: takerDns, keys: [KEY], takeover: false });

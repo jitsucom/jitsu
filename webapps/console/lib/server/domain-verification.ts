@@ -458,9 +458,13 @@ export class HolderChanged extends Error {}
  * Is the workspace that is about to receive a name still there? A deleted workspace keeps its objects (they only stop routing), so an editor of one still passes the
  * checks of the verify route and its stream still lists the name: it must not take a name over from a live holder.
  */
-async function workspaceIsLive(client: Pick<PrismaClient, "workspace">, workspaceId: string): Promise<boolean> {
-  const row = await client.workspace.findUnique({ where: { id: workspaceId }, select: { deleted: true } });
-  return !!row && !row.deleted;
+async function workspaceIsLive(client: Pick<PrismaClient, "$queryRaw">, workspaceId: string): Promise<boolean> {
+  // FOR SHARE, kept until the transaction ends: a plain read does not stop the workspace from being deleted between this check and the commit of the takeover, and the
+  // name would then be moved to a workspace that the streams export leaves out. A delete waits for the transaction; one that committed before is seen here.
+  const rows = await client.$queryRaw<{ deleted: boolean | null }[]>`
+    select deleted from newjitsu."Workspace" where id = ${workspaceId} for share
+  `;
+  return rows.length === 1 && !rows[0].deleted;
 }
 const LAPSED = "the proof is no longer in DNS: the name was taken over by a workspace that proves it";
 
@@ -569,7 +573,7 @@ export async function planTakeover(
 
 /** Applies a plan inside the caller's transaction: the holder drops to pending and this workspace is recorded as the verified owner. */
 export async function applyTakeover(
-  tx: Pick<PrismaClient, "domainClaim" | "globalProps" | "workspace">,
+  tx: Pick<PrismaClient, "domainClaim" | "globalProps" | "$queryRaw">,
   workspaceId: string,
   plan: TakeoverPlan,
   now = new Date()
@@ -696,9 +700,7 @@ export async function verifyClaim(
     lastCheckedAt: now,
     lastError: null,
   };
-  const record = async (
-    client: Pick<PrismaClient, "domainClaim" | "globalProps" | "workspace" | "$queryRaw" | "$executeRaw">
-  ) => {
+  const record = async (client: Pick<PrismaClient, "domainClaim" | "globalProps" | "$queryRaw" | "$executeRaw">) => {
     if (lapsed) {
       // The lock a save takes first (see writeClaimingDomains), so that both take their locks in one order: this one, then the rows of the objects, then the claims.
       await client.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('domain-claim', 0))`;

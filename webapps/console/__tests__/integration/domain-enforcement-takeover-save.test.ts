@@ -498,6 +498,37 @@ describe("provisioning after a takeover commits", () => {
   });
 });
 
+describe("a save by a workspace that is being deleted at the same time (enforce)", () => {
+  it("does not take the name from a live holder", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const n = `deleting-${id()}.example.com`;
+    const a = await holderOf(n);
+    const b = await seedWorkspace();
+    dns.records.set(host(n), [[challengeValue(KEY, b.workspace.id, n)]]);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => (release = resolve));
+    let deleted!: () => void;
+    const deletedInTransaction = new Promise<void>(resolve => (deleted = resolve));
+    // an uncommitted delete of the workspace on another connection
+    const deleter = prisma().$transaction(async tx => {
+      await tx.workspace.update({ where: { id: b.workspace.id }, data: { deleted: true } });
+      deleted();
+      await gate;
+    });
+    await deletedInTransaction;
+    const saving = save(b, n).then(
+      () => "saved",
+      (e: Error) => e.message
+    );
+    await new Promise(resolve => setTimeout(resolve, 600));
+    release();
+    await deleter;
+    expect(await saving).toMatch(/already in use/);
+    expect(await rowOf(a.workspace.id, n)).toMatchObject({ status: "verified" });
+  });
+});
+
 describe("a save whose holder disappears while it is being checked (enforce)", () => {
   it("goes on without a takeover when the claim that made the name unavailable is gone by the time of the plan", async () => {
     enforce();
