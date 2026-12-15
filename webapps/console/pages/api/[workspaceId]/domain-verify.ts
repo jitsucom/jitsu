@@ -4,10 +4,12 @@ import { db } from "../../../lib/server/db";
 import { authClientIp } from "../../../lib/server/rate-limit/auth";
 import { ApiError } from "../../../lib/shared/errors";
 import { checkDomain } from "../../../lib/server/custom-domains";
+import { provisionTakenOver } from "../../../lib/server/config-objects-service";
 import {
   allowVerifyAttempt,
   normalizeName,
   verificationActive,
+  verificationEnforced,
   isSavedName,
   verificationInfo,
   verifyClaim,
@@ -55,9 +57,14 @@ export default createRoute()
       throw new ApiError("Too many verification attempts, try again in a minute", { status: 429 });
     }
     // a name that is only in an open form is verified (the proof is recorded) but never taken over from a holder: the save does that, in its own transaction
-    const result = await verifyClaim(db.prisma(), workspaceId, domain, {
-      takeover: await isSavedName(db.prisma(), workspaceId, domain),
-    });
+    const saved = await isSavedName(db.prisma(), workspaceId, domain);
+    const result = await verifyClaim(db.prisma(), workspaceId, domain, { takeover: saved });
+    // Under enforce the save of a new name made no ingress entry for it (its claim was pending). Once the name is proven nothing else makes one for a client of the
+    // API: the editor follows Verify with domain-check, a script does not. Like after a takeover this is bounded and best effort, and domain-check stays the way
+    // to retry. A name that is not saved has nothing to serve yet.
+    if (result.outcome === "verified" && saved && verificationEnforced()) {
+      await provisionTakenOver(db.prisma(), workspaceId, [domain]);
+    }
     return { ...result, verification: await verificationInfo(db.prisma(), workspaceId, domain) };
   })
   .toNextApiHandler();

@@ -211,7 +211,10 @@ type Client = Pick<PrismaClient, "domainClaim"> | Prisma.TransactionClient;
  * longer route, and isDomainAvailable already lets another workspace take their names: a claim row of such a workspace must not
  * hold a name either.
  */
-export async function deletedWorkspaces(prisma: PrismaClient, workspaceIds: string[]): Promise<Set<string>> {
+export async function deletedWorkspaces(
+  prisma: Pick<PrismaClient, "workspace">,
+  workspaceIds: string[]
+): Promise<Set<string>> {
   if (workspaceIds.length === 0) {
     return new Set();
   }
@@ -272,6 +275,35 @@ export async function isServedClaim(
     select: { status: true },
   });
   return row?.status === "verified" || row?.status === "grandfathered";
+}
+
+/**
+ * Is the name served to some workspace, the way the streams export serves it? Under enforce ingest exports a name for a workspace that has a served claim
+ * (verified or grandfathered) AND still lists it (a stream or a workspace domain, compared in the canonical spelling) and is not deleted. The Caddy ask route
+ * answers from the same facts, so that a name that ingest serves never has its certificate refused.
+ */
+export async function isNameServed(
+  client: Pick<PrismaClient, "domainClaim" | "workspace" | "configurationObject">,
+  name: string
+): Promise<boolean> {
+  const domain = normalizeName(name);
+  const claims = await client.domainClaim.findMany({
+    where: { domain, status: { in: ["verified", "grandfathered"] } },
+    select: { workspaceId: true },
+  });
+  if (claims.length === 0) {
+    return false;
+  }
+  const gone = await deletedWorkspaces(
+    client,
+    claims.map(c => c.workspaceId)
+  );
+  for (const { workspaceId } of claims) {
+    if (!gone.has(workspaceId) && (await isSavedName(client, workspaceId, domain))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** The name, in `GlobalProps`, of the record that a claim has been served at least once. */

@@ -6,6 +6,7 @@ import {
   describeVerification,
   describeVerifyOutcome,
   txtInstructionRows,
+  unservableBeforeSave,
 } from "../../lib/shared/domain-verification-ui";
 import { get } from "../../lib/useApi";
 import { confirmOp, feedbackError } from "../../lib/ui";
@@ -197,6 +198,8 @@ const CustomDomain: React.FC<{
               return <StatusBadge status="warning">Configuration Required</StatusBadge>;
             } else if (data?.reason === "pending_ssl") {
               return <StatusBadge status="info">Issuing Certificate</StatusBadge>;
+            } else if (unservableBeforeSave(data)) {
+              return <StatusBadge status="info">Not Served</StatusBadge>;
             } else if (data?.reason === "requires_verification") {
               return <StatusBadge status="warning">Verification Required</StatusBadge>;
             } else {
@@ -487,6 +490,15 @@ export const DomainsEditor: React.FC<
         return;
       }
       const available: DomainCheckResponse = await get(`/api/${workspace.id}/domain-check?domain=${addValue}`);
+      const unservable = unservableBeforeSave(available);
+      if (unservable) {
+        feedbackError(
+          <>
+            <code>{addValue}</code>: {unservable}
+          </>
+        );
+        return;
+      }
       if (!available.ok) {
         if (available.reason === "used_by_other_workspace") {
           // Under enforce another workspace's VERIFIED claim can be taken over by whoever proves the name, if the old proof is gone from DNS. The

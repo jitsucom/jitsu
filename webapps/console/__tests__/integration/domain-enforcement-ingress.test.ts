@@ -114,6 +114,8 @@ describe("GET domain-check under enforce", () => {
     const w = await workspaceWith(`x.${zone}`);
     const r = await call(w.key, { workspaceId: w.workspace.id, domain: `*.${zone}` });
     expect(r.body).toMatchObject({ ok: false, reason: "requires_verification" });
+    // what the editor needs to tell a wildcard (which no proof can serve) from a name that only waits for its proof
+    expect(r.body.verification).toMatchObject({ status: "unsupported", enforced: true });
     expect(ingress.calls).toEqual([]);
   });
 
@@ -197,5 +199,40 @@ describe("saving a stream under enforce", () => {
     const w = await seedWorkspace();
     await saveStream(w, [n]);
     expect(ingress.calls).toContain(n);
+  });
+});
+
+// A stream saved through the REST API or the CLI provisions its names itself (nobody calls domain-check). A saved wildcard of the workspace used to end
+// that for every name under it, before the claim was looked at; under enforce the wildcard is not provisioned, so a verified subdomain was left with
+// no ingress entry and no certificate (review of 15 Dec 2026).
+describe("saving a stream under a saved wildcard (enforce)", () => {
+  const saveUnder = async (w: Awaited<ReturnType<typeof workspaceWith>>, names: string[]) =>
+    svc().create(w.user, w.workspace.id, "stream", { name: `site-${id()}`, domains: names }, { generateId: true });
+
+  it("provisions a verified name that a saved wildcard of the workspace covers", async () => {
+    enforce();
+    const zone = `wc-${id()}.example.com`;
+    const child = `track.${zone}`;
+    const w = await workspaceWith(`*.${zone}`);
+    await claim(w.workspace.id, child, "verified");
+    await saveUnder(w, [child]);
+    expect(ingress.calls).toEqual([child]);
+  });
+
+  it("does not provision a pending name under the wildcard (control)", async () => {
+    enforce();
+    const zone = `wcp-${id()}.example.com`;
+    const w = await workspaceWith(`*.${zone}`);
+    await saveUnder(w, [`track.${zone}`]);
+    expect(ingress.calls).toEqual([]);
+  });
+
+  it("keeps the shortcut outside enforce: a name under a saved wildcard is not provisioned one by one", async () => {
+    vi.stubEnv("DOMAIN_VERIFICATION", "observe");
+    vi.stubEnv("DOMAIN_VERIFICATION_KEYS", "ingress-key");
+    const zone = `wco-${id()}.example.com`;
+    const w = await workspaceWith(`*.${zone}`);
+    await saveUnder(w, [`track.${zone}`]);
+    expect(ingress.calls).toEqual([]);
   });
 });

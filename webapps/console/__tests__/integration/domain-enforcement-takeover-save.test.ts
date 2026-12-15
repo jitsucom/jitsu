@@ -307,6 +307,46 @@ describe("POST domain-verify under enforce", () => {
     expect(await rowOf(a.workspace.id, n)).toMatchObject({ status: "pending" });
     expect(await rowOf(b.workspace.id, n)).toMatchObject({ status: "verified" });
   });
+
+  // The save of a new name skips the ingress while its claim is pending, so a client of the API that saves and then verifies has nothing else that provisions
+  // it: the editor follows Verify with domain-check, a script does not (review of 15 Dec 2026).
+  it("provisions the ingress entry of a saved name once the verification has succeeded", async () => {
+    enforce();
+    const n = `provision-${id()}.example.com`;
+    const b = await seedWorkspace();
+    await save(b, n);
+    expect(ingress.calls, "the save itself provisions nothing for a name that is not proven").toEqual([]);
+    dns.records.set(host(n), [[challengeValue(KEY, b.workspace.id, n)]]);
+    const r = await verify(b, n);
+    expect(r.body).toMatchObject({ outcome: "verified" });
+    expect(ingress.calls).toEqual([n]);
+  });
+
+  it("provisions nothing for a name that is only in an open form, or whose proof is not found", async () => {
+    enforce();
+    const open = `openform-${id()}.example.com`;
+    const b = await seedWorkspace();
+    dns.records.set(host(open), [[challengeValue(KEY, b.workspace.id, open)]]);
+    expect((await verify(b, open)).body).toMatchObject({ outcome: "verified" });
+    const missing = `missing-${id()}.example.com`;
+    await save(b, missing);
+    expect((await verify(b, missing)).body).toMatchObject({ outcome: "not_found" });
+    expect(ingress.calls).toEqual([]);
+  });
+
+  it("answers the verification even when the ingress manager never answers", async () => {
+    enforce();
+    const n = `hang-${id()}.example.com`;
+    const b = await seedWorkspace();
+    await save(b, n);
+    ingress.hang.add(n);
+    dns.records.set(host(n), [[challengeValue(KEY, b.workspace.id, n)]]);
+    const started = Date.now();
+    const r = await verify(b, n);
+    expect(r.body).toMatchObject({ outcome: "verified" });
+    expect(Date.now() - started, "bounded by the provisioning deadline").toBeLessThan(15_000);
+    expect(await rowOf(b.workspace.id, n)).toMatchObject({ status: "verified" });
+  });
 });
 
 describe("a save that takes names over (enforce)", () => {

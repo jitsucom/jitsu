@@ -110,3 +110,72 @@ describe("Caddy ask route under enforce", () => {
     expect(await ask(n)).toMatchObject({ status: 200, body: { ok: true } });
   });
 });
+
+// The export decides what ingest serves from the claims and from what a workspace lists (its streams AND its workspace domains, compared in the canonical
+// spelling). The ask route has to answer the same way, or ingest serves a name for which Caddy refuses the certificate (review of 15 Dec 2026).
+describe("Caddy ask route under enforce: the references are read as the export reads them", () => {
+  async function workspaceWithClaim(domain: string, status = "verified") {
+    const { workspace } = await seedWorkspace();
+    await prisma().domainClaim.create({
+      data: { workspaceId: workspace.id, domain, status, verifiedAt: new Date() },
+    });
+    return workspace;
+  }
+
+  it("says ok for a name that the workspace lists only as a workspace domain", async () => {
+    enforce();
+    const n = `wsdomain-${id()}.example.com`;
+    const w = await workspaceWithClaim(n);
+    await prisma().configurationObject.create({
+      data: { workspaceId: w.id, type: "domain", config: { name: n } },
+    });
+    expect(await ask(n)).toMatchObject({ status: 200, body: { ok: true } });
+  });
+
+  it("says ok for a name that a stream lists in an older, mixed-case spelling, when the claim is in the canonical one", async () => {
+    enforce();
+    const n = `legacy-${id()}.example.com`;
+    const w = await workspaceWithClaim(n);
+    await prisma().configurationObject.create({
+      data: {
+        workspaceId: w.id,
+        type: "stream",
+        config: { name: "site", domains: [n.replace("legacy", "Legacy").replace("example", "Example")] },
+      },
+    });
+    expect(await ask(n)).toMatchObject({ status: 200, body: { ok: true } });
+  });
+
+  it("answers 404 when the workspace that holds the claim does not list the name any more, or is deleted", async () => {
+    enforce();
+    const gone = `unlisted-${id()}.example.com`;
+    const w1 = await workspaceWithClaim(gone);
+    await prisma().configurationObject.create({
+      data: { workspaceId: w1.id, type: "stream", config: { name: "site", domains: [gone] }, deleted: true },
+    });
+    expect((await ask(gone)).status).toBe(404);
+    const deleted = `deleted-${id()}.example.com`;
+    const w2 = await workspaceWithClaim(deleted);
+    await prisma().configurationObject.create({
+      data: { workspaceId: w2.id, type: "stream", config: { name: "site", domains: [deleted] } },
+    });
+    await prisma().workspace.update({ where: { id: w2.id }, data: { deleted: true } });
+    expect((await ask(deleted)).status, "ingest does not export the names of a deleted workspace").toBe(404);
+  });
+
+  it("after a takeover answers for the new holder, and not for the former holder that still lists the name", async () => {
+    enforce();
+    const n = `takeover-${id()}.example.com`;
+    const former = await seedWorkspace();
+    await prisma().configurationObject.create({
+      data: { workspaceId: former.workspace.id, type: "stream", config: { name: "old", domains: [n] } },
+    });
+    await prisma().domainClaim.create({ data: { workspaceId: former.workspace.id, domain: n, status: "pending" } });
+    expect((await ask(n)).status, "only the former holder lists it, and its claim is pending").toBe(404);
+    const taker = await workspaceWithClaim(n);
+    await prisma().configurationObject.create({
+      data: { workspaceId: taker.id, type: "domain", config: { name: n } },
+    });
+    expect(await ask(n)).toMatchObject({ status: 200, body: { ok: true } });
+  });
+});

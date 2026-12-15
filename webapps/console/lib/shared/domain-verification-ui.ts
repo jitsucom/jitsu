@@ -1,4 +1,4 @@
-import type { DomainVerificationInfo } from "./domain-check-response";
+import type { DomainCheckResponse, DomainVerificationInfo } from "./domain-check-response";
 
 // JITSU-304: the wording of the ownership proof in the domains editor, kept apart from the component so it can be tested.
 // Phase 0 only shows the state: nothing is withheld, and the text says so (observe mode).
@@ -96,4 +96,19 @@ export function txtInstructionRows(v: DomainVerificationInfo | undefined) {
     own: v.txt ? [{ name: v.txt.host, type: "TXT", value: v.txt.value, ok }] : [],
     ancestors: (v.ancestors ?? []).map(a => ({ name: a.host, type: "TXT", value: a.value, ok: false, scope: a.scope })),
   };
+}
+
+/**
+ * What the editor says before it saves a name that the server enforcing ownership can never serve: a wildcard (or a single-label name) cannot be proven, so it is
+ * never provisioned or exported. domain-check answers requires_verification for it, which reads as "prove it and it works": the verification block of the same
+ * answer says the proof does not apply. Undefined for every other answer, including a name that only waits for its proof, and everything outside enforce.
+ */
+export function unservableBeforeSave(check: DomainCheckResponse | undefined): string | undefined {
+  if (!check || check.ok || check.reason !== "requires_verification") {
+    return undefined;
+  }
+  if (check.verification?.status !== "unsupported" || !check.verification.enforced) {
+    return undefined;
+  }
+  return "Ownership of a wildcard domain cannot be verified, and this server does not serve a domain whose ownership is not verified: this domain would not be served. Add the exact hostnames instead.";
 }

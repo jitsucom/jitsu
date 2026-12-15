@@ -273,7 +273,9 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
             );
           throw new ApiError(`Domain ${domainToCheck} is already in use by other workspace`);
         }
-        const wildcardDomains = await getWildcardDomains(workspaceId);
+        // Under enforce a wildcard is never provisioned (it needs a DNS authorization, which enforce keeps away from the ingress manager), so it covers nothing:
+        // a name under it is provisioned as itself when it is proven, by the claim check below.
+        const wildcardDomains = verificationEnforced() ? [] : await getWildcardDomains(workspaceId);
         for (const wildcardDomain of wildcardDomains) {
           if (domainToCheck.endsWith(wildcardDomain.toLowerCase().replace("*", ""))) {
             log

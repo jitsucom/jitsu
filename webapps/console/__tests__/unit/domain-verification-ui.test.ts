@@ -3,6 +3,7 @@ import {
   describeVerification,
   describeVerifyOutcome,
   txtInstructionRows,
+  unservableBeforeSave,
 } from "../../lib/shared/domain-verification-ui";
 import { DomainCheckResponse, type DomainVerificationInfo } from "../../lib/shared/domain-check-response";
 
@@ -143,5 +144,40 @@ describe("the response schema", () => {
 
   it("refuses an unknown status", () => {
     expect(() => DomainCheckResponse.parse({ ok: true, verification: { status: "magic" } })).toThrow();
+  });
+});
+
+// Under enforce a wildcard cannot be proven, so it is never provisioned or served. domain-check answers requires_verification for it, and the editor let that
+// answer go on to the save, with a "Verification Required" badge next to a panel that says verification does not apply (review of 15 Dec 2026).
+describe("a name that enforcement can never serve", () => {
+  const wildcard = {
+    ok: false,
+    reason: "requires_verification",
+    verification: { status: "unsupported", enforced: true },
+  } as const;
+
+  it("is said before saving, for a name whose verification is unsupported while the server enforces", () => {
+    expect(unservableBeforeSave(wildcard as any)).toMatch(/would not be served/);
+  });
+
+  it("is not said for a name that only waits for its proof, for a name that is served, or outside enforce", () => {
+    expect(
+      unservableBeforeSave({
+        ok: false,
+        reason: "requires_verification",
+        verification: { status: "pending", enforced: true },
+      } as any)
+    ).toBeUndefined();
+    expect(
+      unservableBeforeSave({ ok: true, verification: { status: "verified", enforced: true } } as any)
+    ).toBeUndefined();
+    expect(
+      unservableBeforeSave({
+        ok: false,
+        reason: "requires_verification",
+        verification: { status: "unsupported" },
+      } as any)
+    ).toBeUndefined();
+    expect(unservableBeforeSave({ ok: true } as any)).toBeUndefined();
   });
 });

@@ -4,7 +4,7 @@ import { ApiError } from "../../../lib/shared/errors";
 import { dataDomains } from "../../../lib/server/data-domains";
 import { z } from "zod";
 import { getLog } from "juava";
-import { enforceWouldServeNothing, isServedClaim, verificationEnforced } from "../../../lib/server/domain-verification";
+import { enforceWouldServeNothing, isNameServed, verificationEnforced } from "../../../lib/server/domain-verification";
 
 const log = getLog("caddy-domains");
 //For Caddy to allow issuing certificates for a domain, it must be present in the domains array of a stream object.
@@ -70,14 +70,14 @@ export default createRoute()
       // JITSU-304 phase 2: under enforce a certificate is issued only for a name that a workspace listing it has proven (or had grandfathered);
       // for any other it answers as if the name were not there
       // (an empty claim table, with the backfill not run, withholds nothing: see enforceWouldServeNothing)
+      // The answer comes from the same facts as the export (see isNameServed): the exact JSON match above misses a workspace domain and an older spelling.
+      let served = false;
       if (verificationEnforced() && !(await enforceWouldServeNothing(db.prisma()))) {
-        const proven: typeof streams = [];
-        for (const stream of streams) {
-          if (await isServedClaim(db.prisma(), stream.workspaceId, domain)) {
-            proven.push(stream);
-          }
-        }
-        streams = proven;
+        served = await isNameServed(db.prisma(), domain);
+        streams = [];
+      }
+      if (served) {
+        return { ok: true, details: "Domain served by a workspace that has proven it" };
       }
       if (!streams || streams.length === 0) {
         log.atWarn().log(`Custom domain ${domain} not found`);
