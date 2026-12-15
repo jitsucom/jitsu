@@ -482,7 +482,15 @@ export const DomainsEditor: React.FC<
           await onChange([...(domains ?? []), name]);
           setAddValue(undefined);
         } catch (e) {
-          feedbackError(`Can't add domain ${name}`, { error: e });
+          // The dialog with the DNS record is closed by now, and "Show details" is not reachable from a keyboard: the notification says why the name was not added.
+          // A long message is cut here; the whole of it is in the details.
+          const reason = typeof (e as any)?.message === "string" ? (e as any).message.trim() : "";
+          feedbackError(
+            `Can't add domain ${name}${reason ? `: ${reason.length > 200 ? `${reason.slice(0, 200)}…` : reason}` : ""}`,
+            {
+              error: e,
+            }
+          );
         }
       },
     });

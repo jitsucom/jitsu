@@ -175,6 +175,38 @@ describe("adding a name that another workspace has verified, under enforce", () 
     expect(state.feedbackError.mock.calls[0][1]).toMatchObject({ error: refusal });
   });
 
+  // The reason sits behind "Show details", a control that a keyboard cannot reach, and the dialog with the DNS record is closed by then: the notification itself has
+  // to say why the name was not added (review of 15 Dec 2026). A long message is cut, and the full text stays in the details.
+  it("says the reason in the notification itself, cut when it is long", async () => {
+    state.response = { ok: false, reason: "used_by_other_workspace", transferable: true, verification };
+    state.onChange.mockRejectedValueOnce(new Error("Domain taken.example.com is already in use by other workspace"));
+    await addName("taken.example.com", "workspace");
+    await waitFor(() => expect(state.confirm).toHaveBeenCalledTimes(1));
+    await state.confirm.mock.calls[0][0].onOk();
+    expect(state.feedbackError.mock.calls[0][0]).toContain("is already in use by other workspace");
+
+    state.feedbackError.mockReset();
+    state.confirm.mockReset();
+    cleanup();
+    state.response = { ok: false, reason: "used_by_other_workspace", transferable: true, verification };
+    state.onChange.mockRejectedValueOnce(new Error("x".repeat(2000)));
+    await addName("taken.example.com", "workspace");
+    await waitFor(() => expect(state.confirm).toHaveBeenCalledTimes(1));
+    await state.confirm.mock.calls[0][0].onOk();
+    const message: string = state.feedbackError.mock.calls[0][0];
+    expect(message.length).toBeLessThan(400);
+    expect(message).toContain("taken.example.com");
+  });
+
+  it("says no reason when the error has none, and does not print undefined", async () => {
+    state.response = { ok: false, reason: "used_by_other_workspace", transferable: true, verification };
+    state.onChange.mockRejectedValueOnce("nothing useful");
+    await addName("taken.example.com", "workspace");
+    await waitFor(() => expect(state.confirm).toHaveBeenCalledTimes(1));
+    await state.confirm.mock.calls[0][0].onOk();
+    expect(state.feedbackError.mock.calls[0][0]).not.toContain("undefined");
+  });
+
   it("for a claim that cannot be taken over (a grandfathered one): shows the usual error, no dialog", async () => {
     state.response = { ok: false, reason: "used_by_other_workspace", transferable: false, verification };
     await addName("taken.example.com");
