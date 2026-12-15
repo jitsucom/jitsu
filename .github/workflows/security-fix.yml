@@ -155,8 +155,9 @@ jobs:
           from the alerts before running any command. Never run a command that
           still contains a placeholder.
 
-          1. Inspect open security PRs targeting newjitsu:
-             gh pr list --base newjitsu --state open --search "security in:title" --limit 100 --json number,title,headRefName
+          1. Identify open PRs targeting newjitsu that touch dependency files,
+             regardless of their title:
+             gh pr list --base newjitsu --state open --limit 200 --json number,title,files --jq '.[] | select(any(.files[]; .path | test("(^|/)(package(-lock)?[.]json|pnpm-(lock|workspace)[.]yaml|go[.](mod|sum|work([.]sum)?))$"))) | [.number,.title]'
              Check the actual manifest and lockfile diffs before counting a fix
              as covered. Skip only covered copies. Report the PR number and any
              gaps, including other runtime lockfiles. Leave existing PRs intact.
