@@ -287,6 +287,11 @@ class EnsureSecretsTest(unittest.TestCase):
             "seeded from the shared token": ({"ROTOR_RAW_AUTH_TOKENS": "tokenOLD", "ROTOR_AUTH_KEY": "tokenOLD"}, True),
             "its own raw list": ({"ROTOR_RAW_AUTH_TOKENS": "custom-rotor-token", "ROTOR_AUTH_KEY": "custom-rotor-token"}, False),
             "only a hashed list": ({"ROTOR_AUTH_TOKENS": "salt.hash", "ROTOR_AUTH_KEY": "rotor-client-key"}, False),
+            # rotor gives the hashed list precedence, so adding a raw token to the seeded copy would not authorize anything
+            "a seeded raw list and an active hashed list": (
+                {"ROTOR_RAW_AUTH_TOKENS": "tokenOLD", "ROTOR_AUTH_TOKENS": "salt.hash", "ROTOR_AUTH_KEY": "tokenOLD"},
+                False,
+            ),
             "no copy yet": ({}, False),
         }
         for name, (rotor, names_it) in cases.items():
@@ -325,6 +330,19 @@ class EnsureSecretsTest(unittest.TestCase):
         self.secret_file("ROTOR_RAW_AUTH_TOKENS", "tokenNEW")
         self.run_secrets()
         self.assertEqual((self.value("ROTOR_RAW_AUTH_TOKENS"), self.value("ROTOR_AUTH_KEY")), ("tokenNEW", "tokenNEW"))
+
+    # Editing jitsu-secrets does not change a Deployment revision, so `kubectl rollout status` after an edit alone reports success for the pods that are already
+    # running (review of 15 Dec 2026). The stages of rotor's copy therefore name what starts the rollout. This reads the comment, not the behavior: it is a contract
+    # on the text, and the stage test above is the one that runs the script.
+    def test_the_stages_of_rotors_copy_name_what_starts_a_rollout(self):
+        script = SCRIPT.read_text()
+        start = script.index("# Rotor and profiles hold their own copy")
+        block = script[start : script.index("# The first token of a list;")]
+        self.assertIn("dev-deploy.sh deploy", block)
+        self.assertIn("rollout status", block)
+        # the three stages and the shortcut are all still described
+        for stage in ("(a)", "(b)", "(c)", "throwaway dev cluster"):
+            self.assertIn(stage, block)
 
     def test_no_warning_when_the_clients_keep_sending_the_same_token(self):
         for name, raw in {"a single token": "tokenOLD", "a token added after it": "tokenOLD,tokenNEW"}.items():
