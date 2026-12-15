@@ -173,6 +173,19 @@ func inspectArgs(e ast.Expr, names *[]string) {
 	}
 }
 
+// isPlainName reports an argument that is one value named by an identifier or a selector (cfg, r.cfg), possibly parenthesized or dereferenced.
+func isPlainName(e ast.Expr) bool {
+	switch v := e.(type) {
+	case *ast.Ident, *ast.SelectorExpr:
+		return true
+	case *ast.ParenExpr:
+		return isPlainName(v.X)
+	case *ast.StarExpr:
+		return isPlainName(v.X)
+	}
+	return false
+}
+
 // findSecretsInLogCalls returns the logging calls of the given source whose arguments are a denied name
 func findSecretsInLogCalls(fileName, src string) ([]finding, error) {
 	fset := token.NewFileSet()
@@ -203,7 +216,11 @@ func findSecretsInLogCalls(fileName, src string) ([]finding, error) {
 			var names []string
 			inspectArgs(a, &names)
 			verb := ""
-			if printf && i >= 1 && i-1 < len(verbs) {
+			// The verb of an argument is known only when the argument IS the name (cfg, r.cfg), is not the slice of a spread (args...), and a format said which
+			// verb it gets. An argument that holds several values (a composite, a nested call, a spread slice) has no single verb: the %T of `[]any{x, cfg}...`
+			// belongs to x, and cfg is formatted with the next verb. With no verb established, an exemption that is for the type only does not apply.
+			spread := call.Ellipsis.IsValid() && i == len(call.Args)-1
+			if printf && i >= 1 && i-1 < len(verbs) && isPlainName(a) && !spread {
 				verb = verbs[i-1]
 			}
 			for _, name := range names {
@@ -398,6 +415,11 @@ func TestAnExemptionForAConfigHoldsOnlyForTheTypeVerb(t *testing.T) {
 		`func f(){ _ = fmt.Errorf("can't parse object from type: %v", cfg) }`,
 		`func f(){ _ = fmt.Errorf("can't parse %s: %T", cfg, x) }`, // the %T belongs to x, cfg is formatted with %s
 		`func f(){ log.Error(cfg) }`,                               // no format at all
+		// An argument that holds several values (a composite, a nested call, a slice spread with ...) has no single verb: the %T belongs to the first value of
+		// the slice, and cfg is the second, formatted with %v (review of 15 Dec 2026). A verb the scanner cannot establish for the name itself is no exemption.
+		`func f(){ _ = fmt.Errorf("can't parse %T %v", []any{x, cfg}...) }`,
+		`func f(){ _ = fmt.Errorf("can't parse object from type: %T", wrap(x, cfg)) }`,
+		`func f(){ _ = fmt.Errorf("can't parse object from type: %T", []any{cfg}) }`,
 	} {
 		if allowedAsIs(code) {
 			t.Errorf("%s must NOT be allowed", code)
