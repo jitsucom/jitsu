@@ -30,6 +30,13 @@ func initWith(t *testing.T, cfg InstanceConfig, env map[string]string) error {
 	t.Helper()
 	viper.Reset()
 	t.Cleanup(viper.Reset)
+	// viper.Reset() clears viper, not the process environment, and the configuration also reads the variables without the prefix: a developer or a CI job that has
+	// RAW_AUTH_TOKENS, AUTH_TOKENS or AUTH_DISABLED exported would otherwise change what these tests start from (review of 15 Dec 2026). Every fixture begins
+	// with none of them, the prefixed and the unprefixed names alike.
+	for _, name := range []string{"AUTH_TOKENS", "RAW_AUTH_TOKENS", "AUTH_DISABLED"} {
+		t.Setenv(name, "")
+		t.Setenv("AUTHTEST_"+name, "")
+	}
 	// an instance id from the environment: without one PostInit writes a file under the working directory
 	t.Setenv("AUTHTEST_INSTANCE_ID", "authtest-instance")
 	for k, v := range env {
