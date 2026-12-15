@@ -2,6 +2,7 @@ package appbase
 
 import (
 	"bytes"
+	"io"
 	stdlog "log"
 	"net"
 	"net/http"
@@ -186,6 +187,9 @@ func TestHTTPRepositoryMisframedErrorAnswerDoesNotReachTheStandardLog(t *testing
 		t.Fatal(err)
 	}
 	defer ln.Close()
+	// The transport logs the surplus first and closes the connection after it, so the moment the server sees the client close is the moment the log is
+	// complete, whichever goroutine is slow.
+	clientClosed := make(chan struct{})
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -198,7 +202,8 @@ func TestHTTPRepositoryMisframedErrorAnswerDoesNotReachTheStandardLog(t *testing
 				n, _ := c.Read(buf)
 				requestLine := strings.SplitN(string(buf[:n]), "\r\n", 2)[0]
 				_, _ = c.Write([]byte("HTTP/1.1 404 Not Found\r\nContent-Length: 5\r\n\r\nhello" + "SURPLUS-ECHO " + requestLine))
-				time.Sleep(2 * time.Second)
+				_, _ = io.Copy(io.Discard, c) // returns when the client closes the connection
+				close(clientClosed)
 			}(c)
 		}
 	}()
@@ -207,7 +212,10 @@ func TestHTTPRepositoryMisframedErrorAnswerDoesNotReachTheStandardLog(t *testing
 	if err == nil || !strings.Contains(err.Error(), "404") {
 		t.Fatalf("expected an error with the status 404, got: %v", err)
 	}
-	// give the transport time to look at the connection, if it kept it
-	time.Sleep(500 * time.Millisecond)
+	select {
+	case <-clientClosed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the client did not close the connection within 10 seconds")
+	}
 	assertNoSecrets(t, "the standard library log after a misframed error answer", std.String())
 }
