@@ -63,11 +63,8 @@ func InitConfigurationSource(config *Config) (ConfigurationSource, error) {
 			return nil, fmt.Errorf("❗error creating yaml configuration source from config file: %s: %v", filePath, err)
 		}
 	} else if strings.HasPrefix(cfgSource, "http://") || strings.HasPrefix(cfgSource, "https://") {
-		var err error
+		// the constructor returns no error, and the load of an HTTP source reports its failures itself (HTTPRepository.loadFromHttp), with the URL redacted
 		configurationSource = NewHTTPConfigurationSource(config)
-		if err != nil {
-			return nil, fmt.Errorf("❗️error while init postgres configuration source: %s: %v", utils.RedactedURL(cfgSource), err)
-		}
 	} else if strings.HasPrefix(cfgSource, "postgres") {
 		var err error
 		configurationSource, err = NewPostgresConfigurationSource(config)

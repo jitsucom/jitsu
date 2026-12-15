@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/jitsucom/bulker/jitsubase/utils"
 )
 
 type CacheTagHeader string
@@ -37,29 +39,32 @@ func NewHTTPRepository[T any](id, url, token string, tagHeader CacheTagHeader, e
 }
 
 func (r *HTTPRepository[T]) loadFromHttp(tag any) (reader io.ReadCloser, newTag any, modified bool, err error) {
+	// The URL of a configuration source can carry a password (user:password@) and a token in its query, and what this function says goes to the log. It
+	// names the place (scheme, host, port, path) and what happened to the request, never the URL as it was configured.
+	shownURL := utils.RedactedURL(r.url)
 	req, err := http.NewRequest("GET", r.url, nil)
 	if err != nil {
-		err = r.NewError("Error creating request for loading repository from %s: %v", r.url, err)
+		err = r.NewError("Error creating request for loading repository from %s: %v", shownURL, utils.ErrorWithoutURL(err))
 		return
 	}
 	if tag != nil && r.tagHeader != HTTPTagNone {
 		switch r.tagHeader {
 		case HTTPTagLastModified:
-			r.Debugf("Loading repository from %s with If-Modified-Since: %v", r.url, tag)
+			r.Debugf("Loading repository from %s with If-Modified-Since: %v", shownURL, tag)
 			req.Header.Add("If-Modified-Since", (tag.(time.Time)).Format(http.TimeFormat))
 		case HTTPTagETag:
-			r.Debugf("Loading repository from %s with If-None-Match: %s", r.url, tag)
+			r.Debugf("Loading repository from %s with If-None-Match: %s", shownURL, tag)
 			req.Header.Add("If-None-Match", tag.(string))
 		}
 	} else {
-		r.Debugf("Loading repository from %s", r.url)
+		r.Debugf("Loading repository from %s", shownURL)
 	}
 	if r.token != "" {
 		req.Header.Add("Authorization", fmt.Sprintf("Bearer %s", r.token))
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		err = fmt.Errorf("Error loading repository from %s: %v", r.url, err)
+		err = fmt.Errorf("Error loading repository from %s: %v", shownURL, utils.ErrorWithoutURL(err))
 		return
 	}
 	if resp.StatusCode == http.StatusNotModified {
@@ -68,7 +73,7 @@ func (r *HTTPRepository[T]) loadFromHttp(tag any) (reader io.ReadCloser, newTag 
 	} else if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		err = fmt.Errorf("Error loading repository from %s http status: %v resp: %s", r.url, resp.StatusCode, string(b))
+		err = fmt.Errorf("Error loading repository from %s http status: %v resp: %s", shownURL, resp.StatusCode, string(b))
 		return
 	}
 	if r.tagHeader == HTTPTagETag {
