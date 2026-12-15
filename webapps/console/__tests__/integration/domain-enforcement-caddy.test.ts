@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
 import domainsRoute from "../../pages/api/admin/domains";
+import { isNameServed } from "../../lib/server/domain-verification";
 
 // JITSU-304 phase 2: the ask route that Caddy calls before it issues a certificate says "ok" for a custom domain only when a workspace that lists it
 // has proven it (verified or grandfathered) while DOMAIN_VERIFICATION=enforce. Real handler, real database.
@@ -161,6 +162,57 @@ describe("Caddy ask route under enforce: the references are read as the export r
     });
     await prisma().workspace.update({ where: { id: w2.id }, data: { deleted: true } });
     expect((await ask(deleted)).status, "ingest does not export the names of a deleted workspace").toBe(404);
+  });
+
+  // The claim and the references are read together. Read apart, an administrator's revoke of a verified name that nobody lists, followed by a save of the name
+  // with a pending claim, falls between the two reads: the first one sees the verified claim and the second one the new reference, and certification is allowed for a
+  // name that was never configured and verified at the same time (review of 15 Dec 2026). The client below commits that change on another connection right after
+  // the claim has been read, whichever client (or transaction of it) the read goes through.
+  it("does not combine a claim read before a revoke with a reference saved after it", async () => {
+    enforce();
+    const n = `snapshot-${id()}.example.com`;
+    const w = await workspaceWithClaim(n); // verified, and nobody lists the name
+    let interfered = false;
+    const interfere = async () => {
+      if (interfered) return;
+      interfered = true;
+      await prisma().domainClaim.deleteMany({ where: { workspaceId: w.id, domain: n } });
+      await prisma().domainClaim.create({ data: { workspaceId: w.id, domain: n, status: "pending" } });
+      await prisma().configurationObject.create({
+        data: { workspaceId: w.id, type: "stream", config: { name: "site", domains: [n] } },
+      });
+    };
+    const wrap = (target: any): any =>
+      new Proxy(target, {
+        get(t, prop) {
+          if (prop === "domainClaim") {
+            return new Proxy(t.domainClaim, {
+              get(c, p) {
+                if (p === "findMany") {
+                  return async (...args: any[]) => {
+                    const rows = await c.findMany(...args);
+                    await interfere();
+                    return rows;
+                  };
+                }
+                return typeof c[p] === "function" ? c[p].bind(c) : c[p];
+              },
+            });
+          }
+          if (prop === "$transaction") {
+            return (fn: any, opts: any) => t.$transaction((tx: any) => fn(wrap(tx)), opts);
+          }
+          return typeof t[prop] === "function" ? t[prop].bind(t) : t[prop];
+        },
+      });
+    expect(await isNameServed(wrap(prisma()), n)).toBe(false);
+    expect(interfered, "the change did happen between the reads").toBe(true);
+    // and with nothing in between, the same name is served once it is verified and listed (control)
+    await prisma().domainClaim.update({
+      where: { workspaceId_domain: { workspaceId: w.id, domain: n } },
+      data: { status: "verified", verifiedAt: new Date() },
+    });
+    expect(await isNameServed(prisma(), n)).toBe(true);
   });
 
   it("after a takeover answers for the new holder, and not for the former holder that still lists the name", async () => {

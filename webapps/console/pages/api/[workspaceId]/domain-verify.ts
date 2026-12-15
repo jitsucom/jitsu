@@ -62,7 +62,13 @@ export default createRoute()
     // Under enforce the save of a new name made no ingress entry for it (its claim was pending). Once the name is proven nothing else makes one for a client of the
     // API: the editor follows Verify with domain-check, a script does not. Like after a takeover this is bounded and best effort, and domain-check stays the way
     // to retry. A name that is not saved has nothing to serve yet.
-    if (result.outcome === "verified" && saved && verificationEnforced()) {
+    // `saved` was read before the DNS lookup, so it is read again: an editor may have removed the last reference during it.
+    if (
+      result.outcome === "verified" &&
+      saved &&
+      verificationEnforced() &&
+      (await isSavedName(db.prisma(), workspaceId, domain))
+    ) {
       await provisionTakenOver(db.prisma(), workspaceId, [domain]);
     }
     return { ...result, verification: await verificationInfo(db.prisma(), workspaceId, domain) };

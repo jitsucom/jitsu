@@ -322,6 +322,29 @@ describe("POST domain-verify under enforce", () => {
     expect(ingress.calls).toEqual([n]);
   });
 
+  // `saved` is read before the DNS lookup. An editor can remove the last reference to the name during it, and the entry would then be made for a name that no
+  // longer exists (review of 15 Dec 2026).
+  it("provisions nothing when the name was removed from the configuration while it was being verified", async () => {
+    enforce();
+    const n = `removed-${id()}.example.com`;
+    const b = await seedWorkspace();
+    await save(b, n);
+    dns.records.set(host(n), [[challengeValue(KEY, b.workspace.id, n)]]);
+    // after the proof is found and before the claim is recorded, the stream is deleted
+    const original = prisma().domainClaim.findFirst.bind(prisma().domainClaim);
+    const spy = vi.spyOn(prisma().domainClaim, "findFirst").mockImplementationOnce(((args: any) =>
+      prisma()
+        .configurationObject.updateMany({
+          where: { workspaceId: b.workspace.id, type: "stream" },
+          data: { deleted: true },
+        })
+        .then(() => original(args))) as any);
+    const r = await verify(b, n);
+    spy.mockRestore();
+    expect(r.body).toMatchObject({ outcome: "verified" });
+    expect(ingress.calls).toEqual([]);
+  });
+
   it("provisions nothing for a name that is only in an open form, or whose proof is not found", async () => {
     enforce();
     const open = `openform-${id()}.example.com`;

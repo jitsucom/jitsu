@@ -282,28 +282,32 @@ export async function isServedClaim(
  * (verified or grandfathered) AND still lists it (a stream or a workspace domain, compared in the canonical spelling) and is not deleted. The Caddy ask route
  * answers from the same facts, so that a name that ingest serves never has its certificate refused.
  */
-export async function isNameServed(
-  client: Pick<PrismaClient, "domainClaim" | "workspace" | "configurationObject">,
-  name: string
-): Promise<boolean> {
+export async function isNameServed(client: Pick<PrismaClient, "$transaction">, name: string): Promise<boolean> {
   const domain = normalizeName(name);
-  const claims = await client.domainClaim.findMany({
-    where: { domain, status: { in: ["verified", "grandfathered"] } },
-    select: { workspaceId: true },
-  });
-  if (claims.length === 0) {
-    return false;
-  }
-  const gone = await deletedWorkspaces(
-    client,
-    claims.map(c => c.workspaceId)
+  // One snapshot for the claim, the workspaces and the objects: read apart, a revoke of a claim followed by a save of the name can fall between the reads, and
+  // the first one sees a proof that the second one's configuration never had at the same time.
+  return client.$transaction(
+    async tx => {
+      const claims = await tx.domainClaim.findMany({
+        where: { domain, status: { in: ["verified", "grandfathered"] } },
+        select: { workspaceId: true },
+      });
+      if (claims.length === 0) {
+        return false;
+      }
+      const gone = await deletedWorkspaces(
+        tx,
+        claims.map(c => c.workspaceId)
+      );
+      for (const { workspaceId } of claims) {
+        if (!gone.has(workspaceId) && (await isSavedName(tx, workspaceId, domain))) {
+          return true;
+        }
+      }
+      return false;
+    },
+    { isolationLevel: "RepeatableRead", timeout: 10_000, maxWait: 5_000 }
   );
-  for (const { workspaceId } of claims) {
-    if (!gone.has(workspaceId) && (await isSavedName(client, workspaceId, domain))) {
-      return true;
-    }
-  }
-  return false;
 }
 
 /** The name, in `GlobalProps`, of the record that a claim has been served at least once. */
