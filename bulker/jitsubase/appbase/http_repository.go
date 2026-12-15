@@ -71,7 +71,7 @@ func (r *HTTPRepository[T]) loadFromHttp(tag any) (reader io.ReadCloser, newTag 
 		_ = resp.Body.Close()
 		return nil, tag, false, nil
 	} else if resp.StatusCode != http.StatusOK {
-		_ = resp.Body.Close()
+		drainErrorBody(resp.Body)
 		// The body of an error answer is not part of the message: a server's error page can repeat the request (the console's catch-all API route answers
 		// a path it does not know with the URL it was asked for, a proxy can echo the Authorization header), and that is what the redaction above removed.
 		err = fmt.Errorf("Error loading repository from %s http status: %v", shownURL, resp.StatusCode)
@@ -94,4 +94,19 @@ func (r *HTTPRepository[T]) loadFromHttp(tag any) (reader io.ReadCloser, newTag 
 		}
 	}
 	return resp.Body, newTag, true, nil
+}
+
+const (
+	errorBodyDrainLimit   = 64 << 10
+	errorBodyDrainTimeout = 2 * time.Second
+)
+
+// drainErrorBody reads a small error body off the connection without keeping it, so that the keep-alive connection can be reused by the next
+// retry: Go discards a connection whose body was closed before the end. It is bounded in size and in time, because http.DefaultClient has no timeout
+// and a server that stops in the middle of a body must not hold the loader.
+func drainErrorBody(body io.ReadCloser) {
+	timer := time.AfterFunc(errorBodyDrainTimeout, func() { _ = body.Close() })
+	defer timer.Stop()
+	_, _ = io.CopyN(io.Discard, body, errorBodyDrainLimit)
+	_ = body.Close()
 }

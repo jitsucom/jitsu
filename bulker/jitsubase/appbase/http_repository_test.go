@@ -2,9 +2,11 @@ package appbase
 
 import (
 	"bytes"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -167,5 +169,55 @@ func TestHTTPRepositoryConditionalLoadDoesNotRepeatTheURLSecrets(t *testing.T) {
 	assertNoSecrets(t, "the debug lines of a conditional load", logs.String())
 	if !strings.Contains(logs.String(), "If-None-Match") || !strings.Contains(logs.String(), "If-Modified-Since") {
 		t.Errorf("expected both conditional debug lines in the captured log, got: %q", logs.String())
+	}
+}
+
+// The body of an error answer is kept out of the message, but it still has to be read off the connection: Go reuses a keep-alive connection only after its
+// body was read to the end, and during an outage the retries of a repository would otherwise each open a new TCP and TLS connection to a server that is already
+// failing.
+func TestHTTPRepositoryErrorAnswerLeavesTheConnectionReusable(t *testing.T) {
+	var connections int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(strings.Repeat("upstream unavailable, try again later. ", 40)))
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			atomic.AddInt32(&connections, 1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+	r := testHTTPRepository(withSecrets(server.URL))
+	for i := 0; i < 3; i++ {
+		if _, _, _, err := r.loadFromHttp(nil); err == nil || !strings.Contains(err.Error(), "503") {
+			t.Fatalf("load %d: expected an error with the status 503, got: %v", i+1, err)
+		}
+	}
+	if got := atomic.LoadInt32(&connections); got != 1 {
+		t.Errorf("three failed loads opened %d connections, want 1: the body of the error answer was not drained", got)
+	}
+}
+
+// Draining is bounded in time: a server that stops in the middle of an error body cannot hold the loader.
+func TestHTTPRepositoryErrorAnswerThatStallsDoesNotHoldTheLoader(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100000")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("partial"))
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+	r := testHTTPRepository(withSecrets(server.URL))
+	started := time.Now()
+	_, _, _, err := r.loadFromHttp(nil)
+	if err == nil || !strings.Contains(err.Error(), "502") {
+		t.Fatalf("expected an error with the status 502, got: %v", err)
+	}
+	if took := time.Since(started); took > 10*time.Second {
+		t.Errorf("the loader waited %v for the rest of a stalled error body", took)
 	}
 }
