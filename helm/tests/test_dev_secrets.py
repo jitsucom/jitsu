@@ -438,6 +438,33 @@ class EnsureSecretsTest(unittest.TestCase):
                 self.assertIn("kept", warning)
                 self.assertNotIn(token, self.output.split("[WARN]")[1].split("\n")[0])
 
+    # The console compares a non-empty credential verbatim, the __unsafe_token query parameter included, and grants the admin service account on a match: an entry of the
+    # shared list that is only a byte-order mark or a Unicode space is a credential anybody can guess. Such an entry (blank by rotor's rule) is dropped from what is
+    # written, alone or beside a real token, and an entry that has content and a line break stays (review of 15 Dec 2026).
+    def test_an_entry_that_is_blank_for_rotor_is_never_written_to_the_lists_the_servers_read(self):
+        cases = {
+            "a mark and a no-break space only": ("\ufeff,\u00a0", None),
+            "a mark beside a real token": ("\ufeff,realtoken", "realtoken"),
+            "marks and spaces around a real token": ("\u00a0, \u2003,realtoken,\u3000", "realtoken"),
+            "a blank entry beside an entry with a line break": ("a\nb,\ufeff", "a\nb"),
+        }
+        for name, (provisioned, kept) in cases.items():
+            with self.subTest(name):
+                self.secret_file("RAW_AUTH_TOKENS", provisioned)
+                self.run_secrets()
+                token = self.value("BULKER_AUTH_KEY")
+                for key in ("RAW_AUTH_TOKENS", "CONSOLE_RAW_AUTH_TOKENS"):
+                    value = self.value(key)
+                    for blank in ("\ufeff", "\u00a0", "\u2003", "\u3000"):
+                        self.assertNotIn(blank, value, f"{key} holds a blank entry")
+                    if kept is None:
+                        self.assertEqual(value, token, key)
+                    elif kept == "realtoken":
+                        self.assertEqual(value, "realtoken", key)
+                        self.assertEqual(token, "realtoken")
+                    else:
+                        self.assertEqual(value, kept + "," + token, key)
+
     def test_a_rotor_entry_with_a_newline_in_it_still_counts_as_provisioned(self):
         for list_key in ("ROTOR_AUTH_TOKENS", "ROTOR_RAW_AUTH_TOKENS"):
             with self.subTest(list=list_key):

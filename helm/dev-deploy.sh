@@ -571,17 +571,21 @@ read_secret_key() {
 # Rotor and profiles read ROTOR_RAW_AUTH_TOKENS with a secretKeyRef (helm/templates), so the helm upgrade that follows rolls them when the key is
 # added to an existing secret: nothing is restarted here.
 # A comma separated token list, one clean entry per token: split on commas over the WHOLE value (as the servers do: a value that spans lines is not read up
-# to its first newline), every entry trimmed, blank entries (empty, spaces, a newline) dropped, the rest joined with commas. The servers compare each entry AS
+# to its first newline), every entry trimmed, blank entries (empty, spaces, a newline, a byte-order mark, a Unicode space) dropped, the rest joined with commas. The servers compare each entry AS
 # IT IS (console findServiceAccount, the bulker router), so a blank entry in the list is a credential a blank bearer secret could match, and a token with a
 # space around it is one that no client sends. What is written to the secret is this form, so the servers accept exactly what the clients send.
 clean_tokens() {
-    local parts part out=""
+    local parts part probe out=""
     # -d '' reads to the end of the value; it returns 1 at the end of the input, which is not an error here
     IFS=, read -d '' -ra parts <<< "$1" || true
     for part in "${parts[@]}"; do
         part="${part#"${part%%[![:space:]]*}"}"
         part="${part%"${part##*[![:space:]]}"}"
-        if [ -n "$part" ]; then
+        # An entry that is blank by rotor's rule (only a byte-order mark or a Unicode space) is dropped too: the console compares a non-empty credential verbatim, the
+        # __unsafe_token query parameter included, and grants the admin service account on a match, so such an entry is a credential anybody can guess.
+        probe=$(strip_rotor_blanks "$part")
+        probe="${probe#"${probe%%[![:space:]]*}"}"
+        if [ -n "$part" ] && [ -n "$probe" ]; then
             out="${out:+$out,}$part"
         fi
     done
