@@ -38,6 +38,7 @@ import { hasBearerAuthorizationHeader, isCrossSiteRequest, shouldRefuseCrossSite
 import revokeSession from "../../pages/api/fb-auth/revoke-session";
 import domainCheck from "../../pages/api/[workspaceId]/domain-check";
 import cliKey from "../../pages/api/user/cli-key";
+import initUser from "../../pages/api/init-user";
 
 function response() {
   const res: any = { statusCode: 200, body: undefined as any, sent: false };
@@ -268,5 +269,30 @@ describe("cli-key", () => {
     expect(res.statusCode).toBe(200);
     expect(mocks.createApiToken).toHaveBeenCalledTimes(1);
     expect(res.body.id).toMatch(/^jitsu-cli-/);
+  });
+});
+
+// init-user recovers an account without a profile, and for a new personal-email signup that is refused it deletes the orphaned Firebase account (review of 15 Dec
+// 2026). A link of another site must not run that. It stays open to a same-origin request, during maintenance too (the guard does not use `mutates`).
+describe("init-user", () => {
+  const signedIn = {
+    user: { email: "u@example.com", name: "U" },
+    internalId: "u1",
+    externalId: "ext1",
+    externalUsername: "u@example.com",
+    loginProvider: "firebase",
+  };
+
+  it("a cross-site GET runs nothing and does not even look at the session", async () => {
+    mocks.getServerSession.mockResolvedValue(signedIn);
+    const res = await call(initUser, { site: "cross-site", headers: { host: "console.example.com" } });
+    expect(res.statusCode).toBe(403);
+    expect(mocks.getServerSession).not.toHaveBeenCalled();
+  });
+
+  it("a same-origin GET still reaches the session check", async () => {
+    mocks.getServerSession.mockResolvedValue(null);
+    await call(initUser, { site: "same-origin", headers: { host: "console.example.com" } });
+    expect(mocks.getServerSession).toHaveBeenCalled();
   });
 });
