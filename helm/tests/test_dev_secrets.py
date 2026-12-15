@@ -3,6 +3,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -242,7 +243,13 @@ class EnsureSecretsTest(unittest.TestCase):
         self.assertEqual(self.value("BULKER_AUTH_KEY"), "tokenNEW")
         self.assertIn("[WARN]", self.output)
         self.assertIn("RAW_AUTH_TOKENS", self.output)
-        self.assertRegex(self.output, r"(?i)restart")
+        # Every service reads the secret only when it starts, and only rotor's own credentials have a checksum that rolls pods: a changed list or client key
+        # (BULKER_AUTH_KEY, SYNCCTL_AUTH_KEY) reaches a running pod when it is restarted. So the order has a restart after each of its three steps, the clients
+        # after the switch and the servers after the removal included (review of 15 Dec 2026).
+        warning = " ".join(line for line in self.output.splitlines() if "[WARN]" in line)
+        self.assertGreaterEqual(len(re.findall(r"(?i)restart all services", warning)), 3, warning)
+        for step in ("after the old one", "to the front", "remove the old one"):
+            self.assertIn(step, warning)
         for secret in ("tokenNEW", "tokenOLD"):
             self.assertNotIn(secret, self.output)
 

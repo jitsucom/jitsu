@@ -588,9 +588,12 @@ clean_tokens() {
     printf '%s' "$out"
 }
 
-# Rotating RAW_AUTH_TOKENS: the first token is the one every client sends, and bulker and syncctl read the list only when they start. So (1) add the new token
-# AFTER the old one, (2) restart bulker and syncctl so that they accept both, (3) move the new token to the front and upgrade, (4) remove the old one. Moving
-# the new token to the front first switches the clients before the servers accept it, and the script warns when a run would do that.
+# Rotating RAW_AUTH_TOKENS: the first token is the one every client sends (BULKER_AUTH_KEY, SYNCCTL_AUTH_KEY, ...). Every service reads jitsu-secrets only when it
+# starts (envFrom), and only rotor's own credentials have a checksum that rolls pods, so a changed list or client key reaches a running pod when it is restarted.
+# The order is: (1) add the new token AFTER the old one, run this script, and restart all services, so that the servers accept both; (2) move the new token to
+# the front, run this script, and restart all services, so that the clients send the new one; (3) remove the old one, run this script, and restart all services,
+# so that the servers stop accepting it. Moving the new token to the front before step 1 is done switches the clients before the servers accept it, and removing
+# the old one before step 2 is done cuts off a client that still sends it. The script warns when a run switches the clients.
 # The first token of a list; nothing when the list holds no token. RAW_AUTH_TOKENS is the list a server accepts (several tokens while one is rotated); what a
 # client sends is ONE token, so every client key is derived from this.
 first_token() {
@@ -652,7 +655,7 @@ ensure_secrets() {
     # syncctl read the list only when they start, so one that has not been restarted with the new token answers 401. Saying so is all the script does: which
     # token comes first is the operator's switch. No token is printed.
     if [ -n "$current_client" ] && [ "$current_client" != "$client_token" ]; then
-        log_warn "The first token of RAW_AUTH_TOKENS is not the one the clients send now (BULKER_AUTH_KEY): the console, rotor and the other clients will send the new first token. Bulker and syncctl read RAW_AUTH_TOKENS only when they start, so make sure they accept it before the upgrade. To rotate: add the new token after the old one, restart bulker and syncctl, then move it to the front."
+        log_warn "The first token of RAW_AUTH_TOKENS is not the one the clients send now (BULKER_AUTH_KEY): the console, rotor and the other clients will send the new first token once they restart. Every service reads the secret only when it starts, so a token has to be accepted by the servers before the clients send it. To rotate: add the new token after the old one and restart all services; move it to the front and restart all services; remove the old one and restart all services."
     fi
 
     if ! has_rotor_token "$rotor_tokens" && ! has_rotor_token "$rotor_hashed"; then
