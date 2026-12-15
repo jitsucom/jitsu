@@ -616,21 +616,36 @@ strip_rotor_blanks() {
     printf '%s' "$value"
 }
 
+# With "client" as the second argument an entry that holds a line break is skipped too: it is a token for the servers and for rotor (they compare the entry as it is),
+# but no client can send it, because an HTTP client rejects a line break in an Authorization header. The client token is chosen that way; whether a rotor list holds
+# a token is not (has_rotor_token), and an entry with a line break in it counts there.
 first_token() {
-    local cleaned entries entry probe
+    local cleaned entries entry probe mode="${2:-any}"
     cleaned=$(clean_tokens "$1")
     # -d '' reads the whole value: a plain read stops at the first newline, and an entry can hold one (rotor reads the entries after it); it returns 1 at the end of
     # the input, which is not an error here
     IFS=, read -d '' -ra entries <<< "$cleaned" || true
     for entry in "${entries[@]}"; do
+        # the here-string adds a newline, which -d '' reads into the last entry; clean_tokens has already trimmed every real trailing newline, so this is only that one
+        entry=${entry%$'\n'}
         probe=$(strip_rotor_blanks "$entry")
         probe="${probe#"${probe%%[![:space:]]*}"}"
         if [ -n "$probe" ]; then
+            if [ "$mode" = "client" ]; then
+                case "$entry" in
+                    *$'\n'* | *$'\r'*) continue ;;
+                esac
+            fi
             printf '%s' "$entry"
             return 0
         fi
     done
     return 0
+}
+
+# The token every client sends: the first entry of the shared list that rotor reads as a token and that a client can send.
+client_token_of() {
+    first_token "$1" client
 }
 
 # Whether a list holds a token, by the rule rotor applies.
@@ -655,7 +670,7 @@ ensure_secrets() {
     fi
 
     # a list without a token (empty, or only separators) is a list that was never provisioned
-    if [ -z "$(first_token "$auth_token")" ]; then
+    if [ -z "$(client_token_of "$auth_token")" ]; then
         auth_token=$(openssl rand -hex 16)
         log_info "Generated new AUTH_TOKEN for inter-service communication"
     else
@@ -668,7 +683,7 @@ ensure_secrets() {
     # callers with a credential that no longer matches. Only what the script seeds from the client token is clean.
     auth_token=$(clean_tokens "$auth_token")
     local client_token
-    client_token=$(first_token "$auth_token")
+    client_token=$(client_token_of "$auth_token")
     # The first token is what every client sends, so a list whose first token is not the one the clients send now switches them at the next upgrade. Bulker and
     # syncctl read the list only when they start, so one that has not been restarted with the new token answers 401. Saying so is all the script does: which
     # token comes first is the operator's switch. No token is printed.

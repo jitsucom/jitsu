@@ -408,6 +408,37 @@ class EnsureSecretsTest(unittest.TestCase):
                 self.assertEqual(self.value(list_key), provisioned)
                 self.assertEqual(self.value("ROTOR_AUTH_KEY"), "own-token")
 
+    # What a client sends is ONE token, and an HTTP client rejects a line break in an Authorization header, so an entry of the shared list that holds a newline is not a
+    # token a client can send: it is skipped when the client token is chosen (review of 15 Dec 2026). A rotor list is judged by rotor's rule instead, where such an
+    # entry is a token, so the same entry in rotor's own list still counts as provisioned.
+    def test_a_shared_entry_with_a_newline_is_not_chosen_as_the_client_token(self):
+        self.secret_file("RAW_AUTH_TOKENS", "current-token\nnext-token,current-token")
+        self.run_secrets()
+        for key in ("BULKER_AUTH_KEY", "SYNCCTL_AUTH_KEY", "ROTOR_AUTH_KEY", "ROTOR_RAW_AUTH_TOKENS"):
+            self.assertEqual(self.value(key), "current-token", key)
+        for key in ("REPOSITORY_AUTH_TOKEN", "CONSOLE_TOKEN", "CONFIG_SOURCE_HTTP_AUTH_TOKEN"):
+            self.assertEqual(self.value(key), "service-admin-account:current-token", key)
+
+    def test_a_shared_list_whose_entries_all_hold_a_newline_counts_as_missing(self):
+        self.secret_file("RAW_AUTH_TOKENS", "a\nb")
+        self.run_secrets()
+        token = self.value("BULKER_AUTH_KEY")
+        self.assertRegex(token, r"^[0-9a-f]{32}$")
+        for key in ("BULKER_AUTH_KEY", "SYNCCTL_AUTH_KEY", "ROTOR_AUTH_KEY", "CONSOLE_TOKEN"):
+            self.assertNotIn("\n", self.value(key), key)
+
+    def test_a_rotor_entry_with_a_newline_in_it_still_counts_as_provisioned(self):
+        for list_key in ("ROTOR_AUTH_TOKENS", "ROTOR_RAW_AUTH_TOKENS"):
+            with self.subTest(list=list_key):
+                self.secret_file("RAW_AUTH_TOKENS", "existing-token")
+                for other in ("ROTOR_AUTH_TOKENS", "ROTOR_RAW_AUTH_TOKENS"):
+                    self.secret_file(other, "")
+                self.secret_file(list_key, "tok\nen")
+                self.secret_file("ROTOR_AUTH_KEY", "own-key")
+                self.run_secrets()
+                self.assertEqual(self.value(list_key), "tok\nen")
+                self.assertEqual(self.value("ROTOR_AUTH_KEY"), "own-key")
+
     def test_a_key_that_is_simply_absent_is_still_seeded(self):
         self.secret_file("RAW_AUTH_TOKENS", "existing-token")
         self.run_secrets()
