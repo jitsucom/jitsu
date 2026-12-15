@@ -238,6 +238,9 @@ class EnsureSecretsTest(unittest.TestCase):
     def test_moving_another_token_to_the_front_warns_that_the_clients_will_switch(self):
         self.secret_file("RAW_AUTH_TOKENS", "tokenNEW,tokenOLD")
         self.secret_file("BULKER_AUTH_KEY", "tokenOLD")
+        # rotor's copy, seeded from the shared token by an earlier run
+        self.secret_file("ROTOR_RAW_AUTH_TOKENS", "tokenOLD")
+        self.secret_file("ROTOR_AUTH_KEY", "tokenOLD")
         self.run_secrets()
         # the behavior is unchanged: every client key is the first token
         self.assertEqual(self.value("BULKER_AUTH_KEY"), "tokenNEW")
@@ -276,6 +279,52 @@ class EnsureSecretsTest(unittest.TestCase):
         self.run_secrets()
         self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "tokenNEW")
         self.assertEqual(self.value("ROTOR_AUTH_KEY"), "tokenNEW")
+
+    # The warning tells the operator to move rotor's copy only when it IS the copy this script seeded from the shared token. A list that was provisioned for rotor
+    # (its own tokens, or only hashes) is not theirs to empty: following that would replace it and ROTOR_AUTH_KEY with the first shared token (review of 15 Dec 2026).
+    def test_the_warning_names_rotors_copy_only_when_it_was_seeded_from_the_shared_token(self):
+        cases = {
+            "seeded from the shared token": ({"ROTOR_RAW_AUTH_TOKENS": "tokenOLD", "ROTOR_AUTH_KEY": "tokenOLD"}, True),
+            "its own raw list": ({"ROTOR_RAW_AUTH_TOKENS": "custom-rotor-token", "ROTOR_AUTH_KEY": "custom-rotor-token"}, False),
+            "only a hashed list": ({"ROTOR_AUTH_TOKENS": "salt.hash", "ROTOR_AUTH_KEY": "rotor-client-key"}, False),
+            "no copy yet": ({}, False),
+        }
+        for name, (rotor, names_it) in cases.items():
+            with self.subTest(name):
+                for key in ("ROTOR_RAW_AUTH_TOKENS", "ROTOR_AUTH_TOKENS", "ROTOR_AUTH_KEY"):
+                    self.secret_file(key, "")
+                self.secret_file("RAW_AUTH_TOKENS", "tokenNEW,tokenOLD")
+                self.secret_file("BULKER_AUTH_KEY", "tokenOLD")
+                for key, value in rotor.items():
+                    self.secret_file(key, value)
+                self.run_secrets()
+                warning = " ".join(line for line in self.output.splitlines() if "[WARN]" in line)
+                self.assertIn("[WARN]", warning)
+                if names_it:
+                    self.assertIn("ROTOR_RAW_AUTH_TOKENS", warning)
+                else:
+                    self.assertNotIn("ROTOR_RAW_AUTH_TOKENS", warning, name)
+
+    # The documented way to move rotor's copy without a window of 401s: rotor and console roll independently, so it is moved in stages, each a change of the secret.
+    # It only works if the script keeps what is provisioned at every stage.
+    def test_rotors_copy_can_be_moved_in_stages_by_hand(self):
+        self.secret_file("RAW_AUTH_TOKENS", "tokenOLD")
+        self.run_secrets()
+        self.assertEqual((self.value("ROTOR_RAW_AUTH_TOKENS"), self.value("ROTOR_AUTH_KEY")), ("tokenOLD", "tokenOLD"))
+        # the shared token is rotated first, as documented
+        self.secret_file("RAW_AUTH_TOKENS", "tokenNEW")
+        # (a) rotor and profiles accept both
+        self.secret_file("ROTOR_RAW_AUTH_TOKENS", "tokenOLD,tokenNEW")
+        self.run_secrets()
+        self.assertEqual((self.value("ROTOR_RAW_AUTH_TOKENS"), self.value("ROTOR_AUTH_KEY")), ("tokenOLD,tokenNEW", "tokenOLD"))
+        # (b) console and ingest send the new one
+        self.secret_file("ROTOR_AUTH_KEY", "tokenNEW")
+        self.run_secrets()
+        self.assertEqual((self.value("ROTOR_RAW_AUTH_TOKENS"), self.value("ROTOR_AUTH_KEY")), ("tokenOLD,tokenNEW", "tokenNEW"))
+        # (c) the old one is retired
+        self.secret_file("ROTOR_RAW_AUTH_TOKENS", "tokenNEW")
+        self.run_secrets()
+        self.assertEqual((self.value("ROTOR_RAW_AUTH_TOKENS"), self.value("ROTOR_AUTH_KEY")), ("tokenNEW", "tokenNEW"))
 
     def test_no_warning_when_the_clients_keep_sending_the_same_token(self):
         for name, raw in {"a single token": "tokenOLD", "a token added after it": "tokenOLD,tokenNEW"}.items():
