@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -322,13 +324,17 @@ func configSourceID(configSource, sqlQuery string) string {
 	if err != nil || cfg.Host == "" {
 		return ""
 	}
-	// What selects the rows: the server, the database, the schema the pool puts on the search_path, and the query exactly as written. They are hashed as a JSON
-	// array, whose strings are quoted and escaped, so no value can move the boundary between two fields; and the query is not normalized, because whitespace
-	// inside a quoted identifier names another table. A query that is only reformatted looks like another source, which costs the fallback once.
-	tuple, err := json.Marshal([]any{cfg.Host, cfg.Port, cfg.Database, pg.SchemaOf(configSource), sqlQuery})
-	if err != nil {
-		return ""
+	// What selects the rows: the server, the database, the schema the pool puts on the search_path, and the query exactly as written. Each value goes into the
+	// hash as its length and then its raw bytes, so no value can move the boundary between two fields, nothing is normalized (whitespace inside a quoted
+	// identifier names another table), and nothing passes through a text encoder: on a SQL_ASCII cluster two database names can differ only in bytes that are
+	// not valid UTF-8, which JSON would turn into the same replacement character. A query that is only reformatted looks like another source, which costs the
+	// fallback once.
+	h := sha256.New()
+	for _, field := range []string{cfg.Host, strconv.Itoa(int(cfg.Port)), cfg.Database, pg.SchemaOf(configSource), sqlQuery} {
+		var length [8]byte
+		binary.BigEndian.PutUint64(length[:], uint64(len(field)))
+		h.Write(length[:])
+		h.Write([]byte(field))
 	}
-	sum := sha256.Sum256(tuple)
-	return hex.EncodeToString(sum[:8])
+	return hex.EncodeToString(h.Sum(nil)[:8])
 }

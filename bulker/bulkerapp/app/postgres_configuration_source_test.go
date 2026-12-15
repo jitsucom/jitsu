@@ -369,6 +369,12 @@ func TestConfigSourceIDNamesTheDatabaseWithoutItsCredentials(t *testing.T) {
 	if configSourceID("postgres://x:y@db.internal:5432/cfg%7Ctenant?schema=live", query) == configSourceID("postgres://x:y@db.internal:5432/cfg?schema=tenant|live", query) {
 		t.Errorf("a separator inside the database name must not collide with one inside the schema")
 	}
+	// a SQL_ASCII cluster can hold two databases whose names differ only in bytes that are not valid UTF-8 (/cfg%E9 and /cfg%EA): the fingerprint keeps the
+	// bytes as they are (review of 15 Dec 2026)
+	latin1a, latin1b := configSourceID("postgres://x:y@db.internal:5432/cfg%E9", query), configSourceID("postgres://x:y@db.internal:5432/cfg%EA", query)
+	if latin1a == "" || latin1b == "" || latin1a == latin1b {
+		t.Errorf("two databases whose names differ in bytes that are not valid UTF-8 must give different ids: %q vs %q", latin1a, latin1b)
+	}
 	// the URL form and the key=value form of the same database agree
 	if kv := configSourceID("host=db.internal port=5432 dbname=jitsu user=x password=SECRETVALUE", query); kv == "" || kv != configSourceID("postgres://x:y@db.internal:5432/jitsu", query) {
 		t.Errorf("the URL and key=value forms of the same database should agree: %q", kv)
