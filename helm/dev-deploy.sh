@@ -597,7 +597,7 @@ first_token() {
 }
 
 ensure_secrets() {
-    local auth_token="" rotor_tokens="" rotor_key="" existing=""
+    local auth_token="" rotor_tokens="" rotor_hashed="" rotor_key="" existing=""
     # ONE lookup decides between patching what is there and creating it. --ignore-not-found makes only a confirmed absence an empty answer; a lookup that
     # fails (a dropped connection) aborts here (set -e) and is not taken for an absent secret, which would replace the provisioned tokens.
     existing=$(kubectl get secret jitsu-secrets -n "$NAMESPACE" --ignore-not-found -o name)
@@ -605,6 +605,8 @@ ensure_secrets() {
         auth_token=$(read_secret_key RAW_AUTH_TOKENS)
         # Rotor's own tokens: keep a value somebody provisioned, seed the key only when it is missing or empty.
         rotor_tokens=$(read_secret_key ROTOR_RAW_AUTH_TOKENS)
+        # rotor also reads a hashed list and gives it precedence: an install that holds only that list is provisioned too
+        rotor_hashed=$(read_secret_key ROTOR_AUTH_TOKENS)
         rotor_key=$(read_secret_key ROTOR_AUTH_KEY)
     fi
 
@@ -624,7 +626,8 @@ ensure_secrets() {
     local client_token
     client_token=$(first_token "$auth_token")
 
-    if [ -z "$(first_token "$rotor_tokens")" ]; then
+    if [ -z "$(first_token "$rotor_tokens")" ] && [ -z "$(first_token "$rotor_hashed")" ]; then
+        # no list of any kind: seed the raw one from the shared token
         rotor_tokens="$client_token"
         # The client key must match the token seeded here, whatever it was before.
         rotor_key="$client_token"

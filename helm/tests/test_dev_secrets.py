@@ -195,17 +195,39 @@ class EnsureSecretsTest(unittest.TestCase):
     # A read that FAILS (a dropped connection, an expired credential) is not an empty answer: taking it for "the token was never provisioned" would
     # generate a new token and patch it over the provisioned ones of every service.
     def test_a_failed_read_stops_the_script_and_leaves_the_secret_alone(self):
-        for key in ("RAW_AUTH_TOKENS", "ROTOR_RAW_AUTH_TOKENS", "ROTOR_AUTH_KEY"):
+        for key in ("RAW_AUTH_TOKENS", "ROTOR_RAW_AUTH_TOKENS", "ROTOR_AUTH_TOKENS", "ROTOR_AUTH_KEY"):
             with self.subTest(key=key):
                 self.secret_file("RAW_AUTH_TOKENS", "existing-token")
                 self.secret_file("ROTOR_RAW_AUTH_TOKENS", "own-rotor-token")
+                self.secret_file("ROTOR_AUTH_TOKENS", "own-salt.own-hash")
                 self.secret_file("ROTOR_AUTH_KEY", "own-rotor-key")
                 self.run_secrets(fail_read=key, expect_failure=True)
                 self.assertEqual(self.value("RAW_AUTH_TOKENS"), "existing-token")
                 self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "own-rotor-token")
+                self.assertEqual(self.value("ROTOR_AUTH_TOKENS"), "own-salt.own-hash")
                 self.assertEqual(self.value("ROTOR_AUTH_KEY"), "own-rotor-key")
                 written = [c for c in self.calls() if c[1:3] in (["create", "secret"], ["patch", "secret"])]
                 self.assertEqual(written, [], "nothing may be written after a failed read")
+
+    # Rotor reads a hashed list (ROTOR_AUTH_TOKENS) and gives it precedence over the raw one, so an install that holds only the hashed list is a provisioned
+    # rotor: seeding the raw list and the client key from the shared token would replace the key that matches the hashes, and the console would get a 401
+    # (review of 15 Dec 2026).
+    def test_a_hashed_only_rotor_install_keeps_its_client_key_and_gets_no_raw_list(self):
+        self.secret_file("RAW_AUTH_TOKENS", "existing-token")
+        self.secret_file("ROTOR_AUTH_TOKENS", "salt.hash")
+        self.secret_file("ROTOR_AUTH_KEY", "rotor-client-key")
+        self.run_secrets()
+        self.assertEqual(self.value("ROTOR_AUTH_KEY"), "rotor-client-key")
+        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "")
+        self.assertEqual(self.value("ROTOR_AUTH_TOKENS"), "salt.hash")
+
+    def test_a_hashed_list_that_is_only_separators_counts_as_missing(self):
+        self.secret_file("RAW_AUTH_TOKENS", "existing-token")
+        self.secret_file("ROTOR_AUTH_TOKENS", " , ,")
+        self.secret_file("ROTOR_AUTH_KEY", "stale-key")
+        self.run_secrets()
+        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "existing-token")
+        self.assertEqual(self.value("ROTOR_AUTH_KEY"), "existing-token")
 
     def test_a_key_that_is_simply_absent_is_still_seeded(self):
         self.secret_file("RAW_AUTH_TOKENS", "existing-token")
