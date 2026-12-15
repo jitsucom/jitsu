@@ -6,7 +6,7 @@ import { createClient } from "@clickhouse/client";
 import { ClickhouseCredentials } from "../../../../lib/schema/destinations";
 import { Parser } from "node-sql-parser";
 import { db } from "../../../../lib/server/db";
-import { isBlockedAddressError, localGuardFromEnv } from "@jitsu/core-functions-lib";
+import { isBlockedAddressError, warehouseGuardFromEnv } from "@jitsu/core-functions-lib";
 import { clickhouseClientOptions } from "../../../../lib/server/destination-clickhouse-client";
 
 const SQLQueryDefaultLimit = 50;
@@ -16,7 +16,7 @@ const log = getServerLog("sql-query");
 export const getClickhouseClient = (workspaceId: string, cred: ClickhouseCredentials, destinationConfig?: unknown) => {
   const options = clickhouseClientOptions(cred, {
     provisioned: (destinationConfig as any)?.provisioned === true,
-    guard: localGuardFromEnv(),
+    guard: warehouseGuardFromEnv(),
   });
   log.atDebug().log(`Connecting to ${options.url} with ${cred.username}`);
   return createClient(options);

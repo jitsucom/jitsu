@@ -30,6 +30,7 @@ export {
   createGuardedHttpAgent,
   createGuardedSocket,
   localGuardFromEnv,
+  warehouseGuardFromEnv,
   parseHostPort,
 } from "./functions/lib/guarded-socket";
 

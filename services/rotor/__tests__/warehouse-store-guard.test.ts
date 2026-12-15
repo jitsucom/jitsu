@@ -48,7 +48,8 @@ describe("clickhouseClientOptions", () => {
     expect(clickhouseClientOptions(cred({ hosts: ["h"], provisioned: true }), guarded).fetch).toBeUndefined();
     // only the server-set boolean exempts a host
     expect(clickhouseClientOptions(cred({ hosts: ["h"], provisioned: "true" }), guarded).fetch).toBe(guarded);
-    expect(clickhouseClientOptions(cred({ hosts: ["h"] }), undefined).fetch).toBeUndefined();
+    // null, not undefined: undefined selects the guard of the environment the tests run in
+    expect(clickhouseClientOptions(cred({ hosts: ["h"] }), null).fetch).toBeUndefined();
   });
 });
 

@@ -2,7 +2,7 @@ import {
   createGuardedSocket,
   type GuardedAgentOptions,
   isBlockedLiteralHost,
-  localGuardFromEnv,
+  warehouseGuardFromEnv,
 } from "@jitsu/core-functions-lib";
 
 /**
@@ -11,7 +11,7 @@ import {
  * reader is created, so the readers follow the same switch as every other outbound connection.
  */
 export function warehouseHostGuard(config: Record<string, any>): GuardedAgentOptions | undefined {
-  return config.provisioned === true ? undefined : localGuardFromEnv();
+  return config.provisioned === true ? undefined : warehouseGuardFromEnv();
 }
 
 /** Fail before a client is built for an IP-literal host the guard refuses; hostnames are checked on connect. */

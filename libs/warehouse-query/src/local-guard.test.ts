@@ -1,8 +1,13 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AddressInfo, createServer, Server } from "node:net";
 import { createWarehouseReader } from "./index";
 
 const servers: Server[] = [];
+// The whitelists of the shell that runs the tests must not let the loopback servers through
+beforeEach(() => {
+  vi.stubEnv("FETCH_LOCAL_WHITELIST", "");
+  vi.stubEnv("WAREHOUSE_LOCAL_WHITELIST", "");
+});
 afterEach(async () => {
   vi.unstubAllEnvs();
   await Promise.all(servers.splice(0).map(s => new Promise(resolve => s.close(resolve))));
@@ -60,6 +65,14 @@ describe.each(Object.keys(configs))("%s reader and the local-address guard", typ
   it("connects to a whitelisted host", async () => {
     vi.stubEnv("FETCH_FORBID_LOCAL", "true");
     vi.stubEnv("FETCH_LOCAL_WHITELIST", "localhost");
+    const server = await listen();
+    await preview(configs[type]("localhost", server.port)).catch(() => {});
+    expect(server.connected()).toBe(true);
+  });
+
+  it("connects to a host approved for warehouses only", async () => {
+    vi.stubEnv("FETCH_FORBID_LOCAL", "true");
+    vi.stubEnv("WAREHOUSE_LOCAL_WHITELIST", "localhost");
     const server = await listen();
     await preview(configs[type]("localhost", server.port)).catch(() => {});
     expect(server.connected()).toBe(true);

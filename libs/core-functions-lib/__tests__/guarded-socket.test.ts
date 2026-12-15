@@ -5,6 +5,7 @@ import {
   createGuardedHttpAgent,
   createGuardedSocket,
   localGuardFromEnv,
+  warehouseGuardFromEnv,
   parseHostPort,
 } from "../src/functions/lib/guarded-socket";
 import { isBlockedLiteralHost } from "../src/functions/lib/guarded-agent";
@@ -51,6 +52,23 @@ describe("localGuardFromEnv", () => {
       allowedHosts: ["a.internal", "::1"],
     });
     expect(localGuardFromEnv({ FETCH_FORBID_LOCAL: "1" })).toEqual({ allowedHosts: [] });
+  });
+});
+
+describe("warehouseGuardFromEnv", () => {
+  it("is off unless FETCH_FORBID_LOCAL is set", () => {
+    expect(warehouseGuardFromEnv({ WAREHOUSE_LOCAL_WHITELIST: "a" })).toBeUndefined();
+  });
+
+  it("adds the warehouse hosts to the whitelist, and leaves the guard of fetch as it is", () => {
+    const env = {
+      FETCH_FORBID_LOCAL: "true",
+      FETCH_LOCAL_WHITELIST: "a.internal",
+      WAREHOUSE_LOCAL_WHITELIST: "CH.internal,10.0.0.5",
+    };
+    expect(warehouseGuardFromEnv(env)).toEqual({ allowedHosts: ["a.internal", "ch.internal", "10.0.0.5"] });
+    expect(localGuardFromEnv(env)).toEqual({ allowedHosts: ["a.internal"] });
+    expect(warehouseGuardFromEnv({ FETCH_FORBID_LOCAL: "true" })).toEqual({ allowedHosts: [] });
   });
 });
 

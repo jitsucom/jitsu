@@ -23,6 +23,18 @@ export function localGuardFromEnv(
 }
 
 /**
+ * The guard for a warehouse host that a user chose. It is on and off with FETCH_FORBID_LOCAL like every other guard;
+ * WAREHOUSE_LOCAL_WHITELIST adds hosts that only warehouse connections may reach, so that a private warehouse can be
+ * approved without opening it to the fetch of user functions (which reads FETCH_LOCAL_WHITELIST alone).
+ */
+export function warehouseGuardFromEnv(
+  env: Record<string, string | undefined> = process.env
+): GuardedAgentOptions | undefined {
+  const guard = localGuardFromEnv(env);
+  return guard && { allowedHosts: [...guard.allowedHosts!, ...parseLocalWhitelist(env.WAREHOUSE_LOCAL_WHITELIST)] };
+}
+
+/**
  * A `host[:port]` setting, as the warehouse forms document it. Anything else a URL could carry (scheme, userinfo, path,
  * query, fragment) is refused: glued into a URL it would change where, and as whom, the client connects. Letters of
  * any script are kept, so an internationalised name still reaches the URL parser, which turns it into its ASCII form.

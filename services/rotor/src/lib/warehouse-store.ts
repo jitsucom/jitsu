@@ -9,9 +9,9 @@ import {
   EnrichedConnectionConfig,
   EntityStore,
   isBlockedAddressError,
-  localGuardFromEnv,
   parseHostPort,
   StoreMetrics,
+  warehouseGuardFromEnv,
 } from "@jitsu/core-functions-lib";
 import { getServerEnv } from "../serverEnv";
 const parser = new Parser();
@@ -153,8 +153,9 @@ const getClickhouseWarehouse = (
 };
 
 // With FETCH_FORBID_LOCAL the host of a customer's ClickHouse is held to the same rule as a function's fetch: it must
-// be public or in FETCH_LOCAL_WHITELIST. The check is made when the connection is opened (see createGuardedAgent).
-const localGuard = localGuardFromEnv();
+// be public, or in FETCH_LOCAL_WHITELIST or WAREHOUSE_LOCAL_WHITELIST (the latter is for warehouses only). The check
+// is made when the connection is opened (see createGuardedAgent).
+const localGuard = warehouseGuardFromEnv();
 const guardedFetch = localGuard ? createGuardedFetch(localGuard) : undefined;
 
 export const clickhouseClientOptions = (cred: any, fetchImpl: unknown = guardedFetch) => {
