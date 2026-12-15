@@ -56,6 +56,13 @@ env:
   operator:
     FUNCTIONS_SERVER_IMAGE: jitsucom/functions-server:beta
   console:
+    # AUTH_TRUST_X_REAL_IP: not set here; the chart starts the console with "false" (templates/console.yaml). It decides which
+    # address the anonymous login and MCP rate limits charge. This chart exposes the console through a LoadBalancer with no proxy
+    # that overwrites X-Real-IP, so the console must not trust that header (a caller could pick its own address): the
+    # connection's address is charged instead. If the LoadBalancer hides the client address (the chart does not set
+    # externalTrafficPolicy, and with the Kubernetes default the source can be a node), all clients then share one budget.
+    # Set "true" here only when every request reaches the console through a proxy that sets X-Real-IP. A value in env.common is
+    # also honoured. See webapps/console/docs/auth-rate-limits.md
     NEXTAUTH_URL: "http://localhost:3000"
     ENABLE_CREDENTIALS_LOGIN: true
     SEED_USER_EMAIL: admin@example.com

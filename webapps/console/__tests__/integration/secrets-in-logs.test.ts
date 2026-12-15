@@ -73,9 +73,15 @@ const expectNoneOf = (...secrets: string[]) => {
 async function call(
   handler: any,
   method: string,
-  opts: { query?: any; body?: any; cookies?: Record<string, string> } = {}
+  opts: { query?: any; body?: any; cookies?: Record<string, string>; host?: string } = {}
 ) {
-  const out = { status: 200, location: undefined as string | undefined, body: undefined as any };
+  const out = {
+    status: 200,
+    location: undefined as string | undefined,
+    body: undefined as any,
+    // the cookies the route asked the browser to keep, as `name=value`
+    setCookie: [] as string[],
+  };
   const res: any = {
     statusCode: 200,
     status(c: number) {
@@ -95,7 +101,11 @@ async function call(
       out.location = typeof a === "number" ? b : a;
       return this;
     },
-    setHeader() {},
+    setHeader(name: string, value: unknown) {
+      if (name.toLowerCase() === "set-cookie") {
+        for (const c of Array.isArray(value) ? value : [value]) out.setCookie.push(String(c).split(";")[0]);
+      }
+    },
     getHeader() {},
     end() {},
   };
@@ -103,7 +113,7 @@ async function call(
     {
       method,
       headers: {
-        host: "console.logs.test",
+        host: opts.host ?? "console.logs.test",
         "x-real-ip": `10.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}.1`,
         "content-type": "application/json",
       },
@@ -307,13 +317,26 @@ describe("a successful OIDC login", () => {
       })
     );
 
-    const cookies: Record<string, string> = {};
-    const started = await call(authorizeRoute, "GET", { query: { providerId: provider.id }, cookies });
+    // The login starts on the host of the public URL (the harness sets it to console.test.local), otherwise `authorize` first
+    // sends the browser there. The login must finish in the browser that started it: `authorize` sets a cookie and `callback`
+    // refuses a return that comes without it, so what the first answered with is what the second carries, as a browser does.
+    vi.stubEnv("NEXTAUTH_URL", "http://console.test.local");
+    const host = "console.test.local";
+    const started = await call(authorizeRoute, "GET", { query: { providerId: provider.id }, host });
     const url = new URL(started.location!);
+    expect(url.origin, "authorize answered with a redirect to the identity provider").toBe(IDP);
     nonce = url.searchParams.get("nonce")!;
+    const cookies = Object.fromEntries(
+      started.setCookie.map(c => [c.slice(0, c.indexOf("=")), c.slice(c.indexOf("=") + 1)])
+    );
+    expect(
+      Object.keys(cookies).length,
+      "authorize set the cookie that binds the login to this browser"
+    ).toBeGreaterThan(0);
     const done = await call(callbackRoute, "GET", {
       query: { code: "code-1", state: url.searchParams.get("state")! },
       cookies,
+      host,
     });
     expect(done.location).toBe(`/${workspace.slug || workspace.id}`);
 
