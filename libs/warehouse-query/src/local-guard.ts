@@ -16,7 +16,10 @@ export function warehouseHostGuard(config: Record<string, any>): GuardedAgentOpt
 
 /** Fail before a client is built for an IP-literal host the guard refuses; hostnames are checked on connect. */
 export function assertHostAllowed(host: string, guard: GuardedAgentOptions | undefined): void {
-  if (guard && isBlockedLiteralHost(host, guard)) throw new Error("Warehouse host is not a public address");
+  if (guard && isBlockedLiteralHost(host, guard)) {
+    // Coded like a refusal on connect, so both are told apart from other errors the same way (isBlockedAddressError)
+    throw Object.assign(new Error("Warehouse host is not a public address"), { code: "EBLOCKED" });
+  }
 }
 
 /** `stream` factory for pg: a socket that refuses non-public addresses, or undefined to keep the driver's own. */

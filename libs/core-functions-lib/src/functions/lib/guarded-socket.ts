@@ -24,13 +24,14 @@ export function localGuardFromEnv(
 
 /**
  * A `host[:port]` setting, as the warehouse forms document it. Anything else a URL could carry (scheme, userinfo, path,
- * query, fragment) is refused: glued into a URL it would change where, and as whom, the client connects.
+ * query, fragment) is refused: glued into a URL it would change where, and as whom, the client connects. Letters of
+ * any script are kept, so an internationalised name still reaches the URL parser, which turns it into its ASCII form.
  */
 export function parseHostPort(value: string): { host: string; port?: number } {
   const match = value
     .trim()
     .replace(/\/+$/, "")
-    .match(/^(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9._-]+)(?::(\d{1,5}))?$/);
+    .match(/^(\[[0-9a-fA-F:.]+\]|[\p{L}\p{M}\p{Nd}._-]+)(?::(\d{1,5}))?$/u);
   const port = match?.[2] === undefined ? undefined : Number(match[2]);
   if (!match || (port !== undefined && (port < 1 || port > 65535))) {
     throw new Error("Expected host[:port]");

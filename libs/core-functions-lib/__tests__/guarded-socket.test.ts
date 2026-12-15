@@ -19,6 +19,8 @@ async function listenTcp(): Promise<{ port: number; connected: () => boolean }> 
   let connected = false;
   const server = createTcpServer(socket => {
     connected = true;
+    // the client hangs up as soon as it is connected: a reset here is not a failure
+    socket.on("error", () => {});
     socket.end("hello");
   });
   servers.push(server);
@@ -59,6 +61,12 @@ describe("parseHostPort", () => {
     expect(parseHostPort("ch.example.com:443/")).toEqual({ host: "ch.example.com", port: 443 });
     expect(parseHostPort("10.0.0.1:8123")).toEqual({ host: "10.0.0.1", port: 8123 });
     expect(parseHostPort("[2001:db8::1]:8443")).toEqual({ host: "[2001:db8::1]", port: 8443 });
+  });
+
+  it("keeps an internationalised hostname for the URL parser to convert", () => {
+    const { host, port } = parseHostPort("münchen.example:8443");
+    expect({ host, port }).toEqual({ host: "münchen.example", port: 8443 });
+    expect(new URL(`https://${host}:${port}/`).hostname).toBe("xn--mnchen-3ya.example");
   });
 
   it.each([

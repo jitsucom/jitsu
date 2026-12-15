@@ -13,6 +13,7 @@ async function listen(): Promise<{ port: number; connected: () => boolean }> {
   let connected = false;
   const server = createServer(socket => {
     connected = true;
+    socket.on("error", () => {});
     socket.destroy();
   });
   servers.push(server);
@@ -41,8 +42,9 @@ describe.each(Object.keys(configs))("%s reader and the local-address guard", typ
   it("refuses a non-public IP literal before connecting", async () => {
     vi.stubEnv("FETCH_FORBID_LOCAL", "true");
     const server = await listen();
+    // coded like a refusal on connect, which is how callers tell it from an invalid configuration
     expect(() => createWarehouseReader(configs[type]("127.0.0.1", server.port))).toThrow(
-      "Warehouse host is not a public address"
+      expect.objectContaining({ message: "Warehouse host is not a public address", code: "EBLOCKED" })
     );
     expect(server.connected()).toBe(false);
   });

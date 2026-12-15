@@ -8,6 +8,7 @@ import {
   createGuardedFetch,
   EnrichedConnectionConfig,
   EntityStore,
+  isBlockedAddressError,
   localGuardFromEnv,
   parseHostPort,
   StoreMetrics,
@@ -65,7 +66,12 @@ export async function warehouseQuery(
     warehouses[`${con.id}-${con.credentialsHash}`] = singleTon;
   }
   const wh = await singleTon.waitInit();
-  return await wh.query(query, params, timeoutMs);
+  try {
+    return await wh.query(query, params, timeoutMs);
+  } catch (e) {
+    // The refusal is in the cause of a "fetch failed" error; the function only gets to see the message
+    throw isBlockedAddressError(e) ? new Error("Warehouse host is not a public address") : e;
+  }
 }
 
 const getClickhouseWarehouse = (

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { coreDestinationsMap } from "./destinations";
 import { safeParseWithDate } from "../zod";
 import { ApiError } from "../shared/errors";
@@ -207,6 +208,18 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
     merge: async (original: DestinationConfig, patch: Partial<DestinationConfig>): Promise<any> => {
       if (patch.provisioned) {
         throw new ApiError(`Can't set destination to provisioned destination through API (${original.id})`);
+      }
+      if (original.provisioned) {
+        // Jitsu owns the connection of a warehouse it provisioned, and the local-address guard trusts its host for
+        // that reason: only the name is the workspace's to change.
+        const changed = Object.keys(patch).filter(
+          key => !["id", "workspaceId", "type", "name"].includes(key) && !isDeepStrictEqual(patch[key], original[key])
+        );
+        if (changed.length > 0) {
+          throw new ApiError(`Can't change ${changed.join(", ")} of a provisioned destination (${original.id})`, {
+            status: 400,
+          });
+        }
       }
       // Remove masked values before merge
       const secretPaths = getDestinationSecretPaths(original.destinationType);
