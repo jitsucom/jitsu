@@ -2,6 +2,13 @@ import DiffContext from "../contexts/diff.js";
 import PatchContext from "../contexts/patch.js";
 import type { ArrayDelta, Delta, Filter, ObjectDelta } from "../types.js";
 
+// '__proto__' must never be used as a property key — it bypasses normal
+// property assignment and directly modifies the object's prototype chain.
+// 'constructor' and 'prototype' are handled by the hasOwnProperty guards
+// below (only own properties of the delta and of left are traversed, so an
+// inherited 'constructor' is never followed into Object.prototype).
+const UNSAFE_KEYS = new Set(["__proto__"]);
+
 export const collectChildrenDiffFilter: Filter<DiffContext> = context => {
   if (!context || !context.children) {
     return;
@@ -75,11 +82,28 @@ export const patchFilter: Filter<PatchContext> = function nestedPatchFilter(cont
     return;
   }
   const objectDelta = nestedDelta as ObjectDelta;
+  const left = context.left;
   let name;
   let child;
+  let childrenPushed = false;
   for (name in objectDelta) {
-    child = new PatchContext((context.left as Record<string, unknown>)[name], objectDelta[name]);
+    if (UNSAFE_KEYS.has(name)) {
+      continue;
+    }
+    if (!Object.prototype.hasOwnProperty.call(objectDelta, name)) {
+      continue;
+    }
+    const leftValue =
+      left !== null && typeof left === "object" && Object.prototype.hasOwnProperty.call(left, name)
+        ? (left as Record<string, unknown>)[name]
+        : undefined;
+    child = new PatchContext(leftValue, objectDelta[name]);
     context.push(child, name);
+    childrenPushed = true;
+  }
+  if (!childrenPushed) {
+    context.setResult(context.left).exit();
+    return;
   }
   context.exit();
 };
@@ -93,12 +117,20 @@ export const collectChildrenPatchFilter: Filter<PatchContext> = function collect
   if (deltaWithChildren._t) {
     return;
   }
+  // If left is not a real object we cannot patch it — return left as-is.
+  if (context.left === null || typeof context.left !== "object") {
+    context.setResult(context.left).exit();
+    return;
+  }
   const object = context.left as Record<string, unknown>;
   const length = context.children.length;
   let child;
   for (let index = 0; index < length; index++) {
     child = context.children[index];
     const property = child.childName as string;
+    if (UNSAFE_KEYS.has(property)) {
+      continue;
+    }
     if (Object.prototype.hasOwnProperty.call(context.left, property) && child.result === undefined) {
       delete object[property];
     } else if (object[property] !== child.result) {
