@@ -310,6 +310,10 @@ class EnsureSecretsTest(unittest.TestCase):
         block = script[start : script.index("strip_rotor_blanks() {")]
         for said in ("envFrom", "dev-deploy.sh deploy", "ROTOR_RAW_AUTH_TOKENS", "ROTOR_AUTH_KEY", "RETL_CONSOLE_TOKEN"):
             self.assertIn(said, block)
+        # `deploy` rolls only the pods that read rotor's credentials (they carry a checksum); the shared list reaches bulker and syncctl through envFrom, with no checksum, so
+        # only a restart makes them drop a token that was removed (review of 15 Dec 2026)
+        for said in ("restart", "bulker and syncctl", "no checksum"):
+            self.assertIn(said, block)
 
     def test_no_warning_when_the_clients_keep_sending_the_same_token(self):
         for name, raw in {"a single token": "tokenOLD", "a token added after it": "tokenOLD,tokenNEW"}.items():
@@ -387,6 +391,22 @@ class EnsureSecretsTest(unittest.TestCase):
         token = self.value("BULKER_AUTH_KEY")
         self.assertRegex(token, r"^[0-9a-f]{32}$")
         self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), token)
+
+    # A list is read to its END, not to its first line: an entry can hold a newline (a secret written from a file), and rotor reads the entries after it. An entry of a
+    # byte-order mark, a newline and another mark is blank for rotor, which then accepts the real token behind it; reading only up to the newline took the list for empty
+    # and wrote the shared token over it and over its client key (review of 15 Dec 2026).
+    def test_a_rotor_list_with_a_newline_inside_a_blank_entry_is_read_to_its_end(self):
+        provisioned = "\ufeff\n\ufeff,own-token"
+        for list_key in ("ROTOR_AUTH_TOKENS", "ROTOR_RAW_AUTH_TOKENS"):
+            with self.subTest(list=list_key):
+                self.secret_file("RAW_AUTH_TOKENS", "existing-token")
+                for other in ("ROTOR_AUTH_TOKENS", "ROTOR_RAW_AUTH_TOKENS"):
+                    self.secret_file(other, "")
+                self.secret_file(list_key, provisioned)
+                self.secret_file("ROTOR_AUTH_KEY", "own-token")
+                self.run_secrets()
+                self.assertEqual(self.value(list_key), provisioned)
+                self.assertEqual(self.value("ROTOR_AUTH_KEY"), "own-token")
 
     def test_a_key_that_is_simply_absent_is_still_seeded(self):
         self.secret_file("RAW_AUTH_TOKENS", "existing-token")

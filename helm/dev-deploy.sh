@@ -590,11 +590,12 @@ clean_tokens() {
 
 # What this script says about RAW_AUTH_TOKENS, and no more. The first token of the list is the one every client sends (BULKER_AUTH_KEY, SYNCCTL_AUTH_KEY, ...); the
 # servers accept every token of it. Every service reads jitsu-secrets only when it starts (envFrom), and editing the secret does not roll a Deployment: a changed list
-# or key reaches a running pod through `./dev-deploy.sh deploy` (whose checksums roll the pods that read rotor's credentials) or through a restart. So a token has to be
-# accepted by the servers before the clients send it, and the script warns when a run changes the token the clients send. It does not rotate a token across the
-# services. Several keep a copy of their own, which whoever provisioned it rotates: rotor and profiles (ROTOR_RAW_AUTH_TOKENS, ROTOR_AUTH_TOKENS and ROTOR_AUTH_KEY, which
-# the script seeds from the shared token once and then leaves alone) and the Reverse ETL runners (RETL_CONSOLE_TOKEN, in their runtime Secret, which has to follow the
-# console's SYNCCTL_AUTH_KEY).
+# or key reaches a running pod when that service is restarted. `./dev-deploy.sh deploy` rolls only the pods that read rotor's credentials (rotor and profiles carry a
+# checksum of the tokens, console and ingest of the key); bulker and syncctl read the shared list through envFrom and have no checksum, so they keep accepting a token
+# that was removed until they are restarted. A token therefore has to be accepted by the servers before the clients send it, and the script warns when a run changes
+# the token the clients send. It does not rotate a token across the services. Several keep a copy of their own, which whoever provisioned it rotates: rotor and profiles
+# (ROTOR_RAW_AUTH_TOKENS, ROTOR_AUTH_TOKENS and ROTOR_AUTH_KEY, which the script seeds from the shared token once and then leaves alone) and the Reverse ETL runners
+# (RETL_CONSOLE_TOKEN, in their runtime Secret, which has to follow the console's SYNCCTL_AUTH_KEY).
 # The first token of a list; nothing when the list holds no token. RAW_AUTH_TOKENS is the list a server accepts (several tokens while one is rotated); what a
 # client sends is ONE token, so every client key is derived from this. An entry that rotor reads as blank is not a token here either: rotor drops the entries that
 # JavaScript's trim() leaves empty, and trim() also removes the byte-order mark and the Unicode spaces. The shell's [:space:] does not remove the mark, and decides the
@@ -618,7 +619,9 @@ strip_rotor_blanks() {
 first_token() {
     local cleaned entries entry probe
     cleaned=$(clean_tokens "$1")
-    IFS=, read -ra entries <<< "$cleaned" || true
+    # -d '' reads the whole value: a plain read stops at the first newline, and an entry can hold one (rotor reads the entries after it); it returns 1 at the end of
+    # the input, which is not an error here
+    IFS=, read -d '' -ra entries <<< "$cleaned" || true
     for entry in "${entries[@]}"; do
         probe=$(strip_rotor_blanks "$entry")
         probe="${probe#"${probe%%[![:space:]]*}"}"
