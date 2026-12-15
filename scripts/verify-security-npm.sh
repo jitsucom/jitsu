@@ -3,8 +3,11 @@ set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 
-# Capture pending edits to tracked files without Git credentials or runner
-# artifacts. Include tests that the production image's .dockerignore omits.
-git ls-files -z -- ':!.dockerignore' ':!.github' ':!*.env' ':!.env*' |
-  tar --no-xattrs -czf - --null -T - |
+# A patch replacement may still be unstaged. Read the current patch paths
+# from the lockfile so the build sees only the patches used by pnpm.
+{
+  git ls-files -z -- ':!.dockerignore' ':!.github' ':!*.env' ':!.env*' ':!patches'
+  yq -r -0 '.patchedDependencies[].path | select(test("^patches/[^/]+[.]patch$"))' pnpm-lock.yaml
+} |
+  tar --no-xattrs --no-recursion -czf - --null -T - |
   docker build --file scripts/security-npm.Dockerfile --output=type=cacheonly -
