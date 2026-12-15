@@ -452,15 +452,22 @@ async function holderProof(
 }
 
 /**
- * Drops a verified holder to pending, only while its row still holds the status and the proof that were checked: an admin who granted the holder the
- * name while its proof was being looked up must not be undone. Throws HolderChanged when it changed.
+ * Drops a verified holder to pending, only while its row is the one that was checked: the status, the proof AND the revision (updatedAt). An admin who granted
+ * the holder the name while its proof was being looked up must not be undone, and neither must a holder that restored the same TXT record and verified again
+ * in between: that keeps the status, the name it was verified through and the value, and moves only the revision. Throws HolderChanged when it changed.
  */
 async function demoteHolder(
   client: Pick<PrismaClient, "domainClaim">,
-  holder: { id: string; verifiedVia: string | null; verifiedValue: string | null }
+  holder: { id: string; verifiedVia: string | null; verifiedValue: string | null; updatedAt: Date }
 ): Promise<void> {
   const demoted = await client.domainClaim.updateMany({
-    where: { id: holder.id, status: "verified", verifiedVia: holder.verifiedVia, verifiedValue: holder.verifiedValue },
+    where: {
+      id: holder.id,
+      status: "verified",
+      verifiedVia: holder.verifiedVia,
+      verifiedValue: holder.verifiedValue,
+      updatedAt: holder.updatedAt,
+    },
     data: { status: "pending", verifiedAt: null, verifiedVia: null, verifiedValue: null, lastError: LAPSED },
   });
   if (demoted.count !== 1) {
@@ -471,7 +478,7 @@ async function demoteHolder(
 /** What a save needs to take a name over: the holder as it was checked, and the proof this workspace has just shown in DNS. */
 export type TakeoverPlan = {
   domain: string;
-  holder: { id: string; verifiedVia: string | null; verifiedValue: string | null };
+  holder: { id: string; verifiedVia: string | null; verifiedValue: string | null; updatedAt: Date };
   proof: { via: string; value: string };
 };
 
@@ -505,7 +512,12 @@ export async function planTakeover(
   }
   return {
     domain,
-    holder: { id: holder.id, verifiedVia: holder.verifiedVia, verifiedValue: holder.verifiedValue },
+    holder: {
+      id: holder.id,
+      verifiedVia: holder.verifiedVia,
+      verifiedValue: holder.verifiedValue,
+      updatedAt: holder.updatedAt,
+    },
     proof: { via: check.via, value: check.value },
   };
 }

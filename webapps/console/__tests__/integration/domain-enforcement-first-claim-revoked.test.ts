@@ -139,7 +139,7 @@ describe("the first claim that is ever served", () => {
     await prisma().$transaction(tx =>
       applyTakeover(tx, taker.workspace.id, {
         domain: n,
-        holder: { id: claim.id, verifiedVia: n, verifiedValue: "old-proof" },
+        holder: { id: claim.id, verifiedVia: n, verifiedValue: "old-proof", updatedAt: claim.updatedAt },
         proof: { via: n, value: "new-proof" },
       })
     );
