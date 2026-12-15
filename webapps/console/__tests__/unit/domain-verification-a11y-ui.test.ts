@@ -160,6 +160,21 @@ describe("adding a name that another workspace has verified, under enforce", () 
     expect(text).not.toMatch(/when you save/i);
   });
 
+  // In Workspace Domains Add saves at once, and the server refuses a takeover while the other workspace's proof is in DNS or the new record has not spread.
+  // The save runs in the callback of the dialog, outside the Add handler's catch: a rejection there left the dialog open and said nothing (review of 15 Dec 2026).
+  it("shows the error when the save that the dialog's Add makes is refused, and does not leave a rejection behind", async () => {
+    state.response = { ok: false, reason: "used_by_other_workspace", transferable: true, verification };
+    const refusal = new Error("Domain taken.example.com is already in use by other workspace");
+    state.onChange.mockRejectedValueOnce(refusal);
+    await addName("taken.example.com", "workspace");
+    await waitFor(() => expect(state.confirm).toHaveBeenCalledTimes(1));
+    const dialog = state.confirm.mock.calls[0][0];
+    await expect(dialog.onOk()).resolves.toBeUndefined();
+    expect(state.feedbackError).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(state.feedbackError.mock.calls[0])).toContain("taken.example.com");
+    expect(state.feedbackError.mock.calls[0][1]).toMatchObject({ error: refusal });
+  });
+
   it("for a claim that cannot be taken over (a grandfathered one): shows the usual error, no dialog", async () => {
     state.response = { ok: false, reason: "used_by_other_workspace", transferable: false, verification };
     await addName("taken.example.com");

@@ -476,8 +476,14 @@ export const DomainsEditor: React.FC<
         </div>
       ),
       onOk: async () => {
-        await onChange([...(domains ?? []), name]);
-        setAddValue(undefined);
+        // This runs outside the Add handler's catch, and the dialog swallows a rejection without saying anything: in Workspace Domains Add saves at once, and the server
+        // refuses a takeover while the other workspace's proof is still in DNS or the new record has not spread. The user is told why the name was not added.
+        try {
+          await onChange([...(domains ?? []), name]);
+          setAddValue(undefined);
+        } catch (e) {
+          feedbackError(`Can't add domain ${name}`, { error: e });
+        }
       },
     });
   };
