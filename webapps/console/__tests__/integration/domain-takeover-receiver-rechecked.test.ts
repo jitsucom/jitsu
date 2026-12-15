@@ -90,6 +90,33 @@ describe("a takeover through the verify route (takeover: true)", () => {
     expect((await claimOf(taker.id, n))?.status ?? "none").not.toBe("verified");
   });
 
+  // The check that the name is still saved is a read, and a delete of the last stream that lists it can commit between that read and the demotion of the
+  // holder (review of 15 Dec 2026). A second connection holds an uncommitted delete while the verification runs; it commits a little later.
+  it("a stream that is being deleted at the same time cannot be the last reference of a name that was taken from the holder", async () => {
+    const { n, holder, taker, takerDns } = await holderAndTaker("racing");
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => (release = resolve));
+    let deleted!: () => void;
+    const deletedInTransaction = new Promise<void>(resolve => (deleted = resolve));
+    const deleter = prisma().$transaction(async tx => {
+      await tx.configurationObject.updateMany({
+        where: { workspaceId: taker.id, type: "stream" },
+        data: { deleted: true },
+      });
+      deleted();
+      await gate; // not committed yet: the verification cannot see the delete
+    });
+    await deletedInTransaction;
+    const verifying = verifyClaim(prisma(), taker.id, n, { resolver: takerDns, keys: [KEY], takeover: true });
+    await new Promise(resolve => setTimeout(resolve, 600));
+    release();
+    await deleter;
+    const result = await verifying;
+    expect(result.outcome).toBe("held_by_other_workspace");
+    expect((await claimOf(holder.id, n))?.status, "the holder keeps the name").toBe("verified");
+    expect((await claimOf(taker.id, n))?.status ?? "none").not.toBe("verified");
+  });
+
   it("a name that is only in an open form (takeover: false) never takes a name over, as before", async () => {
     const { n, holder, taker, takerDns } = await holderAndTaker("openform");
     const result = await verifyClaim(prisma(), taker.id, n, { resolver: takerDns, keys: [KEY], takeover: false });

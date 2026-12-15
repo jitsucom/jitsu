@@ -591,22 +591,48 @@ export async function applyTakeover(
 }
 
 /** True when a live stream or domain object of this workspace already lists the name: it is saved, not only in an open form. */
-export async function isSavedName(
-  client: Pick<PrismaClient, "configurationObject">,
-  workspaceId: string,
-  name: string
-): Promise<boolean> {
+type ObjectRow = { type: string; config: unknown };
+
+/** Does one of these stream or domain objects list the name? Compared in code, on both sides, in the canonical spelling. */
+function listsName(objects: ObjectRow[], name: string): boolean {
   const n = normalizeName(name);
-  // compared in code, on both sides: older consoles stored a name in the spelling it was typed in, and a JSON filter compares text as it is
-  const objects = await client.configurationObject.findMany({
-    where: { workspaceId, deleted: false, type: { in: ["stream", "domain"] } },
-    select: { type: true, config: true },
-  });
   return objects.some(o => {
     const c = (o.config ?? {}) as { domains?: unknown; name?: unknown };
     const names = o.type === "stream" ? (Array.isArray(c.domains) ? c.domains : []) : [c.name];
     return names.some(x => typeof x === "string" && normalizeName(x) === n);
   });
+}
+
+export async function isSavedName(
+  client: Pick<PrismaClient, "configurationObject">,
+  workspaceId: string,
+  name: string
+): Promise<boolean> {
+  // compared in code, on both sides: older consoles stored a name in the spelling it was typed in, and a JSON filter compares text as it is
+  const objects = await client.configurationObject.findMany({
+    where: { workspaceId, deleted: false, type: { in: ["stream", "domain"] } },
+    select: { type: true, config: true },
+  });
+  return listsName(objects, name);
+}
+
+/**
+ * isSavedName, reading the objects with a row lock (FOR SHARE) that is kept until the transaction ends. A plain read does not stop an editor from deleting the last
+ * stream that lists the name between this check and the commit of the takeover, and the holder would have lost a name that nothing serves any more. With the lock a
+ * delete or an edit of those rows waits for the transaction, and one that committed before is seen here (the row is read again after the wait).
+ */
+async function lockSavedName(
+  client: Pick<PrismaClient, "$queryRaw">,
+  workspaceId: string,
+  name: string
+): Promise<boolean> {
+  const objects = await client.$queryRaw<ObjectRow[]>`
+    select type, config
+    from newjitsu."ConfigurationObject"
+    where "workspaceId" = ${workspaceId} and deleted = false and type in ('stream', 'domain')
+    for share
+  `;
+  return listsName(objects, name);
 }
 
 /**
@@ -667,14 +693,16 @@ export async function verifyClaim(
     lastError: null,
   };
   const record = async (
-    client: Pick<PrismaClient, "domainClaim" | "globalProps" | "workspace" | "configurationObject">
+    client: Pick<PrismaClient, "domainClaim" | "globalProps" | "workspace" | "$queryRaw" | "$executeRaw">
   ) => {
     if (lapsed) {
+      // The lock a save takes first (see writeClaimingDomains), so that both take their locks in one order: this one, then the rows of the objects, then the claims.
+      await client.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('domain-claim', 0))`;
       // The receiving side is looked at again here, in the transaction that demotes the holder: the route checked that the name is saved before two DNS lookups, and an
       // edit or a deletion during them, or a workspace that is deleted, must not take the name from a live holder.
       if (
         !(await workspaceIsLive(client, workspaceId)) ||
-        (opts.takeover === true && !(await isSavedName(client, workspaceId, domain)))
+        (opts.takeover === true && !(await lockSavedName(client, workspaceId, domain)))
       ) {
         throw new HolderChanged();
       }

@@ -514,7 +514,9 @@ export type NotificationChannel = z.infer<typeof NotificationChannel>;
 export type InputFilter<T = any> = (
   val: T,
   context: "create" | "update",
-  workspace: z.infer<typeof WorkspaceDbModel>
+  workspace: z.infer<typeof WorkspaceDbModel>,
+  // an update: the object as it is stored, before the patch
+  existing?: any
 ) => Promise<T>;
 export type OutputFilter<T = any> = (original: T) => T;
 

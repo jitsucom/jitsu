@@ -256,15 +256,26 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       return merged;
     },
 
-    inputFilter: async (obj, _, workspace) => {
+    inputFilter: async (obj, _, workspace, existing) => {
       const workspaceId = workspace.id;
+      // Under enforce a name that is already on the stored stream is not claimed again, as in writeClaimingDomains: after a takeover (and an administrator's grant to the
+      // new holder) the former holder's stream still lists the name, and an edit that does not touch it must save. Only the names the edit attaches are checked.
+      const already = new Set<string>(
+        verificationEnforced() && Array.isArray(existing?.domains)
+          ? existing.domains
+              .filter((d: unknown): d is string => typeof d === "string")
+              .map((d: string) => d.trim().toLowerCase())
+          : []
+      );
       outer: for (const domain of obj.domains || []) {
         const domainToCheck = domain.trim().toLowerCase();
         if (!checkDomain(domainToCheck)) {
           log.atWarn().log(`Domain '${domainToCheck}' is not a valid domain name`);
           throw new ApiError(`Domain ${domainToCheck} is not a valid domain name`);
         }
-        const domainAvailability = await isDomainAvailableForSave(domainToCheck, workspace);
+        const domainAvailability = already.has(domainToCheck)
+          ? { available: true as const }
+          : await isDomainAvailableForSave(domainToCheck, workspace);
         if (!domainAvailability.available) {
           log
             .atWarn()
@@ -413,7 +424,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
   },
   domain: {
     schema: WorkspaceDomain,
-    inputFilter: async (obj, _, workspace) => {
+    inputFilter: async (obj, _, workspace, existing) => {
       const domainToCheck = obj.name.trim().toLowerCase();
       if (!checkDomain(domainToCheck)) {
         log.atWarn().log(`Domain '${domainToCheck}' is not a valid domain name`);
@@ -421,7 +432,14 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       }
       // Same rule as for stream domains: export merges domain objects into every stream,
       // so a name claimed by another workspace would route that workspace's events here
-      const domainAvailability = await isDomainAvailableForSave(domainToCheck, workspace);
+      // Under enforce the name the stored object already has is not claimed again (see the stream filter and writeClaimingDomains).
+      const unchanged =
+        verificationEnforced() &&
+        typeof existing?.name === "string" &&
+        existing.name.trim().toLowerCase() === domainToCheck;
+      const domainAvailability = unchanged
+        ? { available: true as const }
+        : await isDomainAvailableForSave(domainToCheck, workspace);
       if (!domainAvailability.available) {
         log
           .atWarn()

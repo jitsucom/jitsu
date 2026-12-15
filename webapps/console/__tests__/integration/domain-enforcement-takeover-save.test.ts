@@ -529,6 +529,57 @@ describe("editing a stream whose name was taken over by another workspace (enfor
     expect(stored.domains, "the name is still listed, and still withheld").toEqual([n]);
   });
 
+  // The input filter of the stream checks every name of the merged stream before writeClaimingDomains can skip the unchanged ones. After an administrator's grant the
+  // new holder's claim is grandfathered, which the filter refuses outright (review of 15 Dec 2026).
+  it("saves an edit that does not touch the name after the new holder received an administrator's grant", async () => {
+    const { a, b, stream, n } = await takenOverStream();
+    await prisma().domainClaim.update({
+      where: { workspaceId_domain: { workspaceId: b.workspace.id, domain: n } },
+      data: { status: "grandfathered" },
+    });
+    await expect(
+      svc().update(a.user, a.workspace.id, "stream", stream.id, { name: "renamed" })
+    ).resolves.toBeUndefined();
+    expect(((await prisma().configurationObject.findUnique({ where: { id: stream.id } }))?.config as any).name).toBe(
+      "renamed"
+    );
+  });
+
+  // the same rule for a workspace domain object: its name is what it claims
+  it("saves a workspace domain whose name did not change after the new holder received an administrator's grant", async () => {
+    enforce();
+    await oneOwnerIndex();
+    const n = `wsd-${id()}.example.com`;
+    const a = await holderOf(n);
+    const object = await svc().create(a.user, a.workspace.id, "domain", { name: n }, { generateId: true });
+    const b = await seedWorkspace();
+    dns.records.set(host(n), [[challengeValue(KEY, b.workspace.id, n)]]);
+    await save(b, n);
+    await prisma().domainClaim.update({
+      where: { workspaceId_domain: { workspaceId: b.workspace.id, domain: n } },
+      data: { status: "grandfathered" },
+    });
+    await expect(svc().update(a.user, a.workspace.id, "domain", object.id, { name: n })).resolves.toBeUndefined();
+    const other = `wsd-other-${id()}.example.com`;
+    await holderOf(other, "grandfathered");
+    await expect(svc().update(a.user, a.workspace.id, "domain", object.id, { name: other })).rejects.toThrow(
+      /already in use/
+    );
+  });
+
+  it("still refuses a name that the edit attaches when its holder is grandfathered", async () => {
+    const { a, stream, n } = await takenOverStream();
+    const other = `granted-${id()}.example.com`;
+    const holder = await holderOf(other, "grandfathered");
+    expect(holder.workspace.id).toBeTruthy();
+    await expect(svc().update(a.user, a.workspace.id, "stream", stream.id, { domains: [n, other] })).rejects.toThrow(
+      /already in use/
+    );
+    expect(
+      ((await prisma().configurationObject.findUnique({ where: { id: stream.id } }))?.config as any).domains
+    ).toEqual([n]);
+  });
+
   it("still refuses a name that the edit attaches and another workspace holds", async () => {
     const { a, b, stream, n } = await takenOverStream();
     const other = `attached-${id()}.example.com`;

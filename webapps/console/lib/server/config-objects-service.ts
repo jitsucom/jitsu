@@ -477,7 +477,7 @@ export class ConfigObjectsService {
     // the caller may have it. Only a domain that is not already on the object
     // is refused.
     await assertCustomDomainsAllowed(user, workspace, type, parsed, prevVersion, opts.req);
-    const filtered = await configObjectType.inputFilter(parsed, "update", workspace);
+    const filtered = await configObjectType.inputFilter(parsed, "update", workspace, prevVersion);
     const inspectedWarehouse =
       type === "model" ? await validateModelForSave(this.prisma, workspaceId, filtered) : undefined;
     delete filtered.id;
