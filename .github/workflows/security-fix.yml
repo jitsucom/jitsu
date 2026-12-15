@@ -242,9 +242,12 @@ jobs:
              stack BEFORE creating the PR. Do NOT push incremental commits per
              alert — one branch, one commit per stack, one PR per stack.
           7. After applying fixes, verify nothing regressed before opening the PR:
-             - npm: verify the regenerated lock with `pnpm install --frozen-lockfile --ignore-scripts`.
-               Run `pnpm codegen` then `pnpm typecheck` for changed workspace
-               dependencies. Check affected runtime paths and peer dependencies.
+             - For pnpm workspace changes, run `bash scripts/verify-security-npm.sh`
+               from the repo root. It verifies the frozen lockfile, generates
+               schemas and type-checks the workspace in a disposable container.
+               Never run dependency code, generators or tests on the credentialed
+               runner. Do not pass credentials, mount the checkout or retry
+               outside the container. Report a blocked check if isolation fails.
              - Go: after work sync, build every changed workspace member with
                `go -C bulker/ACTUAL_MODULE build -mod=readonly ./...`. Check the
                isolated builds described below when those modules change.
@@ -325,7 +328,7 @@ jobs:
             it — only ever UP. If the declared/resolved version is already >=
             FIXED_VER, leave it untouched (already satisfied).
           - After any change to a pnpm workspace manifest or pnpm-workspace.yaml,
-            run `pnpm install --no-frozen-lockfile --ignore-scripts`
+            run `pnpm install --lockfile-only --no-frozen-lockfile --ignore-scripts`
             at the repo root. Omitting --no-frozen-lockfile breaks in CI because pnpm
             defaults to --frozen-lockfile when CI=true and refuses to update
             pnpm-lock.yaml when overrides / catalog / workspace config has changed.
