@@ -118,7 +118,7 @@ func buildPodTemplate(t *testing.T, isolateList string, id string) corev1.PodTem
 		isolateUdfsWorkspaceIDs: parseIDSet(isolateList),
 	}
 	data := dedicated(id)
-	data.OperatorConfigHash = o.operatorConfigHashFor(id, "basehash")
+	data.OperatorConfigHash = o.desiredOperatorConfigHash(data, "basehash")
 	return o.buildDeploymentFromData(data).Spec.Template
 }
 
@@ -142,14 +142,52 @@ func TestListChangeRestartsOnlyTheListedDeployment(t *testing.T) {
 // config changed"). The env var alone would never be applied: the listed deployment needs its own hash.
 func TestListedDeploymentGetsItsOwnHash(t *testing.T) {
 	o := &Operator{isolateUdfsWorkspaceIDs: parseIDSet("ws1")}
-	if o.operatorConfigHashFor("ws1", "base") == "base" {
+	if o.desiredOperatorConfigHash(dedicated("ws1"), "base") == "base" {
 		t.Fatal("a listed deployment must carry a different hash, or the operator will not update it")
 	}
-	if got := o.operatorConfigHashFor("ws2", "base"); got != "base" {
+	if got := o.desiredOperatorConfigHash(dedicated("ws2"), "base"); got != "base" {
 		t.Fatalf("an unlisted deployment must keep the base hash, got %q", got)
 	}
 	o.isolateUdfsWorkspaceIDs = parseIDSet("")
-	if got := o.operatorConfigHashFor("ws1", "base"); got != "base" {
+	if got := o.desiredOperatorConfigHash(dedicated("ws1"), "base"); got != "base" {
 		t.Fatalf("after ws1 leaves the list its hash must return to the base, got %q", got)
+	}
+}
+
+// A free shard is shared by every workspace on it, and the UDFs of the free class already run in workers. Its deployment ID is on the status endpoint, so it can be
+// copied into the list by mistake: that must change nothing (review of 15 Dec 2026). Two tests, so that each effect fails on its own.
+func listedFreeShard() *DeploymentData {
+	return &DeploymentData{DeploymentID: "free-0-1", FunctionsClass: FunctionsClassFree, WorkspaceIDs: []string{"ws1", "ws2"}}
+}
+
+func TestAListedFreeShardGetsNoIsolationVariable(t *testing.T) {
+	if v, ok := isolateUdfsEnv(t, "free-0-1", listedFreeShard()); ok {
+		t.Fatalf("a free shard must not get FUNCTIONS_ISOLATE_UDFS even when its ID is listed, got %q", v)
+	}
+}
+
+// The hash is what makes the reconcile loop update a deployment: a changed hash restarts the pods of every workspace on the shard.
+func TestAListedFreeShardKeepsTheBaseHash(t *testing.T) {
+	o := &Operator{isolateUdfsWorkspaceIDs: parseIDSet("free-0-1")}
+	if got := o.desiredOperatorConfigHash(listedFreeShard(), "base"); got != "base" {
+		t.Fatalf("a listed free shard must keep the base hash, or the pods of every workspace on it restart; got %q", got)
+	}
+}
+
+// The same list still isolates a dedicated or premium deployment, whose ID is the workspace ID, and the hash that the reconcile loop uses carries the suffix for them.
+func TestTheListStillIsolatesPaidDeploymentsThroughTheDesiredHash(t *testing.T) {
+	o := &Operator{isolateUdfsWorkspaceIDs: parseIDSet("ws1,ws2")}
+	for _, class := range []string{FunctionsClassDedicated, FunctionsClassPremium} {
+		data := &DeploymentData{DeploymentID: "ws1", FunctionsClass: class, WorkspaceIDs: []string{"ws1"}}
+		if got := o.desiredOperatorConfigHash(data, "base"); got == "base" {
+			t.Fatalf("a listed %s deployment must carry its own hash, got %q", class, got)
+		}
+		if v, ok := isolateUdfsEnv(t, "ws1", data); !ok || v != "true" {
+			t.Fatalf("a listed %s deployment must get FUNCTIONS_ISOLATE_UDFS=true, got %q (set=%v)", class, v, ok)
+		}
+	}
+	other := &DeploymentData{DeploymentID: "ws3", FunctionsClass: FunctionsClassDedicated, WorkspaceIDs: []string{"ws3"}}
+	if got := o.desiredOperatorConfigHash(other, "base"); got != "base" {
+		t.Fatalf("an unlisted deployment keeps the base hash, got %q", got)
 	}
 }

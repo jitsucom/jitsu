@@ -129,7 +129,7 @@ func (c *Config) CalculateOperatorConfigHash() string {
 	h.Write([]byte(fmt.Sprintf("%d", c.MongoDBMaxPoolSizePremium)))
 	h.Write([]byte(c.FastStoreWorkspaceIDs))
 	// IsolateUdfsWorkspaceIDs is deliberately not part of this hash. The hash goes into every pod template, so a change
-	// here restarts every function server. The list is applied per deployment instead (see operatorConfigHashFor).
+	// here restarts every function server. The list is applied per deployment instead (see desiredOperatorConfigHash).
 
 	// Profile builder timeouts
 	h.Write([]byte(fmt.Sprintf("%d", c.PBMongoDBTimeoutMs)))
