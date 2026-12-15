@@ -65,6 +65,36 @@ func TestPoolConfigErrorDoesNotRepeatTheConnectionString(t *testing.T) {
 			t.Errorf("the credential came back, or a TLS failure was called a parse failure: %v", err)
 		}
 	})
+	// An sslmode that is not one of the six is not a problem with a certificate: pgx reports it under the same "failed to configure TLS" as an unloadable
+	// certificate, with its own fixed reason, and the operator needs to be sent to the setting and not to the files (review of 15 Dec 2026). The value is not repeated.
+	t.Run("an sslmode that is not valid", func(t *testing.T) {
+		for name, setup := range map[string]func(t *testing.T) string{
+			"in the URL": func(t *testing.T) string {
+				return "postgres://user:POOL-MODE-SECRET@db.internal/jitsu?sslmode=BOGUS-MODE-VALUE"
+			},
+			"in the environment": func(t *testing.T) string {
+				t.Setenv("PGSSLMODE", "BOGUS-MODE-VALUE")
+				return "postgres://user:POOL-MODE-SECRET@db.internal/jitsu"
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				_, err := poolConfig(setup(t))
+				if err == nil {
+					t.Fatalf("expected the sslmode to be rejected")
+				}
+				for _, want := range []string{"sslmode", "db.internal", "verify-full"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("the error should say %q: %v", want, err)
+					}
+				}
+				for _, bad := range []string{"POOL-MODE-SECRET", "BOGUS-MODE-VALUE", "certificate files", "cannot parse the connection string"} {
+					if strings.Contains(err.Error(), bad) {
+						t.Errorf("the error should not contain %q: %v", bad, err)
+					}
+				}
+			})
+		}
+	})
 	// pgx quotes the value it rejected, so a value that spells the TLS failure must not be taken for one: the category is read from the reason pgx gives, which
 	// comes right after the connection string (review of 7 Dec 2026).
 	t.Run("a value that only looks like a TLS failure", func(t *testing.T) {

@@ -65,6 +65,18 @@ func isTLSConfigFailure(err error) bool {
 	return strings.HasSuffix(withoutCause, "`: failed to configure TLS")
 }
 
+// isInvalidSSLMode reports the one TLS configuration failure that is not about a certificate: an sslmode (from the connection string or PGSSLMODE) that is not one
+// of the six. pgx reports it under "failed to configure TLS", like an unloadable certificate, with a reason of its own that never contains the value it rejected.
+// The reason is compared whole, so a value that spells it somewhere else cannot pass for it; and if pgx words it differently one day the error falls back to the
+// certificate message, which a test of pgx's real answer (TestPoolConfigErrorDoesNotRepeatTheConnectionString) catches.
+func isInvalidSSLMode(err error) bool {
+	var parseErr *pgconn.ParseConfigError
+	if !errors.As(err, &parseErr) || parseErr.Unwrap() == nil {
+		return false
+	}
+	return isTLSConfigFailure(err) && parseErr.Unwrap().Error() == "sslmode is invalid"
+}
+
 func poolConfig(url string, opts ...PoolOption) (*pgxpool.Config, error) {
 	pgCfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
@@ -78,6 +90,10 @@ func poolConfig(url string, opts ...PoolOption) (*pgxpool.Config, error) {
 		}
 		// A certificate file that exists and does not load (invalid PEM, a key that does not match): pgx reports it as a TLS configuration failure, and the
 		// category is what the operator needs, to replace what is mounted. The text itself is not repeated.
+		// An sslmode that is not valid is also reported as a TLS failure, and sends the operator to the setting, not to the files; the value is not repeated.
+		if isInvalidSSLMode(err) {
+			return nil, fmt.Errorf("Unable to create postgres connection pool: the sslmode of the connection string %s is not valid (use disable, allow, prefer, require, verify-ca or verify-full)\n", utils.RedactedURL(url))
+		}
 		if isTLSConfigFailure(err) {
 			return nil, fmt.Errorf("Unable to create postgres connection pool: cannot configure TLS from the connection string %s (check the certificate files it names)\n", utils.RedactedURL(url))
 		}
