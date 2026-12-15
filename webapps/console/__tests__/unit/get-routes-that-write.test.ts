@@ -19,7 +19,8 @@ import { describe, expect, it } from "vitest";
 // A GET that writes only incidentally to its own read (a row created on a user's first visit) is
 // listed in INCIDENTAL_WRITES below, with the reason. An entry that stops being needed fails the test too, so the list cannot rot.
 
-const WRITE_CALL = /\.(create|createMany|update|updateMany|upsert|delete|deleteMany)$/;
+const WRITE_CALL =
+  /\.(create|createMany|createManyAndReturn|update|updateMany|updateManyAndReturn|upsert|delete|deleteMany)$/;
 // `$executeRaw` runs a statement for its effect. `$queryRaw` returns rows, which is a read unless the SQL itself writes.
 const EXECUTE_RAW = /\.\$executeRaw(Unsafe)?$/;
 const QUERY_RAW = /\.\$queryRaw(Unsafe)?$/;
@@ -27,6 +28,16 @@ const QUERY_RAW = /\.\$queryRaw(Unsafe)?$/;
 const SQL_FRAGMENT = /(^|\.)sql$/;
 const PRISMA_RAW = /(^|\.)Prisma\.raw$/;
 const WRITING_SQL = /\b(insert|update|delete|merge|truncate|alter|create|drop)\b/i;
+
+/**
+ * True when the SQL writes. A keyword inside a string literal is text (`SELECT 'update'` is a read), so the literals are blanked first, but only when pairing
+ * quotes cannot go wrong: a backslash (an E'' string), dollar quoting or a comment (which can hold an apostrophe) makes a quote count unreliable, and then
+ * nothing is blanked and the keyword is judged as before. An unpaired quote is left in place for the same reason.
+ */
+function writingSql(sql: string): boolean {
+  const pairable = !/\\|\$\w*\$|--|\/\*/.test(sql);
+  return WRITING_SQL.test(pairable ? sql.replace(/'(?:[^']|'')*'/g, "''") : sql);
+}
 
 export type GetSpec = { style: "Api" | "createRoute"; flagged: boolean; writes: string[] };
 
@@ -80,12 +91,12 @@ function writesIn(node: ts.Node, sf: ts.SourceFile): string[] {
         (call && WRITE_CALL.test(callee)) ||
         EXECUTE_RAW.test(callee) ||
         // a raw query is a read unless its SQL writes; SQL that cannot be read cannot be told from a write
-        (QUERY_RAW.test(callee) && (sql === undefined || WRITING_SQL.test(sql))) ||
+        (QUERY_RAW.test(callee) && (sql === undefined || writingSql(sql))) ||
         // a composed fragment, passed to a raw query: judged on its own text
-        (tagged && SQL_FRAGMENT.test(callee) && WRITING_SQL.test(sql ?? "")) ||
+        (tagged && SQL_FRAGMENT.test(callee) && writingSql(sql ?? "")) ||
         // Prisma.raw(...) inserts its argument as SQL; judged only when the argument is a literal, since it is a piece of a query
         // whose own text is read (an ORDER BY direction passed as a variable is common and harmless)
-        (call && PRISMA_RAW.test(callee) && WRITING_SQL.test(sqlTextOf(n.arguments[0], sf) ?? ""));
+        (call && PRISMA_RAW.test(callee) && writingSql(sqlTextOf(n.arguments[0], sf) ?? ""));
       if (writes) {
         found.push(callee.slice(-60));
       }
@@ -139,10 +150,7 @@ export function getSpecsOf(source: string, fileName: string): GetSpec[] {
 const violationsOf = (specs: GetSpec[]) => specs.filter(s => !s.flagged && s.writes.length > 0);
 
 // Paths are relative to webapps/console. Each entry says why the write is part of reading, not an action of its own.
-const INCIDENTAL_WRITES: Record<string, string> = {
-  "pages/api/init-user.ts":
-    "creates the user's profile row on their first visit; repeating it does nothing, and the response is the caller's own data",
-};
+const INCIDENTAL_WRITES: Record<string, string> = {};
 
 const consoleDir = path.resolve(__dirname, "../..");
 const apiDir = path.join(consoleDir, "pages/api");
@@ -161,6 +169,40 @@ describe("the analysis of a route file", () => {
     const builderStyle = `export default createRoute().GET({ auth: true }).handler(async () => { await db.prisma().thing.upsert({}); }).toNextApiHandler();`;
     expect(violationsOf(getSpecsOf(apiStyle, "a.ts")).map(s => s.style)).toEqual(["Api"]);
     expect(violationsOf(getSpecsOf(builderStyle, "b.ts")).map(s => s.style)).toEqual(["createRoute"]);
+  });
+
+  // Prisma's bulk writes that return rows are writes too, and the console already uses one (review of 15 Dec 2026)
+  it("reports the bulk writes that return rows", () => {
+    for (const method of ["updateManyAndReturn", "createManyAndReturn"]) {
+      const src = `export default createRoute().GET({ auth: true }).handler(async () => { await db.prisma().thing.${method}({}); }).toNextApiHandler();`;
+      expect(violationsOf(getSpecsOf(src, "d.ts")), method).toHaveLength(1);
+    }
+  });
+
+  // A keyword inside a SQL string literal is text, not a command: `SELECT 'update'` is a read. The scanner pairs quotes only when that cannot go wrong; where
+  // it could (a backslash or an E'' string, dollar quoting, a comment, which can hold an apostrophe), it reads nothing as a literal and flags as before.
+  it("reads a keyword inside a SQL string literal as text, and still reports a write beside it", () => {
+    const route = (body: string) =>
+      `export default createRoute().GET({ auth: true }).handler(async () => { ${body} }).toNextApiHandler();`;
+    const reads = [
+      `await db.prisma().$queryRawUnsafe("SELECT 'update' AS event_type");`,
+      `await db.prisma().$queryRawUnsafe("SELECT 'it''s a delete' AS t");`,
+      "await db.prisma().$queryRaw`select 'drop' as a`;",
+    ];
+    for (const body of reads) {
+      expect(violationsOf(getSpecsOf(route(body), "e.ts")), body).toHaveLength(0);
+    }
+    const writes = [
+      `await db.prisma().$queryRawUnsafe("SELECT 'a'; delete from t");`,
+      `await db.prisma().$queryRawUnsafe("SELECT 'a' AS x; update t set a = 'b'");`,
+      String.raw`await db.prisma().$queryRawUnsafe("select E'\\'' ; delete from t; --'");`,
+      `await db.prisma().$queryRawUnsafe("select $$x$$; delete from t");`,
+      String.raw`await db.prisma().$queryRawUnsafe("select 1 -- it's here\n; select 'x'; delete from t -- end's");`,
+      `await db.prisma().$queryRawUnsafe("select 'unterminated update");`,
+    ];
+    for (const body of writes) {
+      expect(violationsOf(getSpecsOf(route(body), "f.ts")), body).toHaveLength(1);
+    }
   });
 
   it("reports a raw write too", () => {
