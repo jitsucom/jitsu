@@ -261,6 +261,10 @@ const failures = new Map<string, string>([
     "Google replacement cutoff unavailable; no audience changes submitted",
     "Jitsu could not verify Google's clock and audience identity before replacement. No audience changes were submitted by this attempt. Ask your Jitsu administrator to check Google API access and connectivity, then retry.",
   ],
+  [
+    "Warehouse host is not a public address",
+    "Jitsu did not connect to the warehouse because its host is not a public address. Use a publicly reachable host, or ask your Jitsu administrator to allow this one.",
+  ],
   ...[
     "Google replacement cutoff is missing or bound to another run; do not reset or replay",
     "Google replacement cleanup receipt unavailable; manual reconciliation required, no automatic replay",
@@ -276,8 +280,16 @@ const failures = new Map<string, string>([
   ),
 ]);
 
+/** Reason recorded when the FETCH_FORBID_LOCAL guard refuses the warehouse host; a fixed text, safe to keep. */
+export const WAREHOUSE_HOST_REFUSED = "Warehouse host is not a public address";
+
 export function reverseEtlFailure(error: unknown): { reason: string; message: string } | undefined {
   if (!(error instanceof Error)) return;
+  // The refusal is told by its code (on the error or on its cause), as isBlockedAddressError in core-functions-lib
+  // does: the driver's own message is not ours to match, and may wrap it.
+  if (((error as any).cause?.code ?? (error as any).code) === "EBLOCKED") {
+    return { reason: WAREHOUSE_HOST_REFUSED, message: failures.get(WAREHOUSE_HOST_REFUSED)! };
+  }
   const message = failures.get(error.message);
   if (message) return { reason: error.message, message };
 }
