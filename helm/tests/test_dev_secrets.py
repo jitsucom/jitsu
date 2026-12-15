@@ -263,6 +263,40 @@ class EnsureSecretsTest(unittest.TestCase):
         self.run_secrets()
         self.assertNotIn("[WARN]", self.output)
 
+    # Rotor drops the blank entries of a list with JavaScript's trim(), which also removes a byte-order mark and the Unicode spaces; the shell's [:space:] does not
+    # remove the mark, and the other spaces depend on its locale. A list that Rotor reads as empty but the script reads as populated is not seeded, and rotor and
+    # profiles then refuse to start (review of 15 Dec 2026). Only the decision "does this list hold a token" follows Rotor; what is written is not changed.
+    def test_a_rotor_list_that_rotor_reads_as_empty_is_seeded_as_missing(self):
+        blanks = {
+            "a byte-order mark": "\ufeff",
+            "a no-break space": "\u00a0",
+            "marks and spaces between commas": "\ufeff,\u00a0, \u2003,\u3000",
+            "a line separator": "\u2028",
+        }
+        for list_key in ("ROTOR_AUTH_TOKENS", "ROTOR_RAW_AUTH_TOKENS"):
+            for name, blank in blanks.items():
+                with self.subTest(list=list_key, blank=name):
+                    self.secret_file("RAW_AUTH_TOKENS", "existing-token")
+                    for other in ("ROTOR_AUTH_TOKENS", "ROTOR_RAW_AUTH_TOKENS"):
+                        self.secret_file(other, "")
+                    self.secret_file(list_key, blank)
+                    self.secret_file("ROTOR_AUTH_KEY", "stale-key")
+                    self.run_secrets()
+                    self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "existing-token")
+                    self.assertEqual(self.value("ROTOR_AUTH_KEY"), "existing-token")
+
+    def test_a_rotor_list_with_a_real_token_behind_a_byte_order_mark_is_kept_as_it_is(self):
+        for list_key in ("ROTOR_AUTH_TOKENS", "ROTOR_RAW_AUTH_TOKENS"):
+            with self.subTest(list=list_key):
+                self.secret_file("RAW_AUTH_TOKENS", "existing-token")
+                for other in ("ROTOR_AUTH_TOKENS", "ROTOR_RAW_AUTH_TOKENS"):
+                    self.secret_file(other, "")
+                self.secret_file(list_key, "\ufeffown-token")
+                self.secret_file("ROTOR_AUTH_KEY", "own-key")
+                self.run_secrets()
+                self.assertEqual(self.value(list_key), "\ufeffown-token")
+                self.assertEqual(self.value("ROTOR_AUTH_KEY"), "own-key")
+
     def test_a_key_that_is_simply_absent_is_still_seeded(self):
         self.secret_file("RAW_AUTH_TOKENS", "existing-token")
         self.run_secrets()

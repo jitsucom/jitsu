@@ -599,6 +599,24 @@ first_token() {
     printf '%s' "${cleaned%%,*}"
 }
 
+# Whether a list of rotor tokens holds a token, by the rule rotor applies: it drops the entries that JavaScript's trim() leaves empty, and trim() also removes the
+# byte-order mark and the Unicode spaces. The shell's [:space:] does not remove the mark, and decides the other spaces by the locale of whoever runs the script, so a
+# list that rotor reads as empty could count as populated here and skip the seeding; rotor and profiles then refuse to start. The marks are removed byte by byte,
+# so the answer does not depend on the locale. Only this decision follows rotor: what is written to the secret is still the output of clean_tokens.
+has_rotor_token() {
+    local value="$1" mark
+    local marks=(
+        $'\xef\xbb\xbf' $'\xc2\xa0' $'\xe1\x9a\x80'
+        $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' $'\xe2\x80\x83' $'\xe2\x80\x84' $'\xe2\x80\x85'
+        $'\xe2\x80\x86' $'\xe2\x80\x87' $'\xe2\x80\x88' $'\xe2\x80\x89' $'\xe2\x80\x8a'
+        $'\xe2\x80\xa8' $'\xe2\x80\xa9' $'\xe2\x80\xaf' $'\xe2\x81\x9f' $'\xe3\x80\x80'
+    )
+    for mark in "${marks[@]}"; do
+        value=${value//"$mark"/}
+    done
+    [ -n "$(first_token "$value")" ]
+}
+
 ensure_secrets() {
     local auth_token="" rotor_tokens="" rotor_hashed="" rotor_key="" current_client="" existing=""
     # ONE lookup decides between patching what is there and creating it. --ignore-not-found makes only a confirmed absence an empty answer; a lookup that
@@ -637,7 +655,7 @@ ensure_secrets() {
         log_warn "The first token of RAW_AUTH_TOKENS is not the one the clients send now (BULKER_AUTH_KEY): the console, rotor and the other clients will send the new first token. Bulker and syncctl read RAW_AUTH_TOKENS only when they start, so make sure they accept it before the upgrade. To rotate: add the new token after the old one, restart bulker and syncctl, then move it to the front."
     fi
 
-    if [ -z "$(first_token "$rotor_tokens")" ] && [ -z "$(first_token "$rotor_hashed")" ]; then
+    if ! has_rotor_token "$rotor_tokens" && ! has_rotor_token "$rotor_hashed"; then
         # no list of any kind: seed the raw one from the shared token
         rotor_tokens="$client_token"
         # The client key must match the token seeded here, whatever it was before.
