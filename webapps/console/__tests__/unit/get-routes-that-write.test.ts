@@ -30,13 +30,18 @@ const PRISMA_RAW = /(^|\.)Prisma\.raw$/;
 const WRITING_SQL = /\b(insert|update|delete|merge|truncate|alter|create|drop)\b/i;
 
 /**
- * True when the SQL writes. A keyword inside a string literal is text (`SELECT 'update'` is a read), so the literals are blanked first, but only when pairing
- * quotes cannot go wrong: a backslash (an E'' string), dollar quoting or a comment (which can hold an apostrophe) makes a quote count unreliable, and then
- * nothing is blanked and the keyword is judged as before. An unpaired quote is left in place for the same reason.
+ * True when the SQL writes. A keyword inside a string literal or a quoted identifier is text (`SELECT 'update'` and `SELECT "update"` are reads), so both are
+ * blanked first, but only when pairing quotes cannot go wrong: a backslash (an E'' string), dollar quoting, a comment (which can hold an apostrophe) or a backtick
+ * (MySQL quoting, which is not read) makes a quote count unreliable, and then nothing is blanked and the keyword is judged as before. An unpaired quote is left
+ * in place for the same reason.
  */
 function writingSql(sql: string): boolean {
-  const pairable = !/\\|\$\w*\$|--|\/\*/.test(sql);
-  return WRITING_SQL.test(pairable ? sql.replace(/'(?:[^']|'')*'/g, "''") : sql);
+  const pairable = !/\\|\$\w*\$|--|\/\*|`/.test(sql);
+  // One pass, left to right: a single-quoted literal or a double-quoted identifier, whichever starts first, takes its quotes with it. Two separate passes would
+  // let the apostrophes of a "team's rows" that is used twice pair up across the statement and blank the UPDATE between them. Neither can hold a command.
+  return WRITING_SQL.test(
+    pairable ? sql.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"/g, m => (m[0] === "'" ? "''" : '""')) : sql
+  );
 }
 
 export type GetSpec = { style: "Api" | "createRoute"; flagged: boolean; writes: string[] };
@@ -202,6 +207,37 @@ describe("the analysis of a route file", () => {
     ];
     for (const body of writes) {
       expect(violationsOf(getSpecsOf(route(body), "f.ts")), body).toHaveLength(1);
+    }
+  });
+
+  // Quotes pair in the order the text has them, and a double-quoted identifier can hold an apostrophe: a CTE named "team's rows" used twice made the apostrophes
+  // of the two names pair across the statement and blank the UPDATE between them (review of 15 Dec 2026). The SQL is built with JSON.stringify so the quotes in it
+  // reach the scanner exactly as written here.
+  it("pairs quotes in order, so a quoted identifier cannot hide the statement between two of its uses", () => {
+    const sqlRoute = (sql: string) =>
+      `export default createRoute().GET({ auth: true }).handler(async () => { await db.prisma().$queryRawUnsafe(${JSON.stringify(
+        sql
+      )}); }).toNextApiHandler();`;
+    const writes = [
+      `WITH "team's rows" AS (SELECT id FROM t) UPDATE items SET a = 1 WHERE team_id IN (SELECT id FROM "team's rows")`,
+      `SELECT "a'b" FROM t; delete from t; SELECT "c'd" FROM t`,
+      `select 'x'; update "t" set "a" = 1`,
+      `select "abc; delete from t`,
+      `select 'it''s' AS x, "a'b" FROM t; drop table t`,
+      // a backtick-quoted identifier (MySQL) can hold an apostrophe too, and its quoting is not read: nothing is blanked
+      "SELECT `a'b` FROM t; delete from t; SELECT `c'd` FROM t",
+    ];
+    for (const sql of writes) {
+      expect(violationsOf(getSpecsOf(sqlRoute(sql), "g.ts")), sql).toHaveLength(1);
+    }
+    const reads = [
+      `SELECT "update" FROM t`,
+      `SELECT 'say "hi' AS x, "drop" FROM t`,
+      `SELECT "it's" FROM t WHERE a = 'update'`,
+      `SELECT "a""b" FROM "delete" WHERE c = 'x''y'`,
+    ];
+    for (const sql of reads) {
+      expect(violationsOf(getSpecsOf(sqlRoute(sql), "h.ts")), sql).toHaveLength(0);
     }
   });
 
