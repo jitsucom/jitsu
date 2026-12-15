@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 // JITSU-302: a connection URL can carry a password (redis://:password@host, postgres://user:password@host/db) or a token in its query. RedactedURL is what a
@@ -92,9 +93,9 @@ func TestErrorWithoutURLDropsTheURLAndKeepsTheReason(t *testing.T) {
 	// A server that answers a TLS client in plaintext (a rediss:// URL for a port that speaks plain Redis) makes Go return a tls.RecordHeaderError. It is neither a
 	// net.Error nor a verification error, and it is what tells an operator to check the scheme or the port (review of 7 Dec 2026).
 	for name, err := range map[string]error{
-		"the handshake error":          tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"},
-		"wrapped in a dial error":      fmt.Errorf("dial: %w", tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}),
-		"as a pointer, in a url error": &url.Error{Op: "Get", URL: "https://:s3cr3t@host/", Err: tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}},
+		"the handshake error":          plaintextRecord(t),
+		"wrapped in a dial error":      fmt.Errorf("dial: %w", plaintextRecord(t)),
+		"as a pointer, in a url error": &url.Error{Op: "Get", URL: "https://:s3cr3t@host/", Err: plaintextRecord(t)},
 	} {
 		got := ErrorWithoutURL(err)
 		if got == nil || strings.Contains(got.Error(), "s3cr3t") || !strings.Contains(got.Error(), "TLS") || strings.Contains(got.Error(), "URL is not valid") {
@@ -139,6 +140,72 @@ func TestErrorWithoutURLKeepsTheReasonOfASchemeMismatch(t *testing.T) {
 	for _, secret := range []string{"s3cretpassword", "TOPSECRETTOKEN", "config.internal"} {
 		if strings.Contains(got.Error(), secret) {
 			t.Errorf("the message repeats %q: %v", secret, got)
+		}
+	}
+}
+
+// plaintextRecord is the error Go returns when the first record a TLS client reads does not look like TLS at all: crypto/tls sets Conn for that case, and only
+// for it ("the case that a client sent an initial handshake that didn't look like TLS").
+func plaintextRecord(t *testing.T) tls.RecordHeaderError {
+	t.Helper()
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+	return tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake", Conn: a}
+}
+
+// serveBytes answers the first thing a client sends with these bytes and then waits for the client to hang up.
+func serveBytes(t *testing.T, payload []byte) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				_, _ = c.Read(buf)
+				_, _ = c.Write(payload)
+				_, _ = c.Read(buf)
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// A tls.RecordHeaderError is not always "this is not a TLS server": an oversized record on a record header that does look like TLS comes from a server or a proxy
+// that speaks TLS badly, and the advice to check the scheme and the port would send an operator the wrong way (review of 15 Dec 2026). Real connections, because it is
+// what crypto/tls does that decides which of the two it is.
+func TestErrorWithoutURLSaysWhichKindOfBadTLSRecordItWas(t *testing.T) {
+	dial := func(payload []byte) error {
+		_, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", serveBytes(t, payload), &tls.Config{InsecureSkipVerify: true})
+		return err
+	}
+	for name, payload := range map[string][]byte{
+		"a Redis without TLS": []byte("-ERR unknown command\r\n"),
+		"an HTTP server":      []byte("HTTP/1.1 400 Bad Request\r\n\r\n"),
+	} {
+		got := ErrorWithoutURL(dial(payload))
+		if got == nil || !strings.Contains(got.Error(), "did not answer with TLS") {
+			t.Errorf("%s: a server that does not speak TLS should get the scheme and port hint, got: %v", name, got)
+		}
+	}
+	for name, payload := range map[string][]byte{
+		"a handshake record that is too long": {0x16, 0x03, 0x03, 0xff, 0xff, 0, 0, 0},
+		"an alert record that is too long":    {0x15, 0x03, 0x03, 0xff, 0xff, 0, 0, 0},
+	} {
+		got := ErrorWithoutURL(dial(payload))
+		if got == nil || strings.Contains(got.Error(), "did not answer with TLS") || strings.Contains(got.Error(), "scheme") {
+			t.Errorf("%s: a server that speaks TLS badly must not be told to check the scheme and the port, got: %v", name, got)
+		}
+		if got == nil || !strings.Contains(got.Error(), "invalid TLS record") {
+			t.Errorf("%s: expected a fixed invalid TLS record diagnostic, got: %v", name, got)
 		}
 	}
 }

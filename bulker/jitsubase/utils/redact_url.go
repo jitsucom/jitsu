@@ -81,10 +81,15 @@ func ErrorWithoutURL(err error) error {
 	if errors.Is(err, http.ErrSchemeMismatch) {
 		return errors.New("server gave HTTP response to HTTPS client: check that the URL scheme (https://) and the port match the server")
 	}
-	// a server that answers a TLS client in plaintext (rediss:// for a port that speaks plain Redis): the clue is to check the scheme and the port
+	// A record that crypto/tls rejects. When the first record does not look like TLS at all (a rediss:// URL for a port that speaks plain Redis), crypto/tls sets Conn
+	// ("the case that a client sent an initial handshake that didn't look like TLS"), and only then: the clue is to check the scheme and the port. Any other record
+	// error (an oversized record, a wrong version) comes from a server or a proxy that speaks TLS badly, and the scheme and the port are not what is wrong.
 	var recordHeader tls.RecordHeaderError
 	if errors.As(err, &recordHeader) {
-		return errors.New("the server did not answer with TLS: check that the URL scheme (rediss://) and the port match the server")
+		if recordHeader.Conn != nil {
+			return errors.New("the server did not answer with TLS: check that the URL scheme (rediss://) and the port match the server")
+		}
+		return errors.New("the server sent an invalid TLS record: check the server, or a proxy in front of it")
 	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
