@@ -2,11 +2,12 @@ package appbase
 
 import (
 	"bytes"
+	stdlog "log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -172,52 +173,41 @@ func TestHTTPRepositoryConditionalLoadDoesNotRepeatTheURLSecrets(t *testing.T) {
 	}
 }
 
-// The body of an error answer is kept out of the message, but it still has to be read off the connection: Go reuses a keep-alive connection only after its
-// body was read to the end, and during an outage the retries of a repository would otherwise each open a new TCP and TLS connection to a server that is already
-// failing.
-func TestHTTPRepositoryErrorAnswerLeavesTheConnectionReusable(t *testing.T) {
-	var connections int32
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(strings.Repeat("upstream unavailable, try again later. ", 40)))
-	}))
-	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-		if state == http.StateNew {
-			atomic.AddInt32(&connections, 1)
+// A server whose error answer has more bytes than its Content-Length, the surplus echoing the request line. If the loader reads the body to its declared end, the
+// connection goes back to the idle pool, and net/http then prints the surplus with the standard library log ("Unsolicited response received on idle HTTP
+// channel starting with ..."): that is log.Printf, with no hook on the Transport, so nothing in our redaction sees it. The body of an error answer is therefore
+// not read: closing it early makes the transport drop the connection before that idle read. The price is a new connection for each retry during an outage.
+func TestHTTPRepositoryMisframedErrorAnswerDoesNotReachTheStandardLog(t *testing.T) {
+	var std bytes.Buffer
+	stdlog.SetOutput(&std)
+	t.Cleanup(func() { stdlog.SetOutput(os.Stderr) })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				n, _ := c.Read(buf)
+				requestLine := strings.SplitN(string(buf[:n]), "\r\n", 2)[0]
+				_, _ = c.Write([]byte("HTTP/1.1 404 Not Found\r\nContent-Length: 5\r\n\r\nhello" + "SURPLUS-ECHO " + requestLine))
+				time.Sleep(2 * time.Second)
+			}(c)
 		}
+	}()
+	r := testHTTPRepository(withSecrets("http://" + ln.Addr().String()))
+	_, _, _, err = r.loadFromHttp(nil)
+	if err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("expected an error with the status 404, got: %v", err)
 	}
-	server.Start()
-	defer server.Close()
-	r := testHTTPRepository(withSecrets(server.URL))
-	for i := 0; i < 3; i++ {
-		if _, _, _, err := r.loadFromHttp(nil); err == nil || !strings.Contains(err.Error(), "503") {
-			t.Fatalf("load %d: expected an error with the status 503, got: %v", i+1, err)
-		}
-	}
-	if got := atomic.LoadInt32(&connections); got != 1 {
-		t.Errorf("three failed loads opened %d connections, want 1: the body of the error answer was not drained", got)
-	}
-}
-
-// Draining is bounded in time: a server that stops in the middle of an error body cannot hold the loader.
-func TestHTTPRepositoryErrorAnswerThatStallsDoesNotHoldTheLoader(t *testing.T) {
-	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Length", "100000")
-		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte("partial"))
-		w.(http.Flusher).Flush()
-		<-release
-	}))
-	defer server.Close()
-	defer close(release)
-	r := testHTTPRepository(withSecrets(server.URL))
-	started := time.Now()
-	_, _, _, err := r.loadFromHttp(nil)
-	if err == nil || !strings.Contains(err.Error(), "502") {
-		t.Fatalf("expected an error with the status 502, got: %v", err)
-	}
-	if took := time.Since(started); took > 10*time.Second {
-		t.Errorf("the loader waited %v for the rest of a stalled error body", took)
-	}
+	// give the transport time to look at the connection, if it kept it
+	time.Sleep(500 * time.Millisecond)
+	assertNoSecrets(t, "the standard library log after a misframed error answer", std.String())
 }
