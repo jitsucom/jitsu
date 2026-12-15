@@ -245,6 +245,8 @@ jobs:
              - For pnpm workspace changes, run `bash scripts/verify-security-npm.sh`
                from the repo root. It verifies the frozen lockfile, generates
                schemas and type-checks the workspace in a disposable container.
+               For every changed dependency, also inspect affected runtime
+               call sites and check the resolved versions against peer ranges.
                Never run dependency code, generators or tests on the credentialed
                runner. Do not pass credentials, mount the checkout or retry
                outside the container. Report a blocked check if isolation fails.
