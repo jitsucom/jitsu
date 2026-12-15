@@ -588,6 +588,9 @@ clean_tokens() {
     printf '%s' "$out"
 }
 
+# Rotating RAW_AUTH_TOKENS: the first token is the one every client sends, and bulker and syncctl read the list only when they start. So (1) add the new token
+# AFTER the old one, (2) restart bulker and syncctl so that they accept both, (3) move the new token to the front and upgrade, (4) remove the old one. Moving
+# the new token to the front first switches the clients before the servers accept it, and the script warns when a run would do that.
 # The first token of a list; nothing when the list holds no token. RAW_AUTH_TOKENS is the list a server accepts (several tokens while one is rotated); what a
 # client sends is ONE token, so every client key is derived from this.
 first_token() {
@@ -597,7 +600,7 @@ first_token() {
 }
 
 ensure_secrets() {
-    local auth_token="" rotor_tokens="" rotor_hashed="" rotor_key="" existing=""
+    local auth_token="" rotor_tokens="" rotor_hashed="" rotor_key="" current_client="" existing=""
     # ONE lookup decides between patching what is there and creating it. --ignore-not-found makes only a confirmed absence an empty answer; a lookup that
     # fails (a dropped connection) aborts here (set -e) and is not taken for an absent secret, which would replace the provisioned tokens.
     existing=$(kubectl get secret jitsu-secrets -n "$NAMESPACE" --ignore-not-found -o name)
@@ -608,6 +611,8 @@ ensure_secrets() {
         # rotor also reads a hashed list and gives it precedence: an install that holds only that list is provisioned too
         rotor_hashed=$(read_secret_key ROTOR_AUTH_TOKENS)
         rotor_key=$(read_secret_key ROTOR_AUTH_KEY)
+        # the token the clients send now, to say when this run changes it
+        current_client=$(read_secret_key BULKER_AUTH_KEY)
     fi
 
     # a list without a token (empty, or only separators) is a list that was never provisioned
@@ -625,6 +630,12 @@ ensure_secrets() {
     auth_token=$(clean_tokens "$auth_token")
     local client_token
     client_token=$(first_token "$auth_token")
+    # The first token is what every client sends, so a list whose first token is not the one the clients send now switches them at the next upgrade. Bulker and
+    # syncctl read the list only when they start, so one that has not been restarted with the new token answers 401. Saying so is all the script does: which
+    # token comes first is the operator's switch. No token is printed.
+    if [ -n "$current_client" ] && [ "$current_client" != "$client_token" ]; then
+        log_warn "The first token of RAW_AUTH_TOKENS is not the one the clients send now (BULKER_AUTH_KEY): the console, rotor and the other clients will send the new first token. Bulker and syncctl read RAW_AUTH_TOKENS only when they start, so make sure they accept it before the upgrade. To rotate: add the new token after the old one, restart bulker and syncctl, then move it to the front."
+    fi
 
     if [ -z "$(first_token "$rotor_tokens")" ] && [ -z "$(first_token "$rotor_hashed")" ]; then
         # no list of any kind: seed the raw one from the shared token

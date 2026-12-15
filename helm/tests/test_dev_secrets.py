@@ -137,6 +137,7 @@ class EnsureSecretsTest(unittest.TestCase):
         (self.root / "lookups").unlink(missing_ok=True)
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", SECRETS_TEST_ROOT=str(self.root), NAMESPACE="test", FAIL_RESTART=fail_restart, FAIL_LOOKUP=fail_lookup, FAIL_READ=fail_read, FAIL_FIRST_LOOKUP=fail_first_lookup)
         result = subprocess.run(["bash", str(SCRIPT), "secrets"], env=env, capture_output=True, text=True, timeout=60)
+        self.output = result.stdout + result.stderr
         if expect_failure:
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         else:
@@ -195,9 +196,10 @@ class EnsureSecretsTest(unittest.TestCase):
     # A read that FAILS (a dropped connection, an expired credential) is not an empty answer: taking it for "the token was never provisioned" would
     # generate a new token and patch it over the provisioned ones of every service.
     def test_a_failed_read_stops_the_script_and_leaves_the_secret_alone(self):
-        for key in ("RAW_AUTH_TOKENS", "ROTOR_RAW_AUTH_TOKENS", "ROTOR_AUTH_TOKENS", "ROTOR_AUTH_KEY"):
+        for key in ("RAW_AUTH_TOKENS", "ROTOR_RAW_AUTH_TOKENS", "ROTOR_AUTH_TOKENS", "ROTOR_AUTH_KEY", "BULKER_AUTH_KEY"):
             with self.subTest(key=key):
                 self.secret_file("RAW_AUTH_TOKENS", "existing-token")
+                self.secret_file("BULKER_AUTH_KEY", "existing-token")
                 self.secret_file("ROTOR_RAW_AUTH_TOKENS", "own-rotor-token")
                 self.secret_file("ROTOR_AUTH_TOKENS", "own-salt.own-hash")
                 self.secret_file("ROTOR_AUTH_KEY", "own-rotor-key")
@@ -228,6 +230,38 @@ class EnsureSecretsTest(unittest.TestCase):
         self.run_secrets()
         self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "existing-token")
         self.assertEqual(self.value("ROTOR_AUTH_KEY"), "existing-token")
+
+    # The first token of RAW_AUTH_TOKENS is the one every client sends, so moving another token to the front switches the clients at the next upgrade. Bulker and
+    # syncctl read the list only when they start (envFrom), so a token they have not been restarted with gets a 401. Which one is first stays the operator's
+    # switch (the test above), and the script says so when the switch is about to happen (review of 15 Dec 2026). It never prints a token.
+    def test_moving_another_token_to_the_front_warns_that_the_clients_will_switch(self):
+        self.secret_file("RAW_AUTH_TOKENS", "tokenNEW,tokenOLD")
+        self.secret_file("BULKER_AUTH_KEY", "tokenOLD")
+        self.run_secrets()
+        # the behavior is unchanged: every client key is the first token
+        self.assertEqual(self.value("BULKER_AUTH_KEY"), "tokenNEW")
+        self.assertIn("[WARN]", self.output)
+        self.assertIn("RAW_AUTH_TOKENS", self.output)
+        self.assertRegex(self.output, r"(?i)restart")
+        for secret in ("tokenNEW", "tokenOLD"):
+            self.assertNotIn(secret, self.output)
+
+    def test_no_warning_when_the_clients_keep_sending_the_same_token(self):
+        for name, raw in {"a single token": "tokenOLD", "a token added after it": "tokenOLD,tokenNEW"}.items():
+            with self.subTest(name):
+                self.secret_file("RAW_AUTH_TOKENS", raw)
+                self.secret_file("BULKER_AUTH_KEY", "tokenOLD")
+                self.run_secrets()
+                self.assertNotIn("[WARN]", self.output)
+                self.assertEqual(self.value("BULKER_AUTH_KEY"), "tokenOLD")
+
+    def test_no_warning_on_a_fresh_install_or_a_secret_without_a_client_key(self):
+        self.run_secrets()
+        self.assertNotIn("[WARN]", self.output)
+        self.secret_file("RAW_AUTH_TOKENS", "tokenA")
+        self.secret_file("BULKER_AUTH_KEY", "")
+        self.run_secrets()
+        self.assertNotIn("[WARN]", self.output)
 
     def test_a_key_that_is_simply_absent_is_still_seeded(self):
         self.secret_file("RAW_AUTH_TOKENS", "existing-token")
