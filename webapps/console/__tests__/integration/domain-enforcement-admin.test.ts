@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHash, randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
@@ -347,6 +349,97 @@ describe("changeClaim", () => {
     );
     expect(blocked, "the grant waited for the verification").toBe(true);
     expect(result).toMatchObject({ before: "verified", after: "grandfathered" });
+  });
+
+  // When the claim is absent there is no row to lock: a first verification can commit between the read of the prior state and the write of the grant, and the grant
+  // would replace a verified claim while the audit says none (review of 15 Dec 2026).
+  it("audits a grant as verified to grandfathered when a first verification created the claim after the admin looked", async () => {
+    const { workspace } = await seedWorkspace();
+    const n = `first-${id()}.example.com`;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => (release = resolve));
+    let created!: () => void;
+    const createdInTransaction = new Promise<void>(resolve => (created = resolve));
+    const verify = prisma().$transaction(
+      async tx => {
+        await tx.domainClaim.create({
+          data: {
+            workspaceId: workspace.id,
+            domain: n,
+            status: "verified",
+            verifiedAt: new Date(),
+            verifiedVia: n,
+            verifiedValue: "proof",
+          },
+        });
+        created();
+        await gate;
+      },
+      { timeout: 20_000 }
+    );
+    await createdInTransaction;
+    const granting = changeClaim(prisma(), "grant", workspace.id, n);
+    const blocked = await waitUntilBlocked(prisma(), 3000);
+    release();
+    await verify;
+    expect(blocked, "the grant waited for the first verification").toBe(true);
+    await expect(granting).resolves.toMatchObject({ before: "verified", after: "grandfathered" });
+    expect(
+      (
+        await prisma().domainClaim.findUniqueOrThrow({
+          where: { workspaceId_domain: { workspaceId: workspace.id, domain: n } },
+        })
+      ).status
+    ).toBe("grandfathered");
+  });
+
+  // The insert of the grant is skipped when the one-owner index refuses it. That is not a grant: it has to end as the refusal that it was before (409), and leave no row.
+  it("refuses with 409, and writes no row, when another workspace's claim on the name commits while the grant is waiting", async () => {
+    await prisma().$executeRawUnsafe(readFileSync(path.join(__dirname, "../../prisma/domain-claim.sql"), "utf8"));
+    const a = await seedWorkspace();
+    const b = await seedWorkspace();
+    const n = `race-${id()}.example.com`;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => (release = resolve));
+    let created!: () => void;
+    const createdInTransaction = new Promise<void>(resolve => (created = resolve));
+    const other = prisma().$transaction(
+      async tx => {
+        await tx.domainClaim.create({
+          data: {
+            workspaceId: b.workspace.id,
+            domain: n,
+            status: "verified",
+            verifiedAt: new Date(),
+            verifiedVia: n,
+            verifiedValue: "proof",
+          },
+        });
+        created();
+        await gate;
+      },
+      { timeout: 20_000 }
+    );
+    await createdInTransaction;
+    const granting = changeClaim(prisma(), "grant", a.workspace.id, n).then(
+      () => "granted",
+      (e: any) => e?.status
+    );
+    const blocked = await waitUntilBlocked(prisma(), 3000);
+    release();
+    await other;
+    expect(blocked, "the grant waited for the other claim").toBe(true);
+    expect(await granting).toBe(409);
+    expect(await prisma().domainClaim.count({ where: { workspaceId: a.workspace.id, domain: n } })).toBe(0);
+  });
+
+  it("audits a grant of a name with no claim as none to grandfathered (control)", async () => {
+    const { workspace } = await seedWorkspace();
+    const n = `none-${id()}.example.com`;
+    await expect(changeClaim(prisma(), "grant", workspace.id, n)).resolves.toMatchObject({
+      before: "none",
+      after: "grandfathered",
+    });
   });
 
   it("removes a claim that a verification promoted after the admin looked, instead of leaving it served", async () => {

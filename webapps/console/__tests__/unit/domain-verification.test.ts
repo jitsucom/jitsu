@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   allowVerifyAttempt,
+  verifyLimiterKeyCount,
   candidateNames,
   challengeHost,
   challengeRecords,
@@ -385,5 +386,27 @@ describe("names whose challenge host would be too long", () => {
     const candidates = candidateNames(tooLong);
     expect(candidates).not.toContain(tooLong);
     expect(candidates.length).toBeGreaterThan(0);
+  });
+});
+
+// The counters are kept per workspace and per address. A key was pruned only when it was used again and never deleted, so a console that stays up keeps one entry
+// for every address that ever reached the limiter (review of 15 Dec 2026).
+describe("allowVerifyAttempt memory", () => {
+  it("drops the keys whose window has passed, so that memory follows the active traffic", () => {
+    const t0 = 50_000_000;
+    for (let i = 0; i < 300; i++) allowVerifyAttempt(`mem-ws-${i}`, t0, `198.51.100.${i % 250}`);
+    expect(verifyLimiterKeyCount()).toBeGreaterThanOrEqual(300);
+    // a minute and a bit later one caller arrives: everything that is older than the window is gone
+    expect(allowVerifyAttempt("mem-fresh", t0 + 61_000, "203.0.113.99")).toBe(true);
+    expect(verifyLimiterKeyCount()).toBeLessThanOrEqual(3);
+  });
+
+  it("keeps the keys that are still inside their window (control)", () => {
+    const t0 = 90_000_000;
+    allowVerifyAttempt("keep-ws", t0, "192.0.2.1");
+    allowVerifyAttempt("other-ws", t0 + 30_000, "192.0.2.2");
+    expect(allowVerifyAttempt("keep-ws", t0 + 30_000, "192.0.2.1")).toBe(true);
+    for (let i = 0; i < 18; i++) allowVerifyAttempt("keep-ws", t0 + 30_000, "192.0.2.1");
+    expect(allowVerifyAttempt("keep-ws", t0 + 30_000, "192.0.2.1")).toBe(false); // still counted: 20 in the window
   });
 });

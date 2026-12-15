@@ -779,8 +779,31 @@ const VERIFY_MAX_PER_WINDOW = 20;
 const VERIFY_MAX_PER_IP_WINDOW = 60;
 const verifyAttempts = new Map<string, number[]>();
 
+let lastVerifySweep = 0;
+/**
+ * A key is pruned only when it is used again, and a key that is never used again stayed for ever: one entry for every address that ever reached the limiter. Once a
+ * window, the keys whose newest attempt is older than the window are removed, so that memory follows the active traffic. Every key is looked at at most once a window.
+ */
+function sweepVerifyAttempts(now: number) {
+  if (now >= lastVerifySweep && now - lastVerifySweep < VERIFY_WINDOW_MS) {
+    return;
+  }
+  lastVerifySweep = now;
+  for (const [key, attempts] of verifyAttempts) {
+    if (attempts.length === 0 || now - attempts[attempts.length - 1] >= VERIFY_WINDOW_MS) {
+      verifyAttempts.delete(key);
+    }
+  }
+}
+
+/** How many keys the limiter holds now (for the tests of its memory). */
+export function verifyLimiterKeyCount(): number {
+  return verifyAttempts.size;
+}
+
 /** A DNS check per call is cheap but not free: at most 20 a minute per workspace and process. Approximate across replicas. */
 export function allowVerifyAttempt(workspaceId: string, now = Date.now(), ip?: string | null): boolean {
+  sweepVerifyAttempts(now);
   const take = (key: string, max: number) => {
     const recent = (verifyAttempts.get(key) ?? []).filter(t => now - t < VERIFY_WINDOW_MS);
     verifyAttempts.set(key, recent);

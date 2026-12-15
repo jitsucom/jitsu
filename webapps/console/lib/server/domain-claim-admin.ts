@@ -113,8 +113,23 @@ export async function changeClaim(
   let before: Statuses = "none";
   try {
     await prisma.$transaction(async tx => {
-      before = await lockedStatus(tx, workspaceId, domain);
-      await tx.domainClaim.upsert({ where, create: { workspaceId, domain, ...granted }, update: granted });
+      // Insert first: only an insert that created the row may say that there was none. A row that is not there has nothing to lock, so a read of it first could be
+      // followed by a first verification that commits before the write (and the grant would replace a verified claim and audit none). If the insert is skipped the
+      // row exists, and is read under its lock before it is changed.
+      const inserted = await tx.domainClaim.createMany({
+        data: [{ workspaceId, domain, ...granted }],
+        skipDuplicates: true,
+      });
+      if (inserted.count === 1) {
+        before = "none";
+      } else {
+        before = await lockedStatus(tx, workspaceId, domain);
+        if (before === "none") {
+          // skipped, and still no row of this workspace: another workspace's claim on the name stopped the insert (the one-owner index)
+          throw Object.assign(new Error("another workspace holds the name"), { code: "P2002" });
+        }
+        await tx.domainClaim.update({ where, data: granted });
+      }
       await markClaimsServed(tx, now);
     });
   } catch (e: any) {
