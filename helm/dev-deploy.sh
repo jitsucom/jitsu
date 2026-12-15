@@ -669,9 +669,20 @@ ensure_secrets() {
         current_client=$(read_secret_key BULKER_AUTH_KEY)
     fi
 
-    # a list without a token (empty, or only separators) is a list that was never provisioned
+    # a list without a token a client can send is either one that was never provisioned (empty, only separators) or one that holds only entries that no client can send
+    # (each holds a line break). The first has nothing to keep. The second is kept: the servers accept those entries as they are, and the console also takes a credential
+    # from the __unsafe_token query parameter and compares it verbatim, so they can still authenticate a caller and replacing them would answer it with a 401. A token
+    # a client can send is added after them.
     if [ -z "$(client_token_of "$auth_token")" ]; then
-        auth_token=$(openssl rand -hex 16)
+        local kept generated
+        kept=$(clean_tokens "$auth_token")
+        generated=$(openssl rand -hex 16)
+        if [ -n "$kept" ]; then
+            auth_token="$kept,$generated"
+            log_warn "RAW_AUTH_TOKENS holds no entry that a client can send (each has a line break, or is blank for rotor): they are kept, and a generated token is added after them for the clients"
+        else
+            auth_token="$generated"
+        fi
         log_info "Generated new AUTH_TOKEN for inter-service communication"
     else
         log_info "Reusing existing AUTH_TOKEN from secret 'jitsu-secrets'"

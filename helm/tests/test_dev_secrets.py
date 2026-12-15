@@ -419,13 +419,24 @@ class EnsureSecretsTest(unittest.TestCase):
         for key in ("REPOSITORY_AUTH_TOKEN", "CONSOLE_TOKEN", "CONFIG_SOURCE_HTTP_AUTH_TOKEN"):
             self.assertEqual(self.value(key), "service-admin-account:current-token", key)
 
-    def test_a_shared_list_whose_entries_all_hold_a_newline_counts_as_missing(self):
-        self.secret_file("RAW_AUTH_TOKENS", "a\nb")
-        self.run_secrets()
-        token = self.value("BULKER_AUTH_KEY")
-        self.assertRegex(token, r"^[0-9a-f]{32}$")
-        for key in ("BULKER_AUTH_KEY", "SYNCCTL_AUTH_KEY", "ROTOR_AUTH_KEY", "CONSOLE_TOKEN"):
-            self.assertNotIn("\n", self.value(key), key)
+    # No client can send an entry that holds a line break, but the servers accept it as it is, and the console also takes a credential from the __unsafe_token query
+    # parameter and compares it verbatim: such an entry can still authenticate a caller. A list that holds only such entries is therefore kept, and a token a client
+    # can send is added after them; replacing the list would answer those callers with a 401 (review of 15 Dec 2026). A list of blanks has nothing to keep.
+    def test_a_shared_list_with_only_entries_a_client_cannot_send_is_kept_and_gets_a_client_token_added(self):
+        for provisioned in ("a\nb", "a\nb,c\nd"):
+            with self.subTest(provisioned=provisioned):
+                self.secret_file("RAW_AUTH_TOKENS", provisioned)
+                self.run_secrets()
+                token = self.value("BULKER_AUTH_KEY")
+                self.assertRegex(token, r"^[0-9a-f]{32}$")
+                for key in ("RAW_AUTH_TOKENS", "CONSOLE_RAW_AUTH_TOKENS"):
+                    self.assertEqual(self.value(key), provisioned + "," + token, key)
+                for key in ("BULKER_AUTH_KEY", "SYNCCTL_AUTH_KEY", "ROTOR_AUTH_KEY", "ROTOR_RAW_AUTH_TOKENS", "CONSOLE_TOKEN"):
+                    self.assertNotIn("\n", self.value(key), key)
+                # the operator is told that the entries were kept and a token added, and no token is printed
+                warning = " ".join(line for line in self.output.splitlines() if "[WARN]" in line)
+                self.assertIn("kept", warning)
+                self.assertNotIn(token, self.output.split("[WARN]")[1].split("\n")[0])
 
     def test_a_rotor_entry_with_a_newline_in_it_still_counts_as_provisioned(self):
         for list_key in ("ROTOR_AUTH_TOKENS", "ROTOR_RAW_AUTH_TOKENS"):
