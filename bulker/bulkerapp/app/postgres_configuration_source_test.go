@@ -258,12 +258,13 @@ func TestRefreshDoesNotRestoreTheLastConfigOfADisabledDestination(t *testing.T) 
 func TestRefreshAfterARestartRecoversTheLastGoodConfigFromTheCache(t *testing.T) {
 	buf := captureLogs(t)
 	dir := t.TempDir()
-	cache := `{"destinations":{"d1":` + goodEnabledRow + `}}`
+	cache := `{"source":"db-one","destinations":{"d1":` + goodEnabledRow + `}}`
 	if err := os.WriteFile(path.Join(dir, "repository.json"), []byte(cache), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	r := newTestSource([][3]string{{"d1", "destination", brokenEnabled}, {"d2", "destination", goodRow}})
 	r.cacheDir = dir
+	r.sourceID = "db-one"
 
 	r.refresh(false)
 
@@ -282,5 +283,73 @@ func TestRefreshAfterARestartRecoversTheLastGoodConfigFromTheCache(t *testing.T)
 		if strings.Contains(buf.String(), secret) {
 			t.Errorf("a configuration value reached the logs: %q", secret)
 		}
+	}
+}
+
+// CONFIG_SOURCE switched to another database (a clone, a restore, another environment) with CACHE_DIR reused: the cache holds the destinations of the other
+// database. A row that does not parse here must not bring back the old warehouse configuration of the same destination id, and the refresh must not write it
+// into the cache of this source (review of 15 Dec 2026).
+func TestRefreshDoesNotRestoreFromACacheOfAnotherDatabase(t *testing.T) {
+	for _, tc := range []struct{ name, cacheSource, thisSource string }{
+		{"another database", `"source":"db-one",`, "db-two"},
+		{"a cache written before the source was recorded", ``, "db-two"},
+		{"a source that could not be identified", `"source":"db-one",`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cache := `{` + tc.cacheSource + `"destinations":{"d1":` + goodEnabledRow + `}}`
+			if err := os.WriteFile(path.Join(dir, "repository.json"), []byte(cache), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			r := newTestSource([][3]string{{"d1", "destination", brokenEnabled}, {"d2", "destination", goodRow}})
+			r.cacheDir = dir
+			r.sourceID = tc.thisSource
+
+			r.refresh(false)
+
+			connections := *r.connections.Load()
+			if connections["d1"] != nil {
+				t.Errorf("the destination of another database's cache must not come back, got %v", connections["d1"])
+			}
+			if connections["d2"] == nil {
+				t.Errorf("a destination whose row parses should load")
+			}
+			written, err := os.ReadFile(path.Join(dir, "repository.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(written), `"d1"`) {
+				t.Errorf("the other database's destination was written into the cache of this source:\n%s", written)
+			}
+			if tc.thisSource != "" && !strings.Contains(string(written), `"source":"`+tc.thisSource+`"`) {
+				t.Errorf("the cache should say which source wrote it, got:\n%s", written)
+			}
+		})
+	}
+}
+
+// The fingerprint of CONFIG_SOURCE names the server and the database and nothing that is secret, and it differs when either changes.
+func TestConfigSourceIDNamesTheDatabaseWithoutItsCredentials(t *testing.T) {
+	one := configSourceID("postgres://deploy:s3cretpassword@db.internal:5432/jitsu?sslmode=require&password=TOPSECRETTOKEN")
+	same := configSourceID("postgres://other:differentpassword@db.internal:5432/jitsu")
+	if one == "" || one != same {
+		t.Errorf("the same server and database should give the same id whatever the credentials: %q vs %q", one, same)
+	}
+	for _, other := range []string{
+		"postgres://deploy:s3cretpassword@db.clone.internal:5432/jitsu",
+		"postgres://deploy:s3cretpassword@db.internal:5433/jitsu",
+		"postgres://deploy:s3cretpassword@db.internal:5432/jitsu_clone",
+	} {
+		if configSourceID(other) == one {
+			t.Errorf("a different server, port or database must give a different id: %s", other)
+		}
+	}
+	for _, secret := range []string{"s3cretpassword", "TOPSECRETTOKEN", "deploy"} {
+		if strings.Contains(one, secret) {
+			t.Errorf("the id repeats %q: %s", secret, one)
+		}
+	}
+	if configSourceID("not a connection string ::") != "" || configSourceID("") != "" {
+		t.Errorf("a string that cannot be read must give no id")
 	}
 }

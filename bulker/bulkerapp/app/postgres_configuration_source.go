@@ -2,8 +2,11 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/jackc/pgx/v5"
 	"github.com/jitsucom/bulker/bulkerapp/metrics"
 	"github.com/jitsucom/bulker/jitsubase/appbase"
@@ -14,6 +17,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -34,6 +38,7 @@ type PostgresConfigurationSource struct {
 	refreshPeriodSec int
 	inited           atomic.Bool
 	cacheDir         string
+	sourceID         string
 	sqlQuery         string
 	connections      atomic.Pointer[map[string]*DestinationConfig]
 	lastModified     atomic.Pointer[time.Time]
@@ -41,6 +46,8 @@ type PostgresConfigurationSource struct {
 }
 
 type RepositoryCache struct {
+	// Source says which database the file was written from (see configSourceID). Empty in a file written before it existed.
+	Source      string                        `json:"source,omitempty"`
 	Connections map[string]*DestinationConfig `json:"destinations"`
 }
 
@@ -56,6 +63,7 @@ func NewPostgresConfigurationSource(appconfig *Config) (*PostgresConfigurationSo
 		refreshPeriodSec: appconfig.ConfigRefreshPeriodSec,
 		changesChan:      make(chan bool, 1),
 		cacheDir:         appconfig.CacheDir,
+		sourceID:         configSourceID(appconfig.ConfigSource),
 		sqlQuery:         appconfig.ConfigSourceSQLQuery,
 		closed:           make(chan struct{}),
 	}
@@ -110,6 +118,11 @@ func (r *PostgresConfigurationSource) readCachedConnections() map[string]*Destin
 	}
 	cache := RepositoryCache{}
 	if err = jsoniter.Unmarshal(payload, &cache); err != nil {
+		return nil
+	}
+	// A cache that another database wrote (CONFIG_SOURCE switched to a clone, CACHE_DIR reused), or one that does not say, holds destinations that are not
+	// this source's: restoring one would send events to a warehouse of the other environment.
+	if r.sourceID == "" || cache.Source != r.sourceID {
 		return nil
 	}
 	return cache.Connections
@@ -242,7 +255,7 @@ func (r *PostgresConfigurationSource) refresh(notify bool) {
 	r.inited.Store(true)
 	r.lastModified.Store(&lastModified)
 	if r.cacheDir != "" {
-		r.storeCached(RepositoryCache{Connections: connections})
+		r.storeCached(RepositoryCache{Source: r.sourceID, Connections: connections})
 	}
 	if notify {
 		select {
@@ -291,4 +304,19 @@ func (r *PostgresConfigurationSource) GetDestinationConfigs() []*DestinationConf
 func (r *PostgresConfigurationSource) GetDestinationConfig(id string) *DestinationConfig {
 	connections := *r.connections.Load()
 	return connections[id]
+}
+
+// configSourceID names the database a source reads, for the cache file: a short hash of the server, the port and the database name. Credentials and options
+// are left out, so a rotated password does not make the cache look foreign, and nothing secret is written to the file. A string that cannot be read gives "",
+// which never matches: a source that cannot say what it is does not trust a cache, and a cache does not trust it.
+func configSourceID(configSource string) string {
+	if strings.TrimSpace(configSource) == "" {
+		return "" // pgx would read an empty string as its defaults (localhost, from the environment) and the id would look valid
+	}
+	cfg, err := pgx.ParseConfig(configSource)
+	if err != nil || cfg.Host == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s", cfg.Host, cfg.Port, cfg.Database)))
+	return hex.EncodeToString(sum[:8])
 }
