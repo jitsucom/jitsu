@@ -14,7 +14,9 @@ import { describe, expect, it } from "vitest";
 // SQL is read as text. In a tagged template (`$queryRaw`, `$executeRaw`, `Prisma.sql`) only the literal parts count, because a `${...}`
 // is a bound value. A raw query given as a call argument is read when it is a string, a template without a `${...}` (Prisma inserts
 // that as text) or a `Prisma.sql` fragment; anything else cannot be told from a write, so it is flagged. That is where the scanner stops: it does not follow
-// variables or helpers, and it is not meant to grow into a SQL parser.
+// variables or helpers, and it is not meant to grow into a SQL parser. In particular it does not read SQL quoting: a write keyword anywhere in the text counts, inside a
+// string literal or a quoted identifier too, so a read whose text holds one (`SELECT 'update'`) needs a flag. A partial reader of quotes was tried, and it missed a write four
+// times; a scanner that must never miss one is better with a false alarm.
 //
 // A GET that writes only incidentally to its own read (a row created on a user's first visit) is
 // listed in INCIDENTAL_WRITES below, with the reason. An entry that stops being needed fails the test too, so the list cannot rot.
@@ -28,28 +30,6 @@ const QUERY_RAW = /\.\$queryRaw(Unsafe)?$/;
 const SQL_FRAGMENT = /(^|\.)sql$/;
 const PRISMA_RAW = /(^|\.)Prisma\.raw$/;
 const WRITING_SQL = /\b(insert|update|delete|merge|truncate|alter|create|drop)\b/i;
-
-/**
- * True when the SQL writes. A keyword inside a string literal or a quoted identifier is text (`SELECT 'update'`, `SELECT "update"` and SELECT `update` are reads), so
- * those are blanked first. They are read as tokens, left to right, in one pass: a single-quoted literal, a double-quoted identifier, a backtick-quoted identifier or
- * a dollar-quoted string ($tag$ ... $tag$, a tag being any identifier, a non-ASCII letter included, and not directly after an identifier character: col$a$ is one
- * identifier) takes its quotes with it, so a quote or a $ inside one token cannot
- * pair with a quote of another and hide the statement between them: the apostrophe of a "team's rows", the backtick in a string, the $ of a JSONPath.
- *
- * Nothing is blanked where the pairing cannot be trusted, and the keywords are judged as they stand: a backslash (an E'' string) or a comment (which can hold a quote)
- * anywhere in the text; and a quote or a $ that is not a parameter marker ($1) left over after the pairing, which means something did not pair as expected.
- */
-function writingSql(sql: string): boolean {
-  if (/\\|--|\/\*/.test(sql)) {
-    return WRITING_SQL.test(sql);
-  }
-  const blanked = sql.replace(
-    /'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|(?<![\p{L}\p{N}_$])\$((?:[\p{L}_][\p{L}\p{N}_]*)?)\$[\s\S]*?\$\1\$/gu,
-    quoted => (quoted[0] === "$" ? "''" : quoted[0] + quoted[0])
-  );
-  const leftOver = /['"`]|\$(?!\d)/.test(blanked.replace(/''|""|``/g, ""));
-  return WRITING_SQL.test(leftOver ? sql : blanked);
-}
 
 export type GetSpec = { style: "Api" | "createRoute"; flagged: boolean; writes: string[] };
 
@@ -103,12 +83,12 @@ function writesIn(node: ts.Node, sf: ts.SourceFile): string[] {
         (call && WRITE_CALL.test(callee)) ||
         EXECUTE_RAW.test(callee) ||
         // a raw query is a read unless its SQL writes; SQL that cannot be read cannot be told from a write
-        (QUERY_RAW.test(callee) && (sql === undefined || writingSql(sql))) ||
+        (QUERY_RAW.test(callee) && (sql === undefined || WRITING_SQL.test(sql))) ||
         // a composed fragment, passed to a raw query: judged on its own text
-        (tagged && SQL_FRAGMENT.test(callee) && writingSql(sql ?? "")) ||
+        (tagged && SQL_FRAGMENT.test(callee) && WRITING_SQL.test(sql ?? "")) ||
         // Prisma.raw(...) inserts its argument as SQL; judged only when the argument is a literal, since it is a piece of a query
         // whose own text is read (an ORDER BY direction passed as a variable is common and harmless)
-        (call && PRISMA_RAW.test(callee) && writingSql(sqlTextOf(n.arguments[0], sf) ?? ""));
+        (call && PRISMA_RAW.test(callee) && WRITING_SQL.test(sqlTextOf(n.arguments[0], sf) ?? ""));
       if (writes) {
         found.push(callee.slice(-60));
       }
@@ -191,81 +171,61 @@ describe("the analysis of a route file", () => {
     }
   });
 
-  // A keyword inside a SQL string literal is text, not a command: `SELECT 'update'` is a read. The scanner pairs quotes only when that cannot go wrong; where
-  // it could (a backslash or an E'' string, dollar quoting, a comment, which can hold an apostrophe), it reads nothing as a literal and flags as before.
-  it("reads a keyword inside a SQL string literal as text, and still reports a write beside it", () => {
-    const route = (body: string) =>
-      `export default createRoute().GET({ auth: true }).handler(async () => { ${body} }).toNextApiHandler();`;
-    const reads = [
-      `await db.prisma().$queryRawUnsafe("SELECT 'update' AS event_type");`,
-      `await db.prisma().$queryRawUnsafe("SELECT 'it''s a delete' AS t");`,
-      "await db.prisma().$queryRaw`select 'drop' as a`;",
-    ];
-    for (const body of reads) {
-      expect(violationsOf(getSpecsOf(route(body), "e.ts")), body).toHaveLength(0);
-    }
-    const writes = [
-      `await db.prisma().$queryRawUnsafe("SELECT 'a'; delete from t");`,
-      `await db.prisma().$queryRawUnsafe("SELECT 'a' AS x; update t set a = 'b'");`,
-      String.raw`await db.prisma().$queryRawUnsafe("select E'\\'' ; delete from t; --'");`,
-      `await db.prisma().$queryRawUnsafe("select $$x$$; delete from t");`,
-      String.raw`await db.prisma().$queryRawUnsafe("select 1 -- it's here\n; select 'x'; delete from t -- end's");`,
-      `await db.prisma().$queryRawUnsafe("select 'unterminated update");`,
-    ];
-    for (const body of writes) {
-      expect(violationsOf(getSpecsOf(route(body), "f.ts")), body).toHaveLength(1);
-    }
-  });
+  // The scanner does not read SQL quoting. It once blanked string literals and quoted identifiers before it looked for write keywords (so that `SELECT 'update'` would
+  // be a read), and four reviews in a row found a statement that PostgreSQL runs as a write and the blanking read as a read: an identifier with an apostrophe used twice
+  // around an UPDATE, a dollar-quote tag that is not ASCII, a dollar quote right after an identifier, a combining accent in that identifier (review of 15 Dec 2026).
+  // A scanner whose job is never to miss a write cannot carry a partial SQL lexer, so a write keyword anywhere in the text counts, quotes included. The SQL is built
+  // with JSON.stringify so the quotes in it reach the scanner exactly as written here.
+  const sqlRoute = (sql: string) =>
+    `export default createRoute().GET({ auth: true }).handler(async () => { await db.prisma().$queryRawUnsafe(${JSON.stringify(
+      sql
+    )}); }).toNextApiHandler();`;
 
-  // Quotes pair in the order the text has them, and a double-quoted identifier can hold an apostrophe: a CTE named "team's rows" used twice made the apostrophes
-  // of the two names pair across the statement and blank the UPDATE between them (review of 15 Dec 2026). The SQL is built with JSON.stringify so the quotes in it
-  // reach the scanner exactly as written here.
-  it("pairs quotes in order, so a quoted identifier cannot hide the statement between two of its uses", () => {
-    const sqlRoute = (sql: string) =>
-      `export default createRoute().GET({ auth: true }).handler(async () => { await db.prisma().$queryRawUnsafe(${JSON.stringify(
-        sql
-      )}); }).toNextApiHandler();`;
+  it("reports a write that sits beside quotes, whatever they hold and however they could pair", () => {
     const writes = [
+      `SELECT 'a'; delete from t`,
+      `SELECT 'a' AS x; update t set a = 'b'`,
+      String.raw`select E'\'' ; delete from t; --'`,
+      `select $$x$$; delete from t`,
+      "select 1 -- it's here\n; select 'x'; delete from t -- end's",
+      `select 'unterminated update`,
       `WITH "team's rows" AS (SELECT id FROM t) UPDATE items SET a = 1 WHERE team_id IN (SELECT id FROM "team's rows")`,
       `SELECT "a'b" FROM t; delete from t; SELECT "c'd" FROM t`,
       `select 'x'; update "t" set "a" = 1`,
       `select "abc; delete from t`,
       `select 'it''s' AS x, "a'b" FROM t; drop table t`,
-      // a backtick-quoted identifier (MySQL) can hold an apostrophe too: it is a token of its own, so the apostrophes of two of them cannot pair across the write
       "SELECT `a'b` FROM t; delete from t; SELECT `c'd` FROM t",
-      // a dollar-quote tag is any identifier, a non-ASCII letter included: the double quotes of the two dollar-quoted values must not pair across the UPDATE
       `SELECT $é$"$é$; UPDATE t SET a = 1 WHERE b = $é$"$é$`,
-      // a quote left over after the pairing means it did not go as expected
       `select 'a'' ; delete from t`,
-      // a dollar quote that directly follows an identifier character is not an opener: col$a$ is one identifier, and what follows it is not inside a string
       "SELECT col$a$ FROM t; DELETE FROM t; SELECT $a$ x $a$",
       "SELECT é$a$ FROM t; DELETE FROM t; SELECT $a$ x $a$",
-      // two of them: nothing is left over for the net to see, so only the rule about identifiers keeps the DELETE in view
       "SELECT col$a$ FROM t; DELETE FROM t; SELECT 1 AS y$a$",
+      // a combining accent is part of an unquoted PostgreSQL identifier: the two $a$ are suffixes of the name, and the UPDATE between them is a write
+      "WITH cafe\u0301$a$ AS (SELECT 1) UPDATE t SET a = 1 WHERE x IN (SELECT * FROM cafe\u0301$a$)",
     ];
     for (const sql of writes) {
       expect(violationsOf(getSpecsOf(sqlRoute(sql), "g.ts")), sql).toHaveLength(1);
     }
-    const reads = [
+  });
+
+  it("does not read SQL quoting: a keyword inside a literal or a quoted identifier is flagged like any other, and the route sets a flag", () => {
+    const flagged = [
+      `SELECT 'update' AS event_type`,
       `SELECT "update" FROM t`,
-      `SELECT 'say "hi' AS x, "drop" FROM t`,
-      `SELECT "it's" FROM t WHERE a = 'update'`,
-      `SELECT "a""b" FROM "delete" WHERE c = 'x''y'`,
-      // a backtick is ordinary text inside a PostgreSQL string, and an identifier of its own outside one
-      "SELECT 'use `update` to change it' AS help",
       "SELECT `update` FROM t",
-      // a $ inside a literal is text (a JSONPath), and a dollar-quoted string is a token like the other three, whatever its tag
       `SELECT jsonb_path_exists('{"update":1}'::jsonb, '$.update')`,
-      "SELECT $$update$$ AS word",
       `SELECT $tag$say "hi" and 'update'$tag$ AS t`,
-      "SELECT $é$update$é$ AS word",
-      `SELECT * FROM t WHERE id = $1 AND name = 'update'`,
-      // the text between a tag and the same tag is the string, a semicolon and a keyword included
-      "SELECT $a$ x $b$; delete from t; $a$ AS text",
     ];
-    for (const sql of reads) {
-      expect(violationsOf(getSpecsOf(sqlRoute(sql), "h.ts")), sql).toHaveLength(0);
+    for (const sql of flagged) {
+      expect(violationsOf(getSpecsOf(sqlRoute(sql), "h.ts")), sql).toHaveLength(1);
     }
+    // the same with the flag a route sets when it does write or must not be cross-site
+    const flaggedRoute = `export default createRoute().GET({ auth: true, rejectCrossSite: true }).handler(async () => { await db.prisma().$queryRawUnsafe("SELECT 'update'"); }).toNextApiHandler();`;
+    expect(violationsOf(getSpecsOf(flaggedRoute, "i.ts"))).toHaveLength(0);
+    // a tagged template is read the same way
+    const tagged =
+      "export default createRoute().GET({ auth: true }).handler(async () => { await db.prisma().$queryRaw`select 'drop' as a`; }).toNextApiHandler();";
+    expect(violationsOf(getSpecsOf(tagged, "j.ts"))).toHaveLength(1);
   });
 
   it("reports a raw write too", () => {
