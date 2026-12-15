@@ -250,8 +250,32 @@ class EnsureSecretsTest(unittest.TestCase):
         self.assertGreaterEqual(len(re.findall(r"(?i)restart all services", warning)), 3, warning)
         for step in ("after the old one", "to the front", "remove the old one"):
             self.assertIn(step, warning)
+        # `restart` returns when the rollout is requested, not when the new pods are ready: the next step waits for it. And rotor and profiles hold their own copy of
+        # the shared token (review of 15 Dec 2026).
+        self.assertIn("rollout status", warning)
+        self.assertIn("ROTOR_RAW_AUTH_TOKENS", warning)
         for secret in ("tokenNEW", "tokenOLD"):
             self.assertNotIn(secret, self.output)
+
+    # On a default install this script seeded rotor's list and key from the shared token and keeps them as provisioned, so rotating the shared token does not
+    # rotate them: rotor and profiles still accept the old token. The way to move them is to empty ROTOR_RAW_AUTH_TOKENS and run the script again: it seeds the
+    # list and the key from the new first token (review of 15 Dec 2026).
+    def test_rotors_seeded_copy_of_the_shared_token_stays_until_it_is_emptied(self):
+        self.secret_file("RAW_AUTH_TOKENS", "tokenOLD")
+        self.run_secrets()
+        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "tokenOLD")
+        self.assertEqual(self.value("ROTOR_AUTH_KEY"), "tokenOLD")
+        # the shared token is rotated: rotor's copy is kept as provisioned
+        self.secret_file("RAW_AUTH_TOKENS", "tokenNEW")
+        self.run_secrets()
+        self.assertEqual(self.value("BULKER_AUTH_KEY"), "tokenNEW")
+        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "tokenOLD")
+        self.assertEqual(self.value("ROTOR_AUTH_KEY"), "tokenOLD")
+        # emptied, it is seeded again, and the key moves with it
+        self.secret_file("ROTOR_RAW_AUTH_TOKENS", "")
+        self.run_secrets()
+        self.assertEqual(self.value("ROTOR_RAW_AUTH_TOKENS"), "tokenNEW")
+        self.assertEqual(self.value("ROTOR_AUTH_KEY"), "tokenNEW")
 
     def test_no_warning_when_the_clients_keep_sending_the_same_token(self):
         for name, raw in {"a single token": "tokenOLD", "a token added after it": "tokenOLD,tokenNEW"}.items():

@@ -590,10 +590,15 @@ clean_tokens() {
 
 # Rotating RAW_AUTH_TOKENS: the first token is the one every client sends (BULKER_AUTH_KEY, SYNCCTL_AUTH_KEY, ...). Every service reads jitsu-secrets only when it
 # starts (envFrom), and only rotor's own credentials have a checksum that rolls pods, so a changed list or client key reaches a running pod when it is restarted.
-# The order is: (1) add the new token AFTER the old one, run this script, and restart all services, so that the servers accept both; (2) move the new token to
-# the front, run this script, and restart all services, so that the clients send the new one; (3) remove the old one, run this script, and restart all services,
-# so that the servers stop accepting it. Moving the new token to the front before step 1 is done switches the clients before the servers accept it, and removing
-# the old one before step 2 is done cuts off a client that still sends it. The script warns when a run switches the clients.
+# `restart` returns when the rollout is requested, not when the new pods are ready: each step waits for it (kubectl rollout status deployment/<service>).
+# The order is: (1) add the new token AFTER the old one, run this script, restart all services and wait for them, so that the servers accept both; (2) move the
+# new token to the front, run this script, restart all services and wait, so that the clients send the new one; (3) remove the old one, run this script, restart
+# all services and wait, so that the servers stop accepting it. Moving the new token to the front before step 1 is done switches the clients before the servers
+# accept it, and removing the old one before step 2 is done cuts off a client that still sends it. The script warns when a run switches the clients.
+# Rotor and profiles hold their own copy: on a default install this script seeded ROTOR_RAW_AUTH_TOKENS and ROTOR_AUTH_KEY from the shared token and keeps them
+# as provisioned, so the three steps leave rotor and profiles accepting the old token. To move them too, empty ROTOR_RAW_AUTH_TOKENS in the secret after step 2 and
+# run this script again: it seeds the list and the key from the new first token, and rotor, profiles, console and ingest roll together. A rotor list that was
+# provisioned by hand is rotated by hand, the same way, with its own two keys.
 # The first token of a list; nothing when the list holds no token. RAW_AUTH_TOKENS is the list a server accepts (several tokens while one is rotated); what a
 # client sends is ONE token, so every client key is derived from this.
 first_token() {
@@ -655,7 +660,7 @@ ensure_secrets() {
     # syncctl read the list only when they start, so one that has not been restarted with the new token answers 401. Saying so is all the script does: which
     # token comes first is the operator's switch. No token is printed.
     if [ -n "$current_client" ] && [ "$current_client" != "$client_token" ]; then
-        log_warn "The first token of RAW_AUTH_TOKENS is not the one the clients send now (BULKER_AUTH_KEY): the console, rotor and the other clients will send the new first token once they restart. Every service reads the secret only when it starts, so a token has to be accepted by the servers before the clients send it. To rotate: add the new token after the old one and restart all services; move it to the front and restart all services; remove the old one and restart all services."
+        log_warn "The first token of RAW_AUTH_TOKENS is not the one the clients send now (BULKER_AUTH_KEY): the console, rotor and the other clients will send the new first token once they restart. Every service reads the secret only when it starts, so a token has to be accepted by the servers before the clients send it. To rotate: add the new token after the old one and restart all services; move it to the front and restart all services; remove the old one and restart all services. Wait for each rollout to finish (kubectl rollout status deployment/<service>) before the next step. Rotor and profiles keep their own copy of the shared token (ROTOR_RAW_AUTH_TOKENS and ROTOR_AUTH_KEY): to move it too, empty ROTOR_RAW_AUTH_TOKENS and run this script again after the second step."
     fi
 
     if ! has_rotor_token "$rotor_tokens" && ! has_rotor_token "$rotor_hashed"; then
