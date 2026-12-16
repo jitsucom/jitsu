@@ -401,6 +401,19 @@ describe("allowVerifyAttempt memory", () => {
     expect(verifyLimiterKeyCount()).toBeLessThanOrEqual(3);
   });
 
+  // The sweep runs once a window. A sweep that removed every key would reset the quotas that are still in force: the quota below is filled between two sweeps and has
+  // to still be full when the second one has run (review of 16 Dec 2026).
+  it("keeps a full quota through the sweep that runs while the quota is still inside its window", () => {
+    const t0 = 130_000_000;
+    allowVerifyAttempt("sweep-clock-ws", t0); // starts the clock of the sweep: the next one is due at t0 + 60 000
+    for (let i = 0; i < 20; i++) expect(allowVerifyAttempt("full-quota-ws", t0 + 30_000)).toBe(true);
+    expect(allowVerifyAttempt("full-quota-ws", t0 + 30_000)).toBe(false); // full
+    // the sweep is due now; the attempts of the quota are 30 seconds old, so it is still full
+    expect(allowVerifyAttempt("full-quota-ws", t0 + 60_000)).toBe(false);
+    // and it is open again once its own window has passed
+    expect(allowVerifyAttempt("full-quota-ws", t0 + 30_000 + 60_001)).toBe(true);
+  });
+
   it("keeps the keys that are still inside their window (control)", () => {
     const t0 = 90_000_000;
     allowVerifyAttempt("keep-ws", t0, "192.0.2.1");
