@@ -8,6 +8,7 @@ import (
 	"github.com/jitsucom/bulker/jitsubase/appbase"
 	"github.com/jitsucom/bulker/jitsubase/jsoniter"
 	"github.com/jitsucom/bulker/jitsubase/safego"
+	"github.com/jitsucom/bulker/jitsubase/utils"
 	"regexp"
 	"strings"
 	"sync"
@@ -36,7 +37,7 @@ func (r *RedisEventsLog) Id() string {
 
 func NewRedisEventsLog(redisUrl, redisTLSCA string, maxLogSize int) (EventsLogService, error) {
 	base := appbase.NewServiceBase(redisEventsLogServiceName)
-	base.Debugf("Creating RedisEventsLog with redisURL: %s", redisUrl)
+	base.Debugf("Creating RedisEventsLog with redisURL: %s", utils.RedactedURL(redisUrl))
 	redisPool := newPool(redisUrl, redisTLSCA)
 	r := RedisEventsLog{
 		Service:               base,
@@ -235,7 +236,11 @@ func newPool(redisURL string, ca string) *redis.Pool {
 		MaxIdle:     3,
 		IdleTimeout: 240 * time.Second,
 		// Dial or DialContext must be set. When both are set, DialContext takes precedence over Dial.
-		Dial: func() (redis.Conn, error) { return redis.DialURL(redisURL, opts...) },
+		Dial: func() (redis.Conn, error) {
+			conn, err := redis.DialURL(redisURL, opts...)
+			// a URL that does not parse comes back inside the error, password included
+			return conn, utils.ErrorWithoutURL(err)
+		},
 	}
 }
 
