@@ -3,7 +3,8 @@ import CredentialsProvider from "next-auth/providers/credentials";
 import { NextAuthOptions, User } from "next-auth";
 import { db } from "./server/db";
 import { OIDCProvider, ParseJSONConfigFromEnv } from "./oidc";
-import { checkHash, requireDefined } from "juava";
+import { requireDefined } from "juava";
+import { checkPasswordAndUpgrade, verifyPassword } from "./server/password";
 import { ApiError } from "./shared/errors";
 import { getServerLog } from "./server/log";
 import { trackAuthEvent, withProductAnalytics } from "./server/telemetry";
@@ -118,7 +119,10 @@ const credentialsProvider =
       const user = await db.prisma().userProfile.findFirst({ where: { email: username }, include: { password: true } });
       if (!user) {
         log.atDebug().log(`Attempt to login with unknown user: ${username}`);
-      } else if (user.password && checkHash(user.password.hash, credentials.password)) {
+      } else if (
+        user.password &&
+        (await checkPasswordAndUpgrade(db.prisma(), user.id, user.password.hash, credentials.password))
+      ) {
         log.atDebug().log(`User ${username} logged in successfully with password`);
         return {
           id: user.id,
@@ -126,6 +130,11 @@ const credentialsProvider =
           email: user.email,
           name: user.name,
         };
+      }
+      // An unknown user, or one without a password, is checked against a dummy hash: the answer takes as long as a real one, so
+      // the time does not tell which emails exist (argon2id is slow enough for that difference to be measured).
+      if (!user || !user.password) {
+        await verifyPassword(undefined, credentials.password);
       }
       if (!user) {
         log.atWarn().log(`Can't proceed with login, ${username} not found`);
