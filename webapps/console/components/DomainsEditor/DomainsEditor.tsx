@@ -483,14 +483,11 @@ export const DomainsEditor: React.FC<
           setAddValue(undefined);
         } catch (e) {
           // The dialog with the DNS record is closed by now, and "Show details" is not reachable from a keyboard: the notification says why the name was not added.
-          // A long message is cut here; the whole of it is in the details.
-          const reason = typeof (e as any)?.message === "string" ? (e as any).message.trim() : "";
-          feedbackError(
-            `Can't add domain ${name}${reason ? `: ${reason.length > 200 ? `${reason.slice(0, 200)}…` : reason}` : ""}`,
-            {
-              error: e,
-            }
-          );
+          // A long message is cut in the middle: the server starts it with the name, so for a long hostname the front is the name and the reason is at the end.
+          // The whole of it is in the details.
+          const full = typeof (e as any)?.message === "string" ? (e as any).message.trim() : "";
+          const reason = full.length > 200 ? `${full.slice(0, 60)}…${full.slice(-130)}` : full;
+          feedbackError(`Can't add domain ${name}${reason ? `: ${reason}` : ""}`, { error: e });
         }
       },
     });

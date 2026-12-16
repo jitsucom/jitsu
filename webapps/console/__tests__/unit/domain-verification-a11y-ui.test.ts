@@ -198,6 +198,20 @@ describe("adding a name that another workspace has verified, under enforce", () 
     expect(message).toContain("taken.example.com");
   });
 
+  // The server's message starts with the name, so for a long hostname the first 200 characters are the name and the reason is at the end (review of 15 Dec 2026).
+  it("keeps the reason when the hostname is long: the cut takes the middle of the message", async () => {
+    const longName = `${"a".repeat(55)}.${"b".repeat(55)}.${"c".repeat(55)}.example.com`; // about 180 characters
+    state.response = { ok: false, reason: "used_by_other_workspace", transferable: true, verification };
+    state.onChange.mockRejectedValueOnce(new Error(`Domain ${longName} is already in use by other workspace`));
+    await addName(longName, "workspace");
+    await waitFor(() => expect(state.confirm).toHaveBeenCalledTimes(1));
+    await state.confirm.mock.calls[0][0].onOk();
+    const message: string = state.feedbackError.mock.calls[0][0];
+    expect(message).toContain("is already in use by other workspace");
+    expect(message).toContain(longName); // the notification still names the domain once, in its own words
+    expect(message.length).toBeLessThan(500);
+  });
+
   it("says no reason when the error has none, and does not print undefined", async () => {
     state.response = { ok: false, reason: "used_by_other_workspace", transferable: true, verification };
     state.onChange.mockRejectedValueOnce("nothing useful");
