@@ -9,8 +9,32 @@ import (
 	"time"
 
 	"github.com/confluentinc/confluent-kafka-go/v2/kafka"
+	"github.com/jitsucom/bulker/jitsubase/appbase"
 	"github.com/stretchr/testify/require"
 )
+
+func TestWeightedPartitionSelectorGroup(t *testing.T) {
+	t.Setenv("INGEST_INSTANCE_ID", "test")
+	t.Setenv("INGEST_WEIGHTED_PARTITION_SELECTOR_LAG_THRESHOLD", "1")
+	t.Setenv("INGEST_KAFKA_CONSUMER_GROUP_ID", "")
+	settings := &appbase.AppSettings{ConfigPath: t.TempDir(), ConfigName: "ingest", ConfigType: "env", EnvPrefix: "INGEST"}
+	for _, tc := range []struct {
+		env, group string
+		enabled    bool
+	}{
+		{"", "rotor", true},
+		{"custom-rotor", "custom-rotor", true},
+		{"rotor-$random", "rotor-$random", false},
+	} {
+		t.Setenv("KAFKA_CONSUMER_GROUP_ID", tc.env)
+		c := &Config{}
+		require.NoError(t, appbase.InitAppConfig(c, settings))
+		require.Equal(t, tc.group, c.KafkaConsumerGroupID)
+		require.Equal(t, tc.enabled, c.weightedPartitionSelectorEnabled())
+		c.WeightedPartitionSelectorLagThreshold = 0
+		require.False(t, c.weightedPartitionSelectorEnabled())
+	}
+}
 
 func TestPartitionLagsOnlyIncludeValidPipelineOffsets(t *testing.T) {
 	topic, other := "functions-pipeline", "shard"
@@ -89,12 +113,15 @@ func TestWeightedRoutingAfterPartitionExpansion(t *testing.T) {
 		t.Skip("set BULKER_TEST_KAFKA_BOOTSTRAP_SERVERS to use an isolated broker")
 	}
 	app := testProducerContext(servers, t.TempDir())
+	topic := "ingest-expansion-" + rand.Text()
+	group := topic + "-rotor"
+	app.config.KafkaDestinationsTopicName = topic
+	app.config.KafkaConsumerGroupID = group
 	app.config.ProducerQueueSize = 100
 	app.config.WeightedPartitionSelectorLagThreshold = 1
 	require.NoError(t, app.initProducers())
 	defer app.closeProducers()
-	topic := "ingest-expansion-" + rand.Text()
-	monitor, err := NewConsumerMonitor(app, topic, topic+"-rotor")
+	monitor, err := NewConsumerMonitor(app)
 	require.NoError(t, err)
 	defer monitor.Close()
 	admin, err := app.producer.NewAdminClient()
@@ -132,4 +159,17 @@ func TestWeightedRoutingAfterPartitionExpansion(t *testing.T) {
 		seen[monitor.SelectPartition()] = true
 		return seen[1] && seen[2]
 	}, 30*time.Second, 50*time.Millisecond)
+
+	// Only the configured group has caught up. Looking up "rotor" would
+	// still count the retained messages on partition zero as backlog.
+	consumer, err := kafka.NewConsumer(&kafka.ConfigMap{"bootstrap.servers": servers, "group.id": group, "enable.auto.commit": false})
+	require.NoError(t, err)
+	defer consumer.Close()
+	committed, err := consumer.CommitOffsets([]kafka.TopicPartition{{Topic: &topic, Partition: 0, Offset: 10}})
+	require.NoError(t, err)
+	require.Len(t, committed, 1)
+	require.NoError(t, committed[0].Error)
+	chooser, err := monitor.partitionWeights(ctx)
+	require.NoError(t, err)
+	require.Nil(t, chooser)
 }

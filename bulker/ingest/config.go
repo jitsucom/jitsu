@@ -84,12 +84,19 @@ type Config struct {
 	// invisible to the client.
 	ErrorOnThrottle bool `mapstructure:"ERROR_ON_THROTTLE" default:"true"`
 
-	WeightedPartitionSelectorLagThreshold int64 `mapstructure:"WEIGHTED_PARTITION_SELECTOR_LAG_THRESHOLD" default:"0"`
+	// Must match Rotor's group when weighted partition selection is enabled.
+	KafkaConsumerGroupID                  string `mapstructure:"KAFKA_CONSUMER_GROUP_ID" default:"rotor"`
+	WeightedPartitionSelectorLagThreshold int64  `mapstructure:"WEIGHTED_PARTITION_SELECTOR_LAG_THRESHOLD" default:"0"`
 	// # GRACEFUL SHUTDOWN
 	//Timeout that give running batch tasks time to finish during shutdown.
 	ShutdownTimeoutSec int `mapstructure:"SHUTDOWN_TIMEOUT_SEC" default:"10"`
 	//Extra delay may be needed. E.g. for metric scrapper to scrape final metrics. So http server will stay active for an extra period.
 	ShutdownExtraDelay int `mapstructure:"SHUTDOWN_EXTRA_DELAY_SEC" default:"5"`
+}
+
+func (ac *Config) weightedPartitionSelectorEnabled() bool {
+	// Rotor expands $random locally, so ingest cannot know which offsets to read.
+	return ac.WeightedPartitionSelectorLagThreshold > 0 && ac.KafkaConsumerGroupID != "" && !strings.Contains(ac.KafkaConsumerGroupID, "$random")
 }
 
 func init() {

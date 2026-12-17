@@ -59,8 +59,8 @@ func (a *Context) InitContext(settings *appbase.AppSettings) error {
 		return err
 	}
 	var partitionSelector kafkabase.PartitionSelector = &kafkabase.DummyPartitionSelector{}
-	if a.config.WeightedPartitionSelectorLagThreshold > 0 {
-		a.consumerMonitor, err = NewConsumerMonitor(a, a.config.KafkaDestinationsTopicName, "rotor")
+	if a.config.weightedPartitionSelectorEnabled() {
+		a.consumerMonitor, err = NewConsumerMonitor(a)
 		if err != nil {
 			a.closeProducers()
 			return err

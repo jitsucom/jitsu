@@ -25,7 +25,7 @@ type ConsumerMonitor struct {
 	done           chan struct{}
 }
 
-func NewConsumerMonitor(appContext *Context, topic, consumerGroupName string) (*ConsumerMonitor, error) {
+func NewConsumerMonitor(appContext *Context) (*ConsumerMonitor, error) {
 	adminClient, err := appContext.producer.NewAdminClient()
 	if err != nil {
 		return nil, err
@@ -34,7 +34,7 @@ func NewConsumerMonitor(appContext *Context, topic, consumerGroupName string) (*
 	// request can stall when Kafka first initializes its group coordinator.
 	// This client never subscribes or commits, so Rotor's assignments stay intact.
 	cfg := maps.Clone(*appContext.kafkaConfig)
-	cfg["group.id"] = consumerGroupName
+	cfg["group.id"] = appContext.config.KafkaConsumerGroupID
 	cfg["enable.auto.commit"] = false
 	offsets, err := kafka.NewConsumer(&cfg)
 	if err != nil {
@@ -45,7 +45,7 @@ func NewConsumerMonitor(appContext *Context, topic, consumerGroupName string) (*
 	tm := &ConsumerMonitor{
 		Service:     appbase.NewServiceBase("topic-monitor"),
 		adminClient: adminClient,
-		topic:       topic,
+		topic:       appContext.config.KafkaDestinationsTopicName,
 		offsets:     offsets,
 		threshold:   appContext.config.WeightedPartitionSelectorLagThreshold,
 		cancel:      cancel,
