@@ -12,7 +12,6 @@ const mocks = vi.hoisted(() => ({ findUnique: vi.fn() }));
 vi.mock("../../lib/server/db", () => ({
   db: { prisma: () => ({ source_spec: { findUnique: mocks.findUnique } }) },
 }));
-
 import { applyServiceSpecDefaults, serviceUnmaskOptions } from "../../lib/schema/service-defaults";
 import { changedConnectionTargets, unmaskSecretsFromOriginal } from "../../lib/schema/secrets";
 import { getConfigObjectType } from "../../lib/schema/config-objects";
@@ -353,5 +352,71 @@ describe("when no field kinds are known, only the stored secret positions", () =
   it("accepts the same secret masked, and a typed secret that is no address", () => {
     expect(changed({ connection_uri: MASKED_SECRET, password: MASKED_SECRET, host: "db.example.com" })).toEqual([]);
     expect(changed({ connection_uri: MASKED_SECRET, password: "a-new-password", host: "db.example.com" })).toEqual([]);
+  });
+});
+
+// Review round 7: a list below a secret object, and a service with no usable spec.
+describe("a list below a secret object", () => {
+  const spec = specOf({
+    password: { type: "string", airbyte_secret: true },
+    creds: {
+      type: "object",
+      airbyte_secret: true,
+      properties: { items: { type: "array", items: { type: "string" } } },
+    },
+  });
+  const stored = service({ password: "PW", creds: { items: ["alpha", "beta"] } });
+  const unmask = async (credentials: any) =>
+    unmaskSecretsFromOriginal(service(credentials), stored, stored, await serviceUnmaskOptions("service", stored));
+
+  it("answers a right and a wrong guess of an entry the same way: what is inside a secret is as secret", async () => {
+    specsByVersion({ "1.0.0": spec });
+    const guess = (second: string) =>
+      outcome(() => unmask({ password: MASKED_SECRET, creds: { items: [MASKED_SECRET, second] } }));
+    expect(await guess("gamma")).toBe(await guess("beta"));
+  });
+
+  it("restores the list when it is masked all the way through", async () => {
+    specsByVersion({ "1.0.0": spec });
+    await expect(
+      unmask({ password: MASKED_SECRET, creds: { items: [MASKED_SECRET, MASKED_SECRET] } })
+    ).resolves.toMatchObject({ credentials: { password: "PW", creds: { items: ["alpha", "beta"] } } });
+  });
+});
+
+describe("a service with no usable spec", () => {
+  const stored = service({ host: "db.example.com", password: "PW" });
+  const check = async (credentials: any) =>
+    unmaskSecretsFromOriginal(service(credentials), stored, stored, await serviceUnmaskOptions("service", stored));
+
+  it("answers a right and a wrong guess of a plain host the same way: the read masked it", async () => {
+    mocks.findUnique.mockResolvedValue(null);
+    const guess = (host: string) => outcome(() => check({ host, password: MASKED_SECRET }));
+    const right = await guess("db.example.com");
+    expect(await guess("db.other.com")).toBe(right);
+    expect(right).toMatch(/^rejected: .*credentials\.host changed/);
+  });
+
+  it("restores everything when it all comes back masked, and takes a typed value that is no address", async () => {
+    mocks.findUnique.mockResolvedValue(null);
+    await expect(check({ host: MASKED_SECRET, password: MASKED_SECRET })).resolves.toMatchObject({
+      credentials: { host: "db.example.com", password: "PW" },
+    });
+    await expect(check({ host: MASKED_SECRET, password: "a-new-password" })).resolves.toMatchObject({
+      credentials: { host: "db.example.com", password: "a-new-password" },
+    });
+  });
+
+  it("treats a spec that is missing or unusable as no spec at all: every credential is a stored secret", async () => {
+    for (const arrange of [
+      () => mocks.findUnique.mockResolvedValue(null),
+      () => mocks.findUnique.mockResolvedValue({ specs: { connectionSpecification: {} } }),
+    ]) {
+      arrange();
+      expect(await serviceUnmaskOptions("service", stored)).toMatchObject({ allSecret: true });
+    }
+    // any other type, and a service that names no package, have no connector to ask
+    expect(await serviceUnmaskOptions("destination", stored)).toEqual({});
+    expect(await serviceUnmaskOptions("service", { credentials: {} })).toEqual({});
   });
 });

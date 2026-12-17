@@ -10,6 +10,7 @@ import { getLog } from "juava";
 import { DateEditor, NumberEditor, PasswordEditor, SelectEditor, StringArray, TextEditor } from "./Editors";
 import { Htmlizer } from "../Htmlizer/Htmlizer";
 import { pickOneOfOption } from "../../lib/schema/one-of";
+import { validateOnCopy } from "../../lib/schema/masked-errors";
 
 const log = getLog("SchemaForm");
 const ajv = new Ajv({ allErrors: false, strictSchema: false, useDefaults: true, allowUnionTypes: true });
@@ -51,7 +52,7 @@ export const SchemaForm: React.FC<{
             fieldSchema.type = fieldSchema.type.map(t => (t === null ? "null" : t));
           }
           const validate = ajv.compile(fieldSchema);
-          if (!validate(value)) {
+          if (!validateOnCopy(validate, value)) {
             //show only one error message for the field
             return validate.errors?.[0].message;
           }

@@ -1,7 +1,8 @@
 import Ajv from "ajv";
 import { describe, expect, it } from "vitest";
 import { MASKED_SECRET } from "../../lib/schema/destinations";
-import { validateKeepingMasks, withoutMaskedFieldErrors } from "../../lib/schema/masked-errors";
+import { validateKeepingMasks, validateOnCopy, withoutMaskedFieldErrors } from "../../lib/schema/masked-errors";
+import { unmaskSecretsFromOriginal } from "../../lib/schema/secrets";
 
 // JITSU-284: the editor keeps the credentials from the first response, where a missing spec masked every value (a port
 // became a string), and checks them against the spec once it has arrived.
@@ -577,5 +578,51 @@ describe("uniqueItems next to a masked choice, and on long lists", () => {
     const { errors, ms } = timed({ names: [MASKED_SECRET, MASKED_SECRET, ...names, "item-7"] });
     expect(errors.map(e => e.keyword)).toEqual(["uniqueItems"]);
     expect(ms).toBeLessThan(1000);
+  });
+});
+
+// JITSU-284 (review): the form validates the live value while it renders, and an Ajv that inserts defaults writes them into
+// what it checks. A masked list that gains a key the stored rows do not have is no longer untouched.
+describe("validateOnCopy", () => {
+  const rows = {
+    type: "array",
+    items: {
+      type: "object",
+      properties: { token: { type: "string" }, active: { type: "boolean", default: false } },
+    },
+  };
+  const compile = () =>
+    new Ajv({ allErrors: false, strictSchema: false, useDefaults: true, allowUnionTypes: true }).compile(rows);
+
+  it("leaves a value that holds a mask as it was, defaults and all", () => {
+    const live = [{ token: MASKED_SECRET }];
+    expect(validateOnCopy(compile(), live)).toBe(true);
+    expect(live).toEqual([{ token: MASKED_SECRET }]);
+  });
+
+  it("keeps the old behaviour for a value without a mask: Ajv adds the defaults to it", () => {
+    const live = [{ token: "typed" }];
+    expect(validateOnCopy(compile(), live)).toBe(true);
+    expect(live).toEqual([{ token: "typed", active: false }]);
+  });
+
+  it("still reports an invalid value that holds a mask", () => {
+    expect(validateOnCopy(compile(), [{ token: MASKED_SECRET, active: "yes" }])).toBe(false);
+  });
+
+  it("lets the server keep the untouched list, which a validation on the live value made unrecognisable", () => {
+    const stored = { id: "s", type: "service", package: "p", version: "1", credentials: { rows: [{ token: "T1" }] } };
+    const options = { isSecretAt: (keys: string[]) => keys[keys.length - 1] === "token" };
+    const submitted = (rowsValue: any) => ({ ...stored, credentials: { rows: rowsValue } });
+
+    const copied = [{ token: MASKED_SECRET }];
+    validateOnCopy(compile(), copied);
+    expect(unmaskSecretsFromOriginal(submitted(copied), stored, stored, options).credentials.rows).toEqual([
+      { token: "T1" },
+    ]);
+
+    const written = [{ token: MASKED_SECRET }];
+    compile()(written); // what the form did before: the default lands in the live row
+    expect(() => unmaskSecretsFromOriginal(submitted(written), stored, stored, options)).toThrow(/list was changed/);
   });
 });

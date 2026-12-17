@@ -693,17 +693,30 @@ export type UnmaskOptions = {
    * classifies the fields, but the submitted one supplies the defaults, so a field that is a target in either is one.
    */
   submittedKinds?: ServiceFieldKinds;
+  /**
+   * A service with no usable connector spec: nothing says which values are secret, so every value under `credentials` is
+   * (it is all masked on read). A plain value supplied for an address is then never compared with the stored one.
+   */
+  allSecret?: boolean;
 };
+
+/** Whether the position holds a stored secret: a position of the stored secret paths, or any credential when none is known */
+const isStoredSecretAt = (options: UnmaskOptions, keys: (string | number)[]): boolean =>
+  options.isSecretAt?.(keys.map(String)) === true || (options.allSecret === true && keys[0] === "credentials");
 
 /** A bare `ServiceFieldKinds` (the JITSU-285 callers) is the same as `{ kinds }`. */
 export function asUnmaskOptions(arg?: UnmaskOptions | ServiceFieldKinds): UnmaskOptions {
   return arg instanceof ServiceFieldKinds ? { kinds: arg } : arg ?? {};
 }
 
-/** `isSecretAt` for a list of secret paths: the dotted ones of a spec and the key lists of the stored arrays' entries */
+/**
+ * `isSecretAt` for a list of secret paths: the dotted ones of a spec and the key lists of the stored arrays' entries. What is
+ * inside a secret is as secret, so a position is secret when it or any parent of it is on the list (a list below a secret
+ * object is not public because the spec names only the object).
+ */
 export function secretPositions(paths: SecretPath[]): (keys: string[]) => boolean {
   const known = new Set(paths.map(path => JSON.stringify(typeof path === "string" ? path.split(".") : path)));
-  return keys => known.has(JSON.stringify(keys));
+  return keys => keys.some((_key, i) => known.has(JSON.stringify(keys.slice(0, i + 1))));
 }
 
 const targetsChanged = (changed: string[]) =>
@@ -928,9 +941,10 @@ const targetMatcherFor = (
     if (kinds) {
       return specMatcher(kinds, submittedKinds, secretTargets);
     }
-    // no usable field kinds: the names decide, and a stored secret that is named like an address is still not to be replaced
+    // no usable field kinds: the names decide (the loose name rule, nothing is known about the connector), and a stored
+    // secret that is named like an address is still not to be replaced
     return secretTargets
-      ? { ...nameMatcher, isSecretTarget: (key, _path, storedSecret) => storedSecret && isAddressName(key) }
+      ? { ...nameMatcher, isSecretTarget: (key, path, storedSecret) => storedSecret && nameMatcher.isTarget(key, path) }
       : nameMatcher;
   }
   const keys = new Set(getDestinationTargetKeys(type));
@@ -1019,7 +1033,7 @@ export function assertNoSecretTargetsAdded(
       if (isPlainObject(value) || Array.isArray(value)) {
         return added(value, currentPath);
       }
-      const storedSecret = options.isSecretAt?.(currentPath.map(String)) === true;
+      const storedSecret = isStoredSecretAt(options, currentPath);
       return get(before, currentPath) === undefined &&
         !isEmptyValue(value) &&
         !isEmptyValue(get(original, currentPath)) &&
@@ -1086,8 +1100,7 @@ function findChangedTargets(
     // a position the stored secret paths mark is a stored secret, whatever any spec calls the field (the field kinds do not
     // cover the entries of lists): its value is never compared with the stored one, that would tell a right guess from a wrong
     // (a list of targets is one value, compared as before: its masks are read by `sameExceptMasks` below)
-    const storedSecret =
-      !isPlainObject(value) && !Array.isArray(value) && options.isSecretAt?.(currentPath.map(String)) === true;
+    const storedSecret = !isPlainObject(value) && !Array.isArray(value) && isStoredSecretAt(options, currentPath);
     if (!isTarget || storedSecret) {
       // a secret address that arrives as a value was typed by the caller: the stored secrets must not go to it
       return matcher.isSecretTarget?.(key, path, storedSecret) && !isEmptyValue(value) ? [currentPath.join(".")] : [];

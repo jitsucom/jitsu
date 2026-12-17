@@ -104,13 +104,14 @@ async function secretPositionOptions(type: string, stored: any): Promise<UnmaskO
   if (type !== "service" || typeof stored?.package !== "string" || typeof stored?.version !== "string") {
     return {};
   }
+  // without a usable spec nothing says which value is secret: all of them are, as the read masks them all
   try {
     if (!(await usableSpec(stored.package, stored.version))) {
-      return {};
+      return { allSecret: true };
     }
     return { isSecretAt: secretPositions(await getServiceSecretPaths(stored.package, stored.version, stored)) };
   } catch {
-    return {};
+    return { allSecret: true };
   }
 }
 

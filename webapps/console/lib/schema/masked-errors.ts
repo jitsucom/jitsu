@@ -250,6 +250,15 @@ function isMaskOnlyDuplicate(error: FieldError, credentials: any): boolean {
 }
 
 /**
+ * Runs a compiled validator on the value, or on a copy of it when it holds a mask. An Ajv that inserts schema defaults writes
+ * them into what it checks, and a masked list that gains a key the stored rows do not have is no longer "untouched": the
+ * server refuses to keep it. The form validates the live value while it renders, so it must not be the one written to.
+ */
+export function validateOnCopy(validate: (data: any) => boolean, value: any): boolean {
+  return validate(hasMask(value) ? JSON.parse(JSON.stringify(value)) : value);
+}
+
+/**
  * Checks credentials with a compiled Ajv validator and returns the errors that are not about a masked field.
  * The editor's Ajv inserts schema defaults into what it checks, and that is what gets submitted. With masks in it, a
  * conditional schema reads the mask where the stored value was (`mode` masked, so `if mode is manual` is false) and
