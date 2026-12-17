@@ -87,7 +87,9 @@ describe("triggerSourceCheck with masked credentials", () => {
 
   it("is unchanged when the spec is not usable", async () => {
     mocks.findUnique.mockResolvedValue(null);
-    await check({ ...stored, credentials: { host: "h", password: MASKED_SECRET } });
+    // with no usable spec the editor gets every credential masked, the host too, and sends them back as they are. A plain host
+    // next to a masked password is a value someone typed: it is not compared with the hidden one (that would tell a right guess)
+    await check({ ...stored, credentials: { host: MASKED_SECRET, password: MASKED_SECRET } });
     expect(sent().credentials).toEqual({ host: "h", password: "real" });
   });
 });
