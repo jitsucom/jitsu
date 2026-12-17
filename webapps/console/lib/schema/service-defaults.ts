@@ -118,11 +118,17 @@ export async function applyServiceSpecDefaults<T>(type: string, object: T, compa
   }
   const withDefaults = await withServiceSpecDefaults(object as any);
   if (withDefaults !== object && comparedWith) {
-    // the classification of the stored service: its connector spec says which fields are targets and which are secret
+    // the classification of the stored service: its connector spec says which fields are targets and which are secret.
+    // The defaults come from the submitted version, which can classify a field otherwise (a closed list of labels that
+    // became a URL with a default), so a field that either version calls a target is one
+    const options = await serviceUnmaskOptions(type, comparedWith);
+    const differentVersion =
+      (withDefaults as any).package !== comparedWith.package || (withDefaults as any).version !== comparedWith.version;
+    const submittedKinds = differentVersion ? await serviceTargetKindsOf(withDefaults) : undefined;
     assertTargetsUnchanged(
       withDefaults,
       await withServiceSpecDefaults(comparedWith),
-      await serviceUnmaskOptions(type, comparedWith)
+      submittedKinds ? { ...options, submittedKinds } : options
     );
   }
   return withDefaults as T;

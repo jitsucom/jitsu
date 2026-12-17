@@ -679,6 +679,11 @@ export type UnmaskOptions = {
   isSecretAt?: (keys: string[]) => boolean;
   /** what the connector spec says about each field of the service (JITSU-285): which fields move the connection */
   kinds?: ServiceFieldKinds;
+  /**
+   * The kinds of the connector version the submitted service names, when it is not the stored version: the stored spec
+   * classifies the fields, but the submitted one supplies the defaults, so a field that is a target in either is one.
+   */
+  submittedKinds?: ServiceFieldKinds;
 };
 
 /** A bare `ServiceFieldKinds` (the JITSU-285 callers) is the same as `{ kinds }`. */
@@ -826,6 +831,12 @@ type TargetMatcher = {
   isSpecDefault?: (key: string, path: (string | number)[], value: unknown) => boolean;
   /** a target is compared as one value (a list of hosts, a parameters object), not looked into */
   isOneValue: (value: any) => boolean;
+  /**
+   * A field the spec marks secret whose name says it is an address (a connector can mark `api_url` secret because it
+   * holds credentials, and still send the saved key to it). Its value is never compared with the stored one: a member
+   * could tell a right guess from a wrong one. Only a supplied (not masked) value counts, as a change.
+   */
+  isSecretTarget?: (key: string, path: (string | number)[]) => boolean;
 };
 
 const nameMatcher: TargetMatcher = {
@@ -840,11 +851,16 @@ const specPath = (path: (string | number)[]) => path.filter(segment => typeof se
  * A service whose connector spec is known (JITSU-285): the spec says which fields cannot move the connection (dates, closed lists, numbers), every other
  * free-form string is a target unless its name is on the reviewed list of harmless names, and a field the spec does not know falls back to the name rule.
  */
-const specMatcher = (kinds: ServiceFieldKinds): TargetMatcher => ({
-  isTarget: (key, path) => {
-    const kind = kinds.get(specPath([...path, key]));
+const specMatcher = (
+  kinds: ServiceFieldKinds,
+  submittedKinds?: ServiceFieldKinds,
+  secretTargets = false
+): TargetMatcher => {
+  // what one version's spec says about a field: undefined when it does not know the field
+  const targetBy = (known: ServiceFieldKinds, key: string, path: (string | number)[]): boolean | undefined => {
+    const kind = known.get(specPath([...path, key]));
     if (kind === undefined) {
-      return nameMatcher.isTarget(key, path);
+      return undefined;
     }
     // a choice between hosts is a target by what it is, whatever its name
     if (kind === "selector") {
@@ -852,13 +868,28 @@ const specMatcher = (kinds: ServiceFieldKinds): TargetMatcher => ({
     }
     // TLS material says how to trust the target, not where it is (as in the name rule)
     return kind === "free" && !TLS_KEY.test(key) && !HARMLESS_FIELD_NAMES.has(key.toLowerCase());
-  },
-  isSpecDefault: (key, path, value) => {
-    const fallback = kinds.defaults.get(specPath([...path, key]));
-    return fallback !== undefined && isEqual(fallback, value);
-  },
-  isOneValue: isValueList,
-});
+  };
+  return {
+    isTarget: (key, path) => {
+      const verdicts = [targetBy(kinds, key, path), submittedKinds && targetBy(submittedKinds, key, path)].filter(
+        (verdict): verdict is boolean => verdict !== undefined
+      );
+      // a field no spec knows falls back to the name rule; otherwise it is a target when either version says so
+      return verdicts.length === 0 ? nameMatcher.isTarget(key, path) : verdicts.some(Boolean);
+    },
+    isSecretTarget: secretTargets
+      ? (key, path) =>
+          nameMatcher.isTarget(key, path) &&
+          [kinds, submittedKinds].some(known => known?.get(specPath([...path, key])) === "secret")
+      : undefined,
+    // the stored version's defaults only: a field the submitted version adds with a default is a change, not a default
+    isSpecDefault: (key, path, value) => {
+      const fallback = kinds.defaults.get(specPath([...path, key]));
+      return fallback !== undefined && isEqual(fallback, value);
+    },
+    isOneValue: isValueList,
+  };
+};
 
 /**
  * Which fields are targets in these objects. A destination of a known type uses the fields its schema marks, at the top
@@ -868,11 +899,17 @@ const specMatcher = (kinds: ServiceFieldKinds): TargetMatcher => ({
  * `destinationType: "postgres"` to a service so that its nested `credentials.host` is not looked at; a submitted type
  * that differs from the stored one gets the stricter field-name rule too.
  */
-const targetMatcherFor = (updated: any, original: any, kinds?: ServiceFieldKinds): TargetMatcher => {
+const targetMatcherFor = (
+  updated: any,
+  original: any,
+  kinds?: ServiceFieldKinds,
+  submittedKinds?: ServiceFieldKinds,
+  secretTargets = false
+): TargetMatcher => {
   const type = original?.destinationType;
   const submitted = updated?.destinationType;
   if (typeof type !== "string" || !coreDestinationsMap[type] || (submitted !== undefined && submitted !== type)) {
-    return kinds ? specMatcher(kinds) : nameMatcher;
+    return kinds ? specMatcher(kinds, submittedKinds, secretTargets) : nameMatcher;
   }
   const keys = new Set(getDestinationTargetKeys(type));
   return { isTarget: (key, path) => path.length === 0 && keys.has(key), isOneValue: () => true };
@@ -893,7 +930,13 @@ export function changedConnectionTargets(
     ? [
         ...changedDestinationType(object, original),
         ...changedServiceImage(object, original),
-        ...findChangedTargets(object, original, [], targetMatcherFor(object, original, options.kinds), options),
+        ...findChangedTargets(
+          object,
+          original,
+          [],
+          targetMatcherFor(object, original, options.kinds, options.submittedKinds, true),
+          options
+        ),
       ]
     : [];
 }
@@ -915,7 +958,13 @@ export function assertTargetsUnchanged(
   const changed = [
     ...changedDestinationType(object, original),
     ...changedServiceImage(object, original),
-    ...findChangedTargets(object, original, [], targetMatcherFor(object, original, options.kinds), options),
+    ...findChangedTargets(
+      object,
+      original,
+      [],
+      targetMatcherFor(object, original, options.kinds, options.submittedKinds),
+      options
+    ),
   ];
   if (changed.length > 0) {
     throw targetsChanged(changed);
@@ -968,8 +1017,13 @@ function findChangedTargets(
     if ((isPlainObject(value) || Array.isArray(value)) && !(isTarget && matcher.isOneValue(value))) {
       return findChangedTargets(value, original, currentPath, matcher, options);
     }
-    if (value === MASKED_SECRET || !isTarget) {
+    if (value === MASKED_SECRET) {
       return [];
+    }
+    if (!isTarget) {
+      // a secret address that arrives as a value was typed by the caller: the stored secrets must not go to it, and it is
+      // not compared with the stored one (that would tell a right guess from a wrong one)
+      return matcher.isSecretTarget?.(key, path) && !isEmptyValue(value) ? [currentPath.join(".")] : [];
     }
     const before = get(original, currentPath);
     // an empty optional target is the same as an omitted one (S3 `endpoint: ""` is the default AWS endpoint)
@@ -1134,7 +1188,11 @@ export function assertSecretsStayWithTarget(
   secretPaths: SecretPath[],
   optionsOrKinds?: UnmaskOptions | ServiceFieldKinds
 ): void {
-  const changed = changedTargetFieldsBetween(merged, original, asUnmaskOptions(optionsOrKinds).kinds);
+  const kinds = asUnmaskOptions(optionsOrKinds).kinds;
+  const changed = [
+    ...changedTargetFieldsBetween(merged, original, kinds),
+    ...suppliedSecretTargets(original, patch, secretPaths, kinds),
+  ];
   const breakers = connectionStringBreakers(merged, original);
   if (changed.length === 0 && breakers.fields.length === 0) {
     return;
@@ -1167,6 +1225,37 @@ export function assertSecretsStayWithTarget(
       { status: 400 }
     );
   }
+}
+
+/**
+ * A service field its connector spec marks secret that is also an address (`api_url` that holds credentials): the patch
+ * supplies a value for it. It is not compared with the stored one (that would tell a caller whether a guess is right), a
+ * value that arrives counts as a new address, so the other stored secrets must be entered again. A mask keeps it as it was.
+ */
+function suppliedSecretTargets(
+  original: any,
+  patch: any,
+  secretPaths: SecretPath[],
+  kinds?: ServiceFieldKinds
+): string[] {
+  if (!kinds) {
+    return [];
+  }
+  return secretPaths
+    .filter(path => {
+      const keys = keysOf(path);
+      const key = keys[keys.length - 1];
+      if (
+        !nameMatcher.isTarget(key, []) ||
+        kinds.get(specPath(keys)) !== "secret" ||
+        isEmptyValue(valueAt(original, path))
+      ) {
+        return false;
+      }
+      const supplied = Array.isArray(path) ? getOwn(patch, path) : get(patch, keys);
+      return !isEmptyValue(supplied) && typeof supplied === "string" && supplied !== MASKED_SECRET;
+    })
+    .map(labelOf);
 }
 
 /**
