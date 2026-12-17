@@ -576,7 +576,7 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
             .log(
               `Request for ${req.method} ${loggableUrl(req.url)} failed - ${escapeControlCharacters(
                 JSON.stringify(loggableResponseObject(e.responseObject))
-              )}: ${errorBody.message}`
+              )}: ${escapeControlCharacters(String(errorBody.message))}`
             );
         }
         res.status(status).send(errorBody);
