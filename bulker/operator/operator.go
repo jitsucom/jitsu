@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -1837,7 +1836,6 @@ func (o *Operator) reconcileHPALimits(ctx context.Context, desired, existing map
 		}
 		overridden := hpa.Annotations[annotationHPAMaxOverride] != ""
 		savedMax := hpa.Annotations[annotationHPAMaxBeforeFloor]
-		previousFloor := hpa.Spec.MinReplicas
 		_, configured := o.config.maxReplicasByDeployment[id]
 		floorChanged := false
 		data, live := desired[id], existing[id]
@@ -1861,22 +1859,14 @@ func (o *Operator) reconcileHPALimits(ctx context.Context, desired, existing map
 			// live floor for both changed and removed overrides during handoff.
 			continue
 		}
-		if !floorChanged && !overridden && !configured {
+		if !floorChanged && !overridden && !configured && savedMax == "" {
 			continue
 		}
 		previous := hpa.Spec.MaxReplicas
 		if configured || overridden {
 			o.config.setHPAMaxReplicas(id, hpa)
 		} else {
-			// Restore a temporarily raised ceiling unless someone has since
-			// tuned the live maximum independently of the floor.
-			limit := previous
-			if savedMax != "" && previousFloor != nil && previous == *previousFloor {
-				if saved, err := strconv.ParseInt(savedMax, 10, 32); err == nil && saved > 0 {
-					limit = int32(saved)
-				}
-			}
-			setHPABoundedMax(hpa, limit)
+			o.config.restoreHPAMax(hpa, savedMax)
 		}
 		if !floorChanged && hpa.Spec.MaxReplicas == previous && overridden == (hpa.Annotations[annotationHPAMaxOverride] != "") &&
 			savedMax == hpa.Annotations[annotationHPAMaxBeforeFloor] {
@@ -1919,7 +1909,7 @@ func (c *Config) setHPAMaxReplicas(id string, hpa *autoscalingv2.HorizontalPodAu
 	if !ok {
 		limit = c.HPAMaxReplicas
 	}
-	setHPABoundedMax(hpa, limit)
+	setHPABoundedMax(hpa, limit, !ok)
 	if ok {
 		if hpa.Annotations == nil {
 			hpa.Annotations = make(map[string]string)
@@ -1930,16 +1920,44 @@ func (c *Config) setHPAMaxReplicas(id string, hpa *autoscalingv2.HorizontalPodAu
 	}
 }
 
-// Kubernetes requires maxReplicas >= minReplicas. Keep the unclamped limit
-// on the HPA so a later floor decrease can restore it across operator restarts.
-func setHPABoundedMax(hpa *autoscalingv2.HorizontalPodAutoscaler, limit int32) {
+// A temporary increase belongs to the operator only while the live maximum
+// matches the value it wrote. A missing manual limit means follow global policy.
+type hpaMaxClamp struct {
+	Applied int32 `json:"applied"`
+	Manual  int32 `json:"manual,omitempty"`
+}
+
+func (c *Config) restoreHPAMax(hpa *autoscalingv2.HorizontalPodAutoscaler, saved string) {
+	limit := hpa.Spec.MaxReplicas
+	// Unmarked HPAs may have a manually tuned ceiling.
+	global := saved == "" && limit == c.HPAMaxReplicas
+	var clamp hpaMaxClamp
+	if saved != "" && json.Unmarshal([]byte(saved), &clamp) == nil && clamp.Applied == limit && clamp.Manual >= 0 {
+		global = clamp.Manual == 0
+		if global {
+			limit = c.HPAMaxReplicas
+		} else {
+			limit = clamp.Manual
+		}
+	}
+	setHPABoundedMax(hpa, limit, global)
+}
+
+// Kubernetes requires maxReplicas >= minReplicas. Persist the reason for a
+// temporary increase so a restart can restore the right policy.
+func setHPABoundedMax(hpa *autoscalingv2.HorizontalPodAutoscaler, limit int32, global bool) {
 	hpa.Spec.MaxReplicas = limit
 	if hpa.Spec.MinReplicas != nil && limit < *hpa.Spec.MinReplicas {
 		if hpa.Annotations == nil {
 			hpa.Annotations = make(map[string]string)
 		}
-		hpa.Annotations[annotationHPAMaxBeforeFloor] = strconv.Itoa(int(limit))
-		hpa.Spec.MaxReplicas = *hpa.Spec.MinReplicas
+		clamp := hpaMaxClamp{Applied: *hpa.Spec.MinReplicas}
+		if !global {
+			clamp.Manual = limit
+		}
+		encoded, _ := json.Marshal(clamp)
+		hpa.Annotations[annotationHPAMaxBeforeFloor] = string(encoded)
+		hpa.Spec.MaxReplicas = clamp.Applied
 	} else {
 		delete(hpa.Annotations, annotationHPAMaxBeforeFloor)
 	}

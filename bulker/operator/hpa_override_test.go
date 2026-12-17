@@ -110,7 +110,11 @@ func TestHPAMaxByDeployment(t *testing.T) {
 	c.HPAMaxReplicas = 3
 	reconcile(1)
 	check("heavy", c.MinReplicasPremium, false)
+	reconcile(0)
 	c.HPAMaxReplicas = 80
+	reconcile(1)
+	check("heavy", 80, false)
+	reconcile(0)
 
 	// The remaining HPA still has its old floor. Apply the new class minimum
 	// before evaluating a ceiling between the old and new floors.
@@ -156,17 +160,23 @@ func TestHPAMaxByDeployment(t *testing.T) {
 
 func TestHPACeilingAfterPremiumMinimumChanges(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		globalMax int32
-		manualMax int32
-		wantMax   int32
-		retuned   int32
-		restored  int32
+		name       string
+		globalMax  int32
+		manualMax  int32
+		wantMax    int32
+		retuned    int32
+		retunedMin int32
+		newGlobal  int32
+		restored   int32
 	}{
 		{name: "removed override falls back to global", globalMax: 6, wantMax: 8, restored: 6},
 		{name: "preserve manual ceiling", globalMax: 80, manualMax: 96, wantMax: 96, restored: 96},
 		{name: "temporarily raise manual ceiling", globalMax: 80, manualMax: 6, wantMax: 8, restored: 6},
 		{name: "keep manual change while clamped", globalMax: 6, wantMax: 8, retuned: 24, restored: 24},
+		{name: "keep manual change to both bounds", globalMax: 6, wantMax: 8, retunedMin: 12, retuned: 12, restored: 12},
+		{name: "restore current global after override removal", globalMax: 6, wantMax: 8, newGlobal: 8, restored: 8},
+		{name: "apply higher global with unchanged floor", globalMax: 6, wantMax: 8, newGlobal: 16, restored: 16},
+		{name: "keep manual ceiling across global changes", globalMax: 80, manualMax: 6, wantMax: 8, newGlobal: 12, restored: 6},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -208,12 +218,20 @@ func TestHPACeilingAfterPremiumMinimumChanges(t *testing.T) {
 			}
 			if tc.retuned != 0 {
 				h.Spec.MaxReplicas = tc.retuned
+				if tc.retunedMin != 0 {
+					h.Spec.MinReplicas = &tc.retunedMin
+				}
 				if _, err := hpas.Update(ctx, h, metav1.UpdateOptions{}); err != nil {
 					t.Fatal(err)
 				}
 			}
+			// The Deployment can have the new hash while the HPA update failed.
+			// The HPA-only pass must converge using the current configuration.
+			if tc.newGlobal != 0 {
+				c.HPAMaxReplicas = tc.newGlobal
+			}
 			// Multiple floor changes must not replace the original ceiling with an intermediate one.
-			for _, floor := range []int32{10, 7, 4} {
+			for _, floor := range []int32{8, 10, 7, 4} {
 				c.MinReplicasPremium = floor
 				if err := op.reconcileHPALimits(ctx, deployments, deployments); err != nil {
 					t.Fatal(err)
