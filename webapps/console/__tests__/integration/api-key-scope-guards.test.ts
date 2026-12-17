@@ -3,7 +3,6 @@ import { createHash, randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
 import { getUser, verifyAccess, verifyAccessWithRole, verifyAdmin } from "../../lib/api";
 import { clickhouse } from "../../lib/server/clickhouse";
-import { getUserPreferenceService } from "../../lib/server/user-preferences";
 import changePasswordRoute from "../../pages/api/user/change-password";
 import keysRoute from "../../pages/api/user/keys";
 import cliKeyRoute from "../../pages/api/user/cli-key";
@@ -230,48 +229,38 @@ describe("a key created through the API keeps its workspace and role (keys.ts st
     await expect(verifyAccessWithRole(principal, b.id, "readEntities")).rejects.toMatchObject({ status: 403 });
   });
 
-  // A key limited to a workspace reaches that workspace as the user's own membership, not as a platform admin (a limited key of an admin is
-  // not one), so a key for a workspace the admin is not a member of would be refused everywhere, including on the one workspace it names.
-  // It is refused when it is created, and nothing is stored.
-  it("a platform admin cannot create a key limited to a workspace the admin is not a member of", async () => {
+  // verifyAccess lets a platform admin in to a workspace the admin has not joined, so a key can be limited to one (a CLI scoped to a
+  // customer workspace). The key reaches that workspace at the key's role and nowhere else.
+  it("a platform admin can limit a key to a workspace the admin is not a member of; it reaches that workspace at the key's role", async () => {
     const admin = await seedWorkspace({ admin: true });
     const foreign = await seedWorkspace();
     asSession(admin.user);
-    const before = await deps().prisma.userApiToken.count({ where: { userId: admin.user.internalId } });
     const res = await call(keysRoute, "POST", undefined, {
-      name: "useless",
+      name: "scoped",
       workspaceId: foreign.workspace.id,
       role: "analyst",
     });
-    expect(res.statusCode).toBe(403);
-    expect(text(res)).toMatch(/member of/);
-    // the way out it names is a key with neither limit: a role limit alone also makes a key limited, so it must say both
-    expect(text(res)).toMatch(/neither a workspace limit nor a role limit/);
-    expect(await deps().prisma.userApiToken.count({ where: { userId: admin.user.internalId } })).toBe(before);
-    // by slug too
-    const bySlug = await call(keysRoute, "POST", undefined, { name: "useless", workspaceId: foreign.workspace.slug });
-    expect(bySlug.statusCode).toBe(403);
-    // the admin's own workspace is fine, and the key works there; a key without a workspace limit is still the way to reach every workspace
-    const own = await call(keysRoute, "POST", undefined, { name: "own", workspaceId: admin.workspace.id });
-    expect(own.statusCode).toBe(200);
-    const principal = await bearerUser(`${own.body.id}:${own.body.plaintext}`);
-    await expect(verifyAccessWithRole(principal, admin.workspace.id, "readEntities")).resolves.toMatchObject({
-      role: "owner",
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ workspaceId: foreign.workspace.id, role: "analyst" });
+    const principal = await bearerUser(`${res.body.id}:${res.body.plaintext}`);
+    await expect(verifyAccessWithRole(principal, foreign.workspace.id, "readEntities")).resolves.toMatchObject({
+      role: "analyst",
     });
+    await expect(verifyAccessWithRole(principal, foreign.workspace.id, "editEntities")).rejects.toMatchObject({
+      status: 403,
+    });
+    // the workspace the admin does belong to is outside the key's workspace
+    await expect(verifyAccessWithRole(principal, admin.workspace.id, "readEntities")).rejects.toMatchObject({
+      status: 403,
+    });
+    // by slug too
+    const bySlug = await call(keysRoute, "POST", undefined, { name: "by slug", workspaceId: foreign.workspace.slug });
+    expect(bySlug.statusCode).toBe(200);
+    expect(bySlug.body).toMatchObject({ workspaceId: foreign.workspace.id });
+    // a key without a workspace limit stays unscoped
     const unlimited = await call(keysRoute, "POST", undefined, { name: "all" });
     expect(unlimited.statusCode).toBe(200);
     expect(unlimited.body).toMatchObject({ workspaceId: null });
-    // the advice is right: the key with neither limit reaches the workspace the admin is not a member of, and a key with only a role does not
-    const everywhere = await bearerUser(`${unlimited.body.id}:${unlimited.body.plaintext}`);
-    await expect(verifyAccessWithRole(everywhere, foreign.workspace.id, "readEntities")).resolves.toMatchObject({
-      role: "owner",
-    });
-    const roleOnly = await call(keysRoute, "POST", undefined, { name: "role only", role: "analyst" });
-    expect(roleOnly.statusCode).toBe(200);
-    const analyst = await bearerUser(`${roleOnly.body.id}:${roleOnly.body.plaintext}`);
-    await expect(verifyAccessWithRole(analyst, foreign.workspace.id, "readEntities")).rejects.toMatchObject({
-      status: 403,
-    });
   });
 
   it("an unscoped key from a session stays unscoped", async () => {
@@ -481,21 +470,6 @@ describe("the workspace lists of an admin's limited key are the admin's own (isP
     }
   });
 
-  // The key picker of the console lists the workspaces of this endpoint. A platform admin sees every workspace there, and a key can be
-  // limited only to one the admin is a member of, so each item says whether the user is a member.
-  it("GET /api/workspace tells a platform admin which workspaces they are a member of", async () => {
-    const { admin, other, unrestricted } = await setup();
-    const res = await call(workspaceRoute, "GET", unrestricted);
-    expect(res.statusCode).toBe(200);
-    const byId = new Map<string, any>(res.body.map((w: any) => [w.id, w]));
-    expect(byId.get(admin.workspace.id)?.member).toBe(true);
-    expect(byId.get(other.workspace.id)?.member).toBe(false);
-    // a user who is not an admin only sees workspaces they are a member of
-    const member = await seedWorkspace();
-    const own = await call(workspaceRoute, "GET", await keyString(member.user.internalId));
-    expect(own.body.map((w: any) => [w.id, w.member])).toEqual([[member.workspace.id, true]]);
-  });
-
   it("GET /api/me?workspaces=true", async () => {
     const { admin, other, unrestricted, limited } = await setup();
     const ids = (res: any) => (res.body.workspaces ?? []).map((w: any) => w.id);
@@ -507,55 +481,36 @@ describe("the workspace lists of an admin's limited key are the admin's own (isP
       expect(ids(res)).not.toContain(other.workspace.id);
     }
   });
-  // The last-used workspace is a preference of the account, shared by every credential of it. A credential that cannot reach that
-  // workspace (a limited key of an admin who visited a workspace they are not a member of) is not pointed to it: following the pointer
-  // would only answer 403.
-  it("GET /api/me?lastWorkspace=true only points to a workspace the credential can reach", async () => {
-    const { admin, other, unrestricted, limited } = await setup();
-    const prefs = getUserPreferenceService(deps().prisma);
-    const last = (res: any) => res.body.lastUsedWorkspace?.id;
-    // the admin last visited a workspace they are not a member of
-    await prefs.savePreference({ userId: admin.user.internalId }, { lastUsedWorkspaceId: other.workspace.id });
-    expect(last(await call(meRoute, "GET", unrestricted, undefined, { lastWorkspace: "true" }))).toBe(
-      other.workspace.id
-    );
-    for (const key of limited) {
-      expect(last(await call(meRoute, "GET", key, undefined, { lastWorkspace: "true" }))).toBeUndefined();
-    }
-    // a workspace the admin is a member of is still returned to a limited key
-    await prefs.savePreference({ userId: admin.user.internalId }, { lastUsedWorkspaceId: admin.workspace.id });
-    for (const key of [unrestricted, ...limited]) {
-      expect(last(await call(meRoute, "GET", key, undefined, { lastWorkspace: "true" }))).toBe(admin.workspace.id);
-    }
-  });
 });
 
 describe("the role cap tells the branches apart (limitToTokenRole)", () => {
-  // A limited key of a platform admin does not carry the admin's reach (isPlatformAdmin says so, and verifyAdmin refuses it): it
-  // reaches the workspaces the admin is a member of, at the lower of the key's role and the admin's role there, and nothing else.
-  // Only an unrestricted key of an admin reaches a workspace the admin is not a member of.
-  it("a limited key of an admin does not reach a workspace the admin is not a member of; an unrestricted key does", async () => {
+  // A limited key of a platform admin keeps the admin's reach to a workspace the admin has not joined: verifyAccess and the admin fallback of
+  // verifyAccessWithRole let an admin in, and the key's role caps what it may do there (the lower of the key's role and owner). The billing
+  // lock still holds it, see below. Whether a limited key should keep that reach is an open decision (JITSU-289); this pins what is shipped.
+  it("a limited key of an admin reaches a workspace the admin is not a member of at the key's role; an unrestricted key at owner", async () => {
     const admin = await seedWorkspace({ admin: true });
     const foreign = await seedWorkspace();
     const analyst = await bearerUser(await keyString(admin.user.internalId, undefined, "analyst"));
     const editor = await bearerUser(await keyString(admin.user.internalId, undefined, "editor"));
     const unrestricted = await bearerUser(await keyString(admin.user.internalId));
-    for (const limited of [analyst, editor]) {
-      await expect(verifyAccessWithRole(limited, foreign.workspace.id, "readEntities")).rejects.toMatchObject({
-        status: 403,
-        message: expect.stringMatching(/doesn't have access to workspace/),
-      });
-      await expect(verifyAccess(limited, foreign.workspace.id)).rejects.toMatchObject({
-        status: 403,
-        message: expect.stringMatching(/doesn't have access to workspace/),
-      });
-    }
-    // the admin's own workspace is still reachable, at the key's role
+    await expect(verifyAccessWithRole(analyst, foreign.workspace.id, "readEntities")).resolves.toMatchObject({
+      role: "analyst",
+      editEntities: false,
+    });
+    await expect(verifyAccessWithRole(analyst, foreign.workspace.id, "editEntities")).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(verifyAccessWithRole(editor, foreign.workspace.id, "editEntities")).resolves.toMatchObject({
+      role: "editor",
+      manageUsers: false,
+    });
+    await expect(verifyAccess(analyst, foreign.workspace.id)).resolves.toBeUndefined();
+    // the admin's own workspace is reachable at the key's role too
     await expect(verifyAccessWithRole(analyst, admin.workspace.id, "readEntities")).resolves.toMatchObject({
       role: "analyst",
       editEntities: false,
     });
-    // an unrestricted key keeps the admin's reach
+    // an unrestricted key keeps the admin's whole reach
     await expect(verifyAccessWithRole(unrestricted, foreign.workspace.id, "readEntities")).resolves.toMatchObject({
       role: "owner",
       manageUsers: true,

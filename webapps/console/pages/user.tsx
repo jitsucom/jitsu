@@ -167,7 +167,7 @@ const ExpirationField: React.FC<{
   );
 };
 
-export type WorkspaceOption = { id: string; name: string; slug?: string | null; member?: boolean };
+export type WorkspaceOption = { id: string; name: string; slug?: string | null };
 export type KeyRole = "editor" | "analyst";
 
 const keyRoleOptions: { value: KeyRole; label: string }[] = [
@@ -290,9 +290,7 @@ const KeyModal: React.FC<KeyModalProps> = props => {
                   placeholder="All my workspaces"
                   value={workspaceId}
                   onChange={v => setWorkspaceId(v)}
-                  options={props.workspaces
-                    .filter(w => w.member !== false)
-                    .map(w => ({ value: w.id, label: w.name || w.slug || w.id }))}
+                  options={props.workspaces.map(w => ({ value: w.id, label: w.name || w.slug || w.id }))}
                 />
               </Form.Item>
               <Form.Item

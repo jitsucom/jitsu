@@ -91,6 +91,15 @@ func (sc *StreamCredentials) String() string {
 	return fmt.Sprintf("[slug: %s][domain: %s][writeKey: %s][ingestType: %s]", sc.Slug, sc.Domain, sc.WriteKey, sc.IngestType)
 }
 
+// recordAuthState raises the metric when the router is closed for lack of tokens.
+func recordAuthState(base *appbase.Router) {
+	if base.ClosedWithoutTokens() {
+		ingestAuthMisconfigured.Set(1)
+	} else {
+		ingestAuthMisconfigured.Set(0)
+	}
+}
+
 func NewRouter(appContext *Context, partitionSelector kafkabase.PartitionSelector) *Router {
 	base := appbase.NewRouterBase(appContext.config.Config, []string{
 		"/health",
@@ -123,6 +132,7 @@ func NewRouter(appContext *Context, partitionSelector kafkabase.PartitionSelecto
 		"/api/v1/events",
 		"/api.:ignored",
 	}, securityHeaders)
+	recordAuthState(base)
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConnsPerHost = 500
@@ -1138,7 +1148,7 @@ func (r *Router) checkHash(hash string, secret string) bool {
 	salt := pk[0]
 	hashPart := pk[1]
 	for _, globalSecret := range r.config.GlobalHashSecrets {
-		if hashPart == hashApiKey(secret, salt, globalSecret) {
+		if appbase.SecureEqual(hashPart, hashApiKey(secret, salt, globalSecret)) {
 			return true
 		}
 	}

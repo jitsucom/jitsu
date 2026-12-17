@@ -68,6 +68,7 @@ import { OAuthAccountSelector } from "./OAuthAccountSelector";
 import { AccountDiscoveryProvider } from "../../lib/schema/destination-accounts";
 import Nango from "@nangohq/frontend";
 import { transformConfigErrors, ValidationMessages } from "../../lib/schema/config-editor-errors";
+import { resolveBackTo } from "../../lib/auth-redirect";
 import {
   applyClientFieldValidation,
   ClientFieldValidator,
@@ -791,11 +792,7 @@ const SingleObjectEditor: React.FC<SingleObjectEditorProps> = props => {
 
   const onCancel = async (confirm: boolean) => {
     if (!confirm || (await confirmOp("Are you sure you want to close this page? All unsaved changes will be lost."))) {
-      if (backTo) {
-        router.push(`/${workspace.slugOrId}${backTo}`);
-      } else {
-        router.push(`/${workspace.slugOrId}${pref}/${type}s`);
-      }
+      router.push(resolveBackTo(workspace.slugOrId, backTo) ?? `/${workspace.slugOrId}${pref}/${type}s`);
     }
   };
   const onDelete = async () => {
@@ -822,11 +819,7 @@ const SingleObjectEditor: React.FC<SingleObjectEditorProps> = props => {
   const onSave = async newObject => {
     try {
       await onSaveMutation.mutateAsync(newObject);
-      if (backTo) {
-        router.push(`/${workspace.slugOrId}${backTo}`);
-      } else {
-        router.push(`/${workspace.slugOrId}${pref}/${type}s`);
-      }
+      router.push(resolveBackTo(workspace.slugOrId, backTo) ?? `/${workspace.slugOrId}${pref}/${type}s`);
     } catch (error) {
       feedbackError("Failed to save object", { error });
     }

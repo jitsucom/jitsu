@@ -97,7 +97,8 @@ module.exports = withBundleAnalyzer({
             value: "strict-origin-when-cross-origin",
           },
           {
-            // Enforced: the console uses no plugins, no <base> tag and is never framed, so these three cost nothing
+            // Enforced: the console uses no plugins, no <base> tag, is never framed and renders no inline event-handler attribute, so
+            // these four cost nothing
             key: "Content-Security-Policy",
             value: enforcedPolicy,
           },
