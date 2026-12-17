@@ -25,6 +25,7 @@ import {
   containsMaskedSecrets,
   getDestinationSecretPaths,
   getServiceSecretPaths,
+  getServiceTargetKinds,
   maskSecrets,
   removeMaskedCredentials,
   removeMaskedValues,
@@ -102,13 +103,19 @@ export async function handleLinkedConnections(
   }
 }
 
+/**
+ * Parses a config object. A config that does not validate is a 400 that carries the validation issues and nothing else:
+ * the object is never echoed, because on an update it is the stored config merged with the patch, so it holds the stored
+ * secrets, and the API handler sends the response object to the caller and writes it to the logs (JITSU-280).
+ */
 export function parseObject(type: string, obj: any): any {
   const configType = getConfigObjectType(type);
   assertDefined(configType, `Unknown config object type ${type}`);
   const parseResult = safeParseWithDate(configType.schema, obj);
   if (!parseResult.success) {
     throw new ApiError(`Failed to validate schema of ${type}`, {
-      responseObject: { object: obj, error: parseResult.error },
+      status: 400,
+      responseObject: { error: parseResult.error },
     });
   }
   const topLevelObject = parseResult.data;
@@ -116,7 +123,8 @@ export function parseObject(type: string, obj: any): any {
   const narrowParseResult = configType.narrowSchema(topLevelObject, configType.schema).safeParse(obj);
   if (!narrowParseResult.success) {
     throw new ApiError(`Failed to validate schema of ${type}`, {
-      responseObject: { object: obj, error: narrowParseResult.error },
+      status: 400,
+      responseObject: { error: narrowParseResult.error },
     });
   }
   return narrowParseResult.data;
@@ -380,7 +388,9 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       // a JSON copy: `deepCopy` drops an own key named `__proto__`, and a credential under it would not be seen
       const before = JSON.parse(JSON.stringify(original));
       const merged = deepMerge(original, cleanedPatch);
-      assertSecretsStayWithTarget(withSchemaDefaults("service", before), patch, merged, secretPaths);
+      // JITSU-285: which fields move the connection comes from the connector spec, not from the field names alone
+      const kinds = await getServiceTargetKinds(original.package, original.version);
+      assertSecretsStayWithTarget(withSchemaDefaults("service", before), patch, merged, secretPaths, kinds);
       // The editor checks credentials that hold a mask as a copy, so the spec's defaults are added here, once the
       // stored values are back (a conditional schema then takes the branch of the real value)
       return containsMaskedSecrets(patch) ? withServiceSpecDefaults(merged) : merged;

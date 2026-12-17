@@ -57,6 +57,7 @@ type Router struct {
 	backupProducer    *kafkabase.Producer
 	telemetryProducer *kafkabase.Producer
 	eventsLogService  eventslog.EventsLogService
+	backupShadow      *backupShadow
 	backupsLogger     *BackupLogger
 	httpClient        *http.Client
 	dataHosts         []string
@@ -88,6 +89,15 @@ type StreamCredentials struct {
 
 func (sc *StreamCredentials) String() string {
 	return fmt.Sprintf("[slug: %s][domain: %s][writeKey: %s][ingestType: %s]", sc.Slug, sc.Domain, sc.WriteKey, sc.IngestType)
+}
+
+// recordAuthState raises the metric when the router is closed for lack of tokens.
+func recordAuthState(base *appbase.Router) {
+	if base.ClosedWithoutTokens() {
+		ingestAuthMisconfigured.Set(1)
+	} else {
+		ingestAuthMisconfigured.Set(0)
+	}
 }
 
 func NewRouter(appContext *Context, partitionSelector kafkabase.PartitionSelector) *Router {
@@ -122,6 +132,7 @@ func NewRouter(appContext *Context, partitionSelector kafkabase.PartitionSelecto
 		"/api/v1/events",
 		"/api.:ignored",
 	}, securityHeaders)
+	recordAuthState(base)
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConnsPerHost = 500
@@ -153,6 +164,7 @@ func NewRouter(appContext *Context, partitionSelector kafkabase.PartitionSelecto
 		backupProducer:    appContext.backupProducer,
 		telemetryProducer: appContext.telemetryProducer,
 		eventsLogService:  appContext.eventsLogService,
+		backupShadow:      appContext.backupShadow,
 		backupsLogger:     appContext.backupsLogger,
 		repository:        appContext.repository,
 		scriptRepository:  appContext.scriptRepository,
@@ -319,6 +331,7 @@ func (r *Router) sendToDeadLetter(messageId string, payload []byte, rError *appb
 func (r *Router) sendToRotor(c *gin.Context, messageId string, ingestMessageBytes []byte, stream *StreamWithDestinations, sendResponse bool) (asyncDestinations []string, tagsDestinations []string, rError *appbase.RouterError) {
 	var err error
 	if stream.BackupEnabled {
+		r.backupShadow.copy(stream.Stream.WorkspaceId, ingestMessageBytes)
 		backupTopic := fmt.Sprintf("%sin.id.%s_backup.m.batch.t.backup", r.config.KafkaTopicPrefix, stream.Stream.WorkspaceId)
 		err2 := r.backupProducer.ProduceAsync(backupTopic, uuid.New(), ingestMessageBytes, nil, kafka.PartitionAny, messageId, false, 0)
 		if err2 != nil {
@@ -1135,7 +1148,7 @@ func (r *Router) checkHash(hash string, secret string) bool {
 	salt := pk[0]
 	hashPart := pk[1]
 	for _, globalSecret := range r.config.GlobalHashSecrets {
-		if hashPart == hashApiKey(secret, salt, globalSecret) {
+		if appbase.SecureEqual(hashPart, hashApiKey(secret, salt, globalSecret)) {
 			return true
 		}
 	}

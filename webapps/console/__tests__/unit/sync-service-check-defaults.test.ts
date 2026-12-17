@@ -47,9 +47,18 @@ const stored = {
   credentials: { host: "h", password: "real" },
 };
 
+const configurationObject = {
+  findFirst: mocks.findFirst,
+  // the id check of triggerSourceCheck reads every id the check names (JITSU-281): each one is the stored live service
+  findMany: async ({ where }: any) => {
+    const row = await mocks.findFirst();
+    return row ? where.id.in.map((id: string) => ({ id, type: "service", deleted: false, ...row })) : [];
+  },
+};
+
 const service = () =>
   new SyncService({
-    prisma: { configurationObject: { findFirst: mocks.findFirst } } as any,
+    prisma: { configurationObject } as any,
     pgPool: {} as any,
     clickhouse: {} as any,
   });

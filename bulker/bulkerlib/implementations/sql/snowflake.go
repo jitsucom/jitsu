@@ -24,7 +24,7 @@ import (
 	"github.com/jitsucom/bulker/jitsubase/types"
 	"github.com/jitsucom/bulker/jitsubase/utils"
 
-	sf "github.com/snowflakedb/gosnowflake"
+	sf "github.com/snowflakedb/gosnowflake/v2"
 )
 
 func init() {
@@ -140,6 +140,115 @@ func (s *Snowflake) Type() string {
 	return SnowflakeBulkerTypeId
 }
 
+func hasParamIgnoreCase(params map[string]*string, name string) bool {
+	for k := range params {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// takeLegacyBoolParam removes a boolean connection parameter that gosnowflake v1 understood and v2 does
+// not. v2 would forward it to Snowflake as a session parameter instead. Like v1, a value that does not
+// parse as a bool is an error, reported before any login attempt.
+func takeLegacyBoolParam(params map[string]*string, name string) (value, present bool, err error) {
+	v, ok := params[name]
+	if !ok {
+		return false, false, nil
+	}
+	delete(params, name)
+	if v == nil {
+		return false, false, nil
+	}
+	value, err = strconv.ParseBool(*v)
+	if err != nil {
+		return false, true, fmt.Errorf("invalid value %q for Snowflake connection parameter %q: %w", *v, name, err)
+	}
+	return value, true, nil
+}
+
+// snowflakeDriverConfig builds the gosnowflake config for one destination.
+//
+// It works on a copy of config.Parameters: the same SnowflakeConfig is reused on every reconnect,
+// so the keys rewritten below must not be removed from the shared map.
+func snowflakeDriverConfig(config *SnowflakeConfig, rsaKey *rsa.PrivateKey) (*sf.Config, error) {
+	params := make(map[string]*string, len(config.Parameters)+1)
+	for k, v := range config.Parameters {
+		params[k] = v
+	}
+	cfg := &sf.Config{
+		Account:   config.Account,
+		User:      config.Username,
+		Password:  config.Password,
+		Port:      config.Port,
+		Schema:    config.Schema,
+		Database:  config.Db,
+		Warehouse: config.Warehouse,
+		Params:    params,
+		// gosnowflake v2.3.0+ leaves OCSP certificate revocation checking off unless asked.
+		// v1 ran it in fail-open mode by default, so keep that behaviour explicitly.
+		OCSPFailOpen: sf.OCSPFailOpenTrue,
+	}
+	// v1 read the "region" connection parameter and put it into the host name. v2's DSN() writes the
+	// default host into the connection string itself, which v2 then treats as an explicit host and
+	// no longer rewrites, so the region has to be set on the config instead.
+	//
+	// An account that already carries its region ("xy12345.eu-west-1") must not get it a second time:
+	// v2's DSN() rejects any non-empty Region next to a region-qualified account, even a matching one.
+	// A matching parameter is therefore dropped (the account already selects that host, as on v1).
+	//
+	// Known, deliberate difference: a DIFFERENT region next to a region-qualified account is not
+	// replicated. v1 appended it to the host (account xy12345.eu-central-1 with region "privatelink" gave
+	// xy12345.eu-central-1.privatelink.snowflakecomputing.com), while v2 reports "two regions specified".
+	// No production destination uses the region parameter, and the documented way to reach that host,
+	// account=xy12345.eu-central-1.privatelink, works unchanged.
+	if v, ok := params["region"]; ok {
+		delete(params, "region")
+		if v != nil {
+			region := strings.TrimSpace(*v)
+			_, accountRegion, qualified := strings.Cut(strings.TrimSpace(config.Account), ".")
+			if region != "" && !(qualified && strings.EqualFold(region, accountRegion)) {
+				cfg.Region = region
+			}
+		}
+	}
+	// v1 had a "disableTelemetry" connection parameter. v2 dropped it; its replacement is the
+	// CLIENT_TELEMETRY_ENABLED session parameter.
+	disableTelemetry, _, err := takeLegacyBoolParam(params, "disableTelemetry")
+	if err != nil {
+		return nil, err
+	}
+	// gosnowflake upper-cases session parameter names while building the login request from a map, so
+	// "client_telemetry_enabled" next to ours would make the winner random. An explicit setting in any
+	// letter case therefore wins and ours is not added.
+	if disableTelemetry && !hasParamIgnoreCase(params, "CLIENT_TELEMETRY_ENABLED") {
+		off := "false"
+		params["CLIENT_TELEMETRY_ENABLED"] = &off
+	}
+	// v1 had an "insecureMode" connection parameter that switched OCSP checking off (alone it was the
+	// same as disableOCSPChecks). v2 dropped it, so it would be sent to Snowflake as a session parameter
+	// while the explicit OCSPFailOpen above turned OCSP on, and OCSP next to CRL checking is rejected at
+	// connect time. Keep v1's meaning: insecureMode=true switches OCSP off, unless disableOCSPChecks is
+	// also given. v1's parser logged "disableOCSPChecks takes precedence" for that pair, so an explicit
+	// disableOCSPChecks (true or false) decides and insecureMode is only dropped. (v1's parser actually
+	// removed both entries in that case, an off-by-one that left OCSP on whatever the values were; honouring
+	// the explicit setting is the documented intent.)
+	insecure, _, err := takeLegacyBoolParam(params, "insecureMode")
+	if err != nil {
+		return nil, err
+	}
+	if _, explicit := params["disableOCSPChecks"]; insecure && !explicit {
+		cfg.DisableOCSPChecks = true
+	}
+	if config.AuthenticationMethod == "key-pair" {
+		cfg.Authenticator = sf.AuthTypeJwt
+		cfg.PrivateKey = rsaKey
+		cfg.Password = ""
+	}
+	return cfg, nil
+}
+
 // NewSnowflake returns configured Snowflake adapter instance
 func NewSnowflake(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 	config := &SnowflakeConfig{}
@@ -168,23 +277,11 @@ func NewSnowflake(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 		}
 	}
 	dbConnectFunction := func(ctx context.Context, config *SnowflakeConfig) (*sql.DB, error) {
-		cfg := &sf.Config{
-			Account:   config.Account,
-			User:      config.Username,
-			Password:  config.Password,
-			Port:      config.Port,
-			Schema:    config.Schema,
-			Database:  config.Db,
-			Warehouse: config.Warehouse,
-			Params:    config.Parameters,
+		driverConfig, err := snowflakeDriverConfig(config, rsaKey)
+		if err != nil {
+			return nil, err
 		}
-		if config.AuthenticationMethod == "key-pair" {
-			cfg.Authenticator = sf.AuthTypeJwt
-			cfg.PrivateKey = rsaKey
-			cfg.Password = ""
-		}
-
-		connectionString, err := sf.DSN(cfg)
+		connectionString, err := sf.DSN(driverConfig)
 		if err != nil {
 			return nil, err
 		}

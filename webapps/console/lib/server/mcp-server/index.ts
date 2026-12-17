@@ -8,8 +8,9 @@ import { db } from "../db";
 import { consoleKv, type FireAndForget, type KvStore } from "../kv";
 import { clickhouse } from "../clickhouse";
 import { getServerLog } from "../log";
-import { AuthChecker } from "./auth";
-import { OAuthHandlers } from "./oauth";
+import { getServerEnv } from "../serverEnv";
+import { AuthChecker, carriesTokenShape } from "./auth";
+import { OAuthHandlers, PUBLIC_CLIENT_REFRESH_WINDOW_MS } from "./oauth";
 import { registerTools } from "./tools";
 import { ConfigObjectsService } from "../config-objects-service";
 import { EventsLogService } from "../events-log-service";
@@ -17,6 +18,7 @@ import { SyncService } from "../sync-service";
 import { DebugService } from "../debug-service";
 import { ReportsService } from "../reports-service";
 import { AuditLogService } from "../audit-log-service";
+import { beginAuthAttempt, noAuthAttempt } from "../rate-limit/auth";
 
 const log = getServerLog("mcp-server");
 
@@ -33,6 +35,10 @@ export interface McpServerDeps {
   pgPool?: Pool;
   accessTokenTtlSec?: number;
   refreshTokenTtlDays?: number;
+  /** Whether /oauth/register may create public clients. Defaults to the MCP_PUBLIC_CLIENTS_ENABLED env var (off). */
+  publicClientsEnabled?: () => boolean;
+  /** How long a replaced token of a public grant is kept at least, which limits its rotations (PUBLIC_CLIENT_REFRESH_LIMIT per window). Defaults to an hour, off with the rate limiter's master switch. */
+  refreshLimitWindowMs?: () => number | undefined;
   /** Override the fire-and-forget scheduler (e.g. pass `after` from next/server
    *  when running inside an App Router route handler). Defaults to a plain
    *  detached promise, safe in Pages Router and non-request contexts. */
@@ -59,6 +65,10 @@ export class McpServer {
       kv: deps.kv,
       accessTokenTtlSec: deps.accessTokenTtlSec ?? 3600,
       refreshTokenTtlDays: deps.refreshTokenTtlDays ?? 90,
+      publicClientsEnabled: deps.publicClientsEnabled ?? (() => getServerEnv().MCP_PUBLIC_CLIENTS_ENABLED),
+      refreshLimitWindowMs:
+        deps.refreshLimitWindowMs ??
+        (() => (getServerEnv().MINUTE_RATE_LIMIT_ENABLED ? PUBLIC_CLIENT_REFRESH_WINDOW_MS : undefined)),
     });
     this.auth = new AuthChecker(deps.prisma, deps.fireAndForget);
     this.configObjects = new ConfigObjectsService({ prisma: deps.prisma });
@@ -88,8 +98,21 @@ export class McpServer {
   // SSE reconnect / persistent sessions require an external event bus and
   // can be added in a follow-up when real tools need it.
   handleMcpRequest = async (req: NextApiRequest, res: NextApiResponse) => {
-    const authInfo = await this.auth.requireAccessToken(req, res);
-    if (!authInfo) return; // 401 already sent
+    // an address that keeps failing to authenticate is refused before its token is looked up, and every failure counts. The
+    // place in the budget is held while the token is checked, so parallel requests cannot all get through before the first
+    // failure is counted. A request with no token in the `tokenId:secret` shape looks nothing up and guesses nothing: it is
+    // answered 401 (with the pointer to the OAuth metadata that discovery needs) and neither counts nor is refused
+    const attempt = carriesTokenShape(req) ? await beginAuthAttempt(req, res) : noAuthAttempt;
+    if (!attempt) return;
+    let authInfo;
+    try {
+      authInfo = await this.auth.requireAccessToken(req, res);
+      // 401 already sent
+      if (!authInfo) await attempt.recordFailure();
+    } finally {
+      attempt.release();
+    }
+    if (!authInfo) return;
 
     const sdkServer = new SdkMcpServer({ name: "jitsu", version: "0.1.0" });
     registerTools(sdkServer, {
@@ -115,6 +138,12 @@ export class McpServer {
       }
     }
   };
+
+  // ─── Used by /api/user/keys PATCH handler ───────────────────────────────
+  updateUserApiTokenWithMcpHistory = (
+    refreshTokenId: string,
+    data: { name?: string | null; expiresAt?: Date | null }
+  ) => this.oauth.updateUserApiTokenWithMcpHistory(refreshTokenId, data);
 
   // ─── Used by /api/user/keys DELETE handler ──────────────────────────────
   deleteUserApiTokenWithMcpCascade = (refreshTokenId: string) =>

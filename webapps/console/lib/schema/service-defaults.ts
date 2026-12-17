@@ -2,7 +2,13 @@ import Ajv, { ValidateFunction } from "ajv";
 import isPlainObject from "lodash/isPlainObject";
 import { db } from "../server/db";
 import { getServerLog } from "../server/log";
-import { assertTargetsUnchanged, getServiceSecretPaths, secretPositions, UnmaskOptions } from "./secrets";
+import {
+  assertTargetsUnchanged,
+  getServiceSecretPaths,
+  secretPositions,
+  serviceTargetKindsOf,
+  UnmaskOptions,
+} from "./secrets";
 
 const log = getServerLog("service-defaults");
 
@@ -80,6 +86,13 @@ export async function withServiceSpecDefaults<T extends { package?: any; version
  * other type has nothing to assume.
  */
 export async function serviceUnmaskOptions(type: string, stored: any): Promise<UnmaskOptions> {
+  const secrets = await secretPositionOptions(type, stored);
+  // JITSU-285: which fields move the connection comes from the connector spec (undefined without a usable spec)
+  const kinds = type === "service" ? await serviceTargetKindsOf(stored) : undefined;
+  return kinds ? { ...secrets, kinds } : secrets;
+}
+
+async function secretPositionOptions(type: string, stored: any): Promise<UnmaskOptions> {
   if (type !== "service" || typeof stored?.package !== "string" || typeof stored?.version !== "string") {
     return {};
   }

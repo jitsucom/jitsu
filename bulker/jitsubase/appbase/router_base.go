@@ -1,7 +1,9 @@
 package appbase
 
 import (
+	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -17,6 +19,17 @@ import (
 	"github.com/jitsucom/bulker/jitsubase/utils"
 	"github.com/jitsucom/bulker/jitsubase/uuid"
 )
+
+// checkAuthTokenFormat refuses a configured token that lacks its salt. A token like that is usually a raw secret put in the
+// variable meant for hashes, so the error must not repeat it: it is logged before the process exits.
+func checkAuthTokenFormat(authTokens []string) error {
+	for i, authToken := range authTokens {
+		if !strings.Contains(authToken, ".") {
+			return fmt.Errorf("invalid auth token #%d (value not logged): it should be in the format ${salt}.${hash}, or the RAW_AUTH_TOKENS config variable must be used instead", i+1)
+		}
+	}
+	return nil
+}
 
 const ContextLoggerName = "contextLogger"
 const ContextDomain = "contextDomain"
@@ -53,29 +66,54 @@ type Router struct {
 	engine        *gin.Engine
 	authTokens    []string
 	rawAuthTokens []string
-	tokenSecrets  []string
-	noAuthPaths   types.Set[string]
+	// rawAuthTokenDigests are the digests of rawAuthTokens, computed once so that a request does not hash the configured tokens
+	rawAuthTokenDigests [][sha256.Size]byte
+	tokenSecrets        []string
+	noAuthPaths         types.Set[string]
+	// no tokens and no AUTH_DISABLED: only the routes that need no authentication answer, the others get 401
+	closedWithoutTokens bool
+}
+
+// tokenEntries splits a comma separated list of tokens and drops the entries that are empty or only blanks. A list such as "," or "t," has an entry that no
+// request can match (the router rejects an empty bearer token), so the check at start and the router must both work with this list and not with the text.
+func tokenEntries(list string) []string {
+	var tokens []string
+	for _, entry := range strings.Split(list, ",") {
+		if strings.TrimSpace(entry) != "" {
+			tokens = append(tokens, entry)
+		}
+	}
+	return tokens
+}
+
+// checkAuthConfig returns an error when the HTTP interface would be open to everyone by accident: no auth tokens are
+// configured and AUTH_DISABLED is not set. An empty token variable (a lost secret key, a typo in a variable name) used to
+// switch authentication off silently.
+func checkAuthConfig(config Config) error {
+	if len(tokenEntries(config.AuthTokens)) == 0 && len(tokenEntries(config.RawAuthTokens)) == 0 && !config.AuthDisabled {
+		return fmt.Errorf("no auth tokens provided: set AUTH_TOKENS or RAW_AUTH_TOKENS, or set AUTH_DISABLED=true to run without authentication (local development only)")
+	}
+	return nil
 }
 
 // beforeAuth middleware also runs when authentication rejects a request.
 func NewRouterBase(config Config, noAuthPaths []string, beforeAuth ...gin.HandlerFunc) *Router {
-	authTokens := strings.Split(config.AuthTokens, ",")
-	rawAuthTokens := strings.Split(config.RawAuthTokens, ",")
+	authTokens := tokenEntries(config.AuthTokens)
+	rawAuthTokens := tokenEntries(config.RawAuthTokens)
 	tokenSecrets := strings.Split(config.TokenSecrets, ",")
 	base := NewServiceBase("router")
-	if config.AuthTokens == "" {
-		authTokens = nil
-	}
-	if config.RawAuthTokens == "" {
-		rawAuthTokens = nil
-	}
-	if authTokens == nil && rawAuthTokens == nil {
-		base.Warnf("⚠️ No auth tokens provided. All requests will be allowed")
-	}
-	for _, authToken := range authTokens {
-		if !strings.Contains(authToken, ".") {
-			base.Fatalf("Invalid auth token: %s Should be in format ${salt}.${hash} or RAW_AUTH_TOKENS config variable must be used instead", authToken)
+	closedWithoutTokens := false
+	if len(authTokens) == 0 && len(rawAuthTokens) == 0 {
+		if err := checkAuthConfig(config); err != nil {
+			// InitAppConfig has refused the services that must not start like this. One that is here did choose to start: it stays closed, it does not open.
+			closedWithoutTokens = true
+			base.Errorf("⚠️ %s. Until tokens are set every route that needs authentication answers 401", err)
+		} else {
+			base.Warnf("⚠️ AUTH_DISABLED is set and no auth tokens are provided. All requests will be allowed")
 		}
+	}
+	if err := checkAuthTokenFormat(authTokens); err != nil {
+		base.Fatalf("%v", err)
 	}
 
 	router := &Router{
@@ -84,6 +122,11 @@ func NewRouterBase(config Config, noAuthPaths []string, beforeAuth ...gin.Handle
 		rawAuthTokens: rawAuthTokens,
 		tokenSecrets:  tokenSecrets,
 		noAuthPaths:   types.NewSet(noAuthPaths...),
+
+		closedWithoutTokens: closedWithoutTokens,
+	}
+	for _, rawAuthToken := range rawAuthTokens {
+		router.rawAuthTokenDigests = append(router.rawAuthTokenDigests, digestOf(rawAuthToken))
 	}
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
@@ -95,6 +138,12 @@ func NewRouterBase(config Config, noAuthPaths []string, beforeAuth ...gin.Handle
 	return router
 }
 
+// ClosedWithoutTokens is true when no auth tokens are configured and AUTH_DISABLED is not set: the routes that need authentication answer 401 to
+// everyone, the ones in noAuthPaths work as usual.
+func (r *Router) ClosedWithoutTokens() bool {
+	return r.closedWithoutTokens
+}
+
 // Engine returns gin router
 func (r *Router) Engine() *gin.Engine {
 	return r.engine
@@ -102,6 +151,11 @@ func (r *Router) Engine() *gin.Engine {
 
 func (r *Router) authMiddleware(c *gin.Context) {
 	if len(r.authTokens) == 0 && len(r.rawAuthTokens) == 0 {
+		if !r.closedWithoutTokens || r.noAuthPaths.Contains(c.FullPath()) {
+			return
+		}
+		// no token can be valid when none is configured
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Invalid token"})
 		return
 	}
 	if r.noAuthPaths.Contains(c.FullPath()) {
@@ -121,18 +175,22 @@ func (r *Router) authMiddleware(c *gin.Context) {
 		hex := IsHexRegex.MatchString(hash)
 		for _, secret := range r.tokenSecrets {
 			if hex {
-				if HashTokenHex(token, salt, utils.Nvl(secret, DefaultSeed)) == hash {
+				if SecureEqual(HashTokenHex(token, salt, utils.Nvl(secret, DefaultSeed)), hash) {
 					return
 				}
-			} else if HashTokenBase64(token, salt, secret) == hash {
+			} else if SecureEqual(HashTokenBase64(token, salt, secret), hash) {
 				//logging.Debugf("Token %s is valid", token)
 				return
 			}
 		}
 	}
-	for _, rawAuthToken := range r.rawAuthTokens {
-		if token == rawAuthToken {
-			return
+	if len(r.rawAuthTokenDigests) > 0 {
+		// the presented token is hashed once, the configured ones were hashed at start
+		tokenDigest := digestOf(token)
+		for i := range r.rawAuthTokenDigests {
+			if constantTimeEquals(tokenDigest[:], r.rawAuthTokenDigests[i][:]) == 1 {
+				return
+			}
 		}
 	}
 	c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Invalid token"})
@@ -227,4 +285,21 @@ type RouterError struct {
 	Error       error
 	PublicError error
 	ErrorType   string
+}
+
+// digestOf is the SHA-256 digest of a string. A variable so that a test can count how often a request hashes.
+var digestOf = func(s string) [sha256.Size]byte { return sha256.Sum256([]byte(s)) }
+
+// constantTimeEquals compares two byte slices of the same length in constant time. A variable so that a test can see that the
+// token checks go through it.
+var constantTimeEquals = subtle.ConstantTimeCompare
+
+// SecureEqual reports whether two strings are equal, in a time that does not depend on how much of them matches. A compare
+// with == stops at the first different byte, and the time it takes tells a caller how many leading bytes of a token were
+// right. Both strings are hashed first: the digests have the same length whatever the strings are, so the length of a token
+// does not show either.
+func SecureEqual(a, b string) bool {
+	da := digestOf(a)
+	db := digestOf(b)
+	return constantTimeEquals(da[:], db[:]) == 1
 }

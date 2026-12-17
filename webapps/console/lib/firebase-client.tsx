@@ -3,6 +3,7 @@ import { getApps, initializeApp } from "firebase/app";
 import * as auth from "firebase/auth";
 import { AppConfig, ContextApiResponse, CreateUserResult } from "./schema";
 import { getLog, randomId, requireDefined, rpc } from "juava";
+import { isSessionRevokedError } from "./shared/errors";
 import { useJitsu } from "@jitsu/jitsu-react";
 import { impersonationState } from "./shared/impersonation";
 
@@ -192,9 +193,10 @@ async function getUserFromFirebase(currentUser: auth.User): Promise<PassiveFireb
     }
     const newToken = await currentUser.getIdTokenResult(true);
     internalId = newToken.claims.internalId as string;
-    log.atDebug().log(`Refreshed firebase token`, newToken);
+    // not the token result or the user object: they hold the ID token and the refresh token
+    log.atDebug().log(`Refreshed firebase token`, { expiresAt: newToken.expirationTime });
     currentUser = auth.getAuth().currentUser!;
-    log.atDebug().log(`Refreshed firebase user`, currentUser);
+    log.atDebug().log(`Refreshed firebase user`, { uid: currentUser.uid });
     shouldRefreshToken = true;
   }
   const idToken = await currentUser.getIdToken(shouldRefreshToken);
@@ -239,6 +241,18 @@ async function recordFirebaseLogin(user: auth.User | null) {
     await rpc(`/api/fb-auth/audit-login`, { body: { idToken } });
   } catch (e) {
     log.atWarn().withCause(e).log(`Failed to record firebase login`);
+  }
+}
+
+/**
+ * Ends only this browser's Firebase sign-in. For a session the server has already revoked: /api/fb-auth/revoke-session
+ * would revoke every session of the account, including a sign-in another tab has just made.
+ */
+async function firebaseLocalSignOut() {
+  try {
+    await auth.signOut(auth.getAuth());
+  } catch (e) {
+    log.atWarn().withCause(e).log(`Can't sign out locally`);
   }
 }
 
@@ -397,7 +411,7 @@ export function useFirebaseSession(): FirebaseSession {
         let unregister = auth.onAuthStateChanged(
           auth.getAuth(),
           async user => {
-            log.atDebug().log(`Firebase auth result`, user);
+            log.atDebug().log(`Firebase auth result`, { signedIn: !!user, uid: user?.uid });
             try {
               // An expired "become" session is refused by create-session; sign out so the user lands on
               // the sign-in page instead of an error screen that reloads into the same 401.
@@ -407,7 +421,25 @@ export function useFirebaseSession(): FirebaseSession {
                 resolve(null);
                 return;
               }
-              const result = user ? await getUserFromFirebase(user) : null;
+              let result: PassiveFirebaseAuthResult | null;
+              try {
+                result = user ? await getUserFromFirebase(user) : null;
+              } catch (e) {
+                // JITSU-297: the session was revoked elsewhere (sign-out on another device, a disabled account). Sign out of
+                // this browser only, and land on the sign-in page, not on an error screen whose Logout button has no session
+                // to end. The server has revoked it already, so no revoke-session call: it would end every session of the
+                // account, also one that another tab has just started.
+                if (isSessionRevokedError(e)) {
+                  // The SDK shares its sign-in between tabs: if another tab signed in as a different account while this
+                  // request was pending, the rejection belongs to the old account and the new sign-in is left alone.
+                  if (!user || auth.getAuth().currentUser?.uid === user.uid) {
+                    await firebaseLocalSignOut();
+                  }
+                  resolve(null);
+                  return;
+                }
+                throw e;
+              }
               // Record the login only for an explicit sign-in (recordLogin) and only after
               // getUserFromFirebase has minted/linked internalId — otherwise a first-time
               // verified password user's login hits /api/fb-auth/audit-login before the
