@@ -3,6 +3,7 @@ import isPlainObject from "lodash/isPlainObject";
 import { db } from "../server/db";
 import { getServerLog } from "../server/log";
 import {
+  assertNoSecretTargetsAdded,
   assertTargetsUnchanged,
   getServiceSecretPaths,
   secretPositions,
@@ -132,11 +133,11 @@ export async function applyServiceSpecDefaults<T>(type: string, object: T, compa
     const differentVersion =
       (withDefaults as any).package !== comparedWith.package || (withDefaults as any).version !== comparedWith.version;
     const submittedKinds = differentVersion ? await serviceTargetKindsOf(withDefaults) : undefined;
-    assertTargetsUnchanged(
-      withDefaults,
-      await withServiceSpecDefaults(comparedWith),
-      submittedKinds ? { ...options, submittedKinds } : options
-    );
+    const storedWithDefaults = await withServiceSpecDefaults(comparedWith);
+    const checkOptions = submittedKinds ? { ...options, submittedKinds } : options;
+    assertTargetsUnchanged(withDefaults, storedWithDefaults, checkOptions);
+    // a default that fills in a stored secret address is a new address the caller did not choose
+    assertNoSecretTargetsAdded(object, withDefaults, storedWithDefaults, checkOptions);
   }
   return withDefaults as T;
 }

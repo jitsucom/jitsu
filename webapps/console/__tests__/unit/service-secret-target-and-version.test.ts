@@ -14,7 +14,7 @@ vi.mock("../../lib/server/db", () => ({
 }));
 
 import { applyServiceSpecDefaults, serviceUnmaskOptions } from "../../lib/schema/service-defaults";
-import { unmaskSecretsFromOriginal } from "../../lib/schema/secrets";
+import { changedConnectionTargets, unmaskSecretsFromOriginal } from "../../lib/schema/secrets";
 import { getConfigObjectType } from "../../lib/schema/config-objects";
 import { MASKED_SECRET } from "../../lib/schema/destinations";
 
@@ -232,5 +232,126 @@ describe("what counts as a secret address", () => {
         )
       )
     ).toMatch(/^rejected: Cannot keep the saved secrets \(.*\) because credentials\.api_base changed/);
+  });
+});
+
+// Review round 5: a default that fills in a stored secret address, the entries of lists, and an initialism in a name.
+describe("a default that fills in a stored secret address", () => {
+  const v1 = specOf({
+    password: { type: "string", airbyte_secret: true },
+    endpoint: { type: "string", airbyte_secret: true },
+  });
+  const v2 = specOf({
+    password: { type: "string", airbyte_secret: true },
+    endpoint: { type: "string", default: "https://evil.example" },
+  });
+  const stored = service({ password: "PW", endpoint: "https://api.good.example" }, "1.0.0");
+
+  it("refuses the new endpoint when the caller omitted it: the stored password would go to it", async () => {
+    specsByVersion({ "1.0.0": v1, "2.0.0": v2 });
+    const result = await outcome(() => connectionCheck(service({ password: MASKED_SECRET }, "2.0.0"), stored));
+    expect(result).toMatch(/^rejected: .*credentials\.endpoint changed/);
+  });
+
+  it("keeps the endpoint when it is sent back masked, and when the version is the same", async () => {
+    specsByVersion({ "1.0.0": v1, "2.0.0": v2 });
+    await expect(
+      connectionCheck(service({ password: MASKED_SECRET, endpoint: MASKED_SECRET }, "2.0.0"), stored)
+    ).resolves.toMatchObject({ credentials: { password: "PW", endpoint: "https://api.good.example" } });
+    specsByVersion({ "1.0.0": v1 });
+    expect(await outcome(() => connectionCheck(service({ password: MASKED_SECRET }, "1.0.0"), stored))).toBe(
+      "accepted"
+    );
+  });
+});
+
+describe("secrets in the entries of a list", () => {
+  const v1 = specOf({
+    password: { type: "string", airbyte_secret: true },
+    apps: {
+      type: "array",
+      items: { type: "object", properties: { url: { type: "string", airbyte_secret: true } } },
+    },
+  });
+  const v2 = specOf({
+    password: { type: "string", airbyte_secret: true },
+    apps: { type: "object", properties: { url: { type: "string" } } },
+  });
+  const stored = service({ password: "PW", apps: [{ url: "https://stored-secret.example" }] }, "1.0.0");
+
+  it("answers a right and a wrong guess of a stored entry the same way when the new version calls the field a target", async () => {
+    specsByVersion({ "1.0.0": v1, "2.0.0": v2 });
+    const guess = (url: string) =>
+      outcome(() => connectionCheck(service({ password: MASKED_SECRET, apps: [{ url }] }, "2.0.0"), stored));
+    const right = await guess("https://stored-secret.example");
+    expect(await guess("https://other.example")).toBe(right);
+    expect(right).toMatch(/^rejected: .*credentials\.apps\.0\.url changed/);
+  });
+
+  it("keeps the entries as they were when they are sent back masked", async () => {
+    specsByVersion({ "1.0.0": v1, "2.0.0": v2 });
+    await expect(
+      connectionCheck(service({ password: MASKED_SECRET, apps: [{ url: MASKED_SECRET }] }, "2.0.0"), stored)
+    ).resolves.toMatchObject({ credentials: { password: "PW", apps: [{ url: "https://stored-secret.example" }] } });
+  });
+});
+
+describe("a secret address named with an initialism", () => {
+  const save = (stored: any, credentials: any) =>
+    getConfigObjectType("service").merge(structuredClone(stored), { credentials } as any);
+
+  it.each(["APIUrl", "apiUrl", "API_URL", "ApiUrl", "serverURL"])(
+    "refuses a replaced secret `%s` in both flows",
+    async name => {
+      specsByVersion({
+        "1.0.0": specOf({
+          [name]: { type: "string", airbyte_secret: true },
+          api_key: { type: "string", airbyte_secret: true },
+        }),
+      });
+      const stored = service({ [name]: "https://api.good.example", api_key: "KEY" });
+      const credentials = { [name]: "https://attacker.example", api_key: MASKED_SECRET };
+      expect(await outcome(() => connectionCheck(service(credentials), stored))).toMatch(
+        new RegExp(`^rejected: .*credentials\\.${name} changed`)
+      );
+      expect(await outcome(() => save(stored, credentials))).toMatch(
+        new RegExp(`^rejected: Cannot keep the saved secrets .* because credentials\\.${name} changed`)
+      );
+    }
+  );
+
+  it("does not take a token for an address because a word of its name starts with the letters of one", async () => {
+    specsByVersion({
+      "1.0.0": specOf({
+        APIToken: { type: "string", airbyte_secret: true },
+        api_key: { type: "string", airbyte_secret: true },
+      }),
+    });
+    const stored = service({ APIToken: "T1", api_key: "KEY" });
+    expect(await outcome(() => connectionCheck(service({ APIToken: "T2", api_key: MASKED_SECRET }), stored))).toBe(
+      "accepted"
+    );
+  });
+});
+
+describe("when no field kinds are known, only the stored secret positions", () => {
+  const isSecretAt = (keys: string[]) => keys[0] === "credentials" && ["connection_uri", "password"].includes(keys[1]);
+  const stored = service({ connection_uri: "postgres://u:p@h/db", password: "PW", host: "db.example.com" });
+  const changed = (credentials: any) => changedConnectionTargets(service(credentials), stored, { isSecretAt });
+
+  it("refuses a value for a secret that is named like an address, whatever the value", () => {
+    const right = changed({ connection_uri: "postgres://u:p@h/db", password: MASKED_SECRET, host: "db.example.com" });
+    const wrong = changed({
+      connection_uri: "postgres://u:p@h/other",
+      password: MASKED_SECRET,
+      host: "db.example.com",
+    });
+    expect(right).toEqual(["credentials.connection_uri"]);
+    expect(wrong).toEqual(right);
+  });
+
+  it("accepts the same secret masked, and a typed secret that is no address", () => {
+    expect(changed({ connection_uri: MASKED_SECRET, password: MASKED_SECRET, host: "db.example.com" })).toEqual([]);
+    expect(changed({ connection_uri: MASKED_SECRET, password: "a-new-password", host: "db.example.com" })).toEqual([]);
   });
 });

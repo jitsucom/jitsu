@@ -275,6 +275,8 @@ const ADDRESS_WORDS = new Set([
 const namesAnAddress = (key: string): boolean =>
   key
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    // an initialism before a word: `APIUrl` is `API` and `Url`
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
     .split(/[^a-zA-Z0-9]+/)
     .some(word => ADDRESS_WORDS.has(word.toLowerCase()));
 
@@ -843,7 +845,7 @@ type TargetMatcher = {
    * holds credentials, and still send the saved key to it). Its value is never compared with the stored one: a member
    * could tell a right guess from a wrong one. Only a supplied (not masked) value counts, as a change.
    */
-  isSecretTarget?: (key: string, path: (string | number)[]) => boolean;
+  isSecretTarget?: (key: string, path: (string | number)[], storedSecret: boolean) => boolean;
 };
 
 const nameMatcher: TargetMatcher = {
@@ -889,10 +891,11 @@ const specMatcher = (
       // a field no spec knows falls back to the name rule; otherwise it is a target when either version says so
       return verdicts.length === 0 ? nameMatcher.isTarget(key, path) : verdicts.some(Boolean);
     },
-    // a stored secret that is an address: by its name, or because the submitted version says it is a target
+    // a stored secret that is an address: by its name, or because the submitted version says it is a target. The secret is
+    // the spec's (`kinds`) or a position of the stored secret paths, which also cover the entries of lists
     isSecretTarget: secretTargets
-      ? (key, path) =>
-          kinds.get(specPath([...path, key])) === "secret" &&
+      ? (key, path, storedSecret) =>
+          (storedSecret || kinds.get(specPath([...path, key])) === "secret") &&
           (isAddressName(key) || (submittedKinds !== undefined && targetBy(submittedKinds, key, path) === true))
       : undefined,
     // the stored version's defaults only: a field the submitted version adds with a default is a change, not a default
@@ -922,7 +925,13 @@ const targetMatcherFor = (
   const type = original?.destinationType;
   const submitted = updated?.destinationType;
   if (typeof type !== "string" || !coreDestinationsMap[type] || (submitted !== undefined && submitted !== type)) {
-    return kinds ? specMatcher(kinds, submittedKinds, secretTargets) : nameMatcher;
+    if (kinds) {
+      return specMatcher(kinds, submittedKinds, secretTargets);
+    }
+    // no usable field kinds: the names decide, and a stored secret that is named like an address is still not to be replaced
+    return secretTargets
+      ? { ...nameMatcher, isSecretTarget: (key, _path, storedSecret) => storedSecret && isAddressName(key) }
+      : nameMatcher;
   }
   const keys = new Set(getDestinationTargetKeys(type));
   return { isTarget: (key, path) => path.length === 0 && keys.has(key), isOneValue: () => true };
@@ -985,6 +994,47 @@ export function assertTargetsUnchanged(
 }
 
 /**
+ * For a config whose masks are already replaced and whose spec defaults were just added (`after`, from `before`): throws when
+ * a default filled in a field that holds a stored secret and that is an address (by its name, or in the submitted version).
+ * The caller never sent a value for it, so nothing is compared with the stored secret: the stored secrets would go to an
+ * address the caller did not choose, and a connector version can pick it.
+ */
+export function assertNoSecretTargetsAdded(
+  before: any,
+  after: any,
+  original: any,
+  optionsOrKinds: UnmaskOptions | ServiceFieldKinds = {}
+): void {
+  const options = asUnmaskOptions(optionsOrKinds);
+  const matcher = targetMatcherFor(after, original, options.kinds, options.submittedKinds, true);
+  const added = (node: any, path: (string | number)[]): string[] => {
+    if (Array.isArray(node)) {
+      return node.flatMap((item, index) => added(item, [...path, index]));
+    }
+    if (!isPlainObject(node)) {
+      return [];
+    }
+    return Object.entries(node).flatMap(([key, value]) => {
+      const currentPath = [...path, key];
+      if (isPlainObject(value) || Array.isArray(value)) {
+        return added(value, currentPath);
+      }
+      const storedSecret = options.isSecretAt?.(currentPath.map(String)) === true;
+      return get(before, currentPath) === undefined &&
+        !isEmptyValue(value) &&
+        !isEmptyValue(get(original, currentPath)) &&
+        matcher.isSecretTarget?.(key, path, storedSecret)
+        ? [currentPath.join(".")]
+        : [];
+    });
+  };
+  const changed = added(after, []);
+  if (changed.length > 0) {
+    throw targetsChanged(changed);
+  }
+}
+
+/**
  * The stored secrets belong to the stored destination type, and another type reads other fields (a MySQL destination's
  * `parameters` are a target, a Postgres one has none). Keeping them while the type changes is a change of target in
  * itself, so the secrets have to be entered again. Only a stored type can change: a service has none.
@@ -1033,10 +1083,14 @@ function findChangedTargets(
     if (value === MASKED_SECRET) {
       return [];
     }
-    if (!isTarget) {
-      // a secret address that arrives as a value was typed by the caller: the stored secrets must not go to it, and it is
-      // not compared with the stored one (that would tell a right guess from a wrong one)
-      return matcher.isSecretTarget?.(key, path) && !isEmptyValue(value) ? [currentPath.join(".")] : [];
+    // a position the stored secret paths mark is a stored secret, whatever any spec calls the field (the field kinds do not
+    // cover the entries of lists): its value is never compared with the stored one, that would tell a right guess from a wrong
+    // (a list of targets is one value, compared as before: its masks are read by `sameExceptMasks` below)
+    const storedSecret =
+      !isPlainObject(value) && !Array.isArray(value) && options.isSecretAt?.(currentPath.map(String)) === true;
+    if (!isTarget || storedSecret) {
+      // a secret address that arrives as a value was typed by the caller: the stored secrets must not go to it
+      return matcher.isSecretTarget?.(key, path, storedSecret) && !isEmptyValue(value) ? [currentPath.join(".")] : [];
     }
     const before = get(original, currentPath);
     // an empty optional target is the same as an omitted one (S3 `endpoint: ""` is the default AWS endpoint)
