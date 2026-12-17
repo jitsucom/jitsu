@@ -278,6 +278,13 @@ const namesAnAddress = (key: string): boolean =>
     .split(/[^a-zA-Z0-9]+/)
     .some(word => ADDRESS_WORDS.has(word.toLowerCase()));
 
+// Names of addresses that are not made of an address word (`api_base`: a base URL, `shop`: the store's domain...). They were found
+// in production connector specs, where the whole-word rule missed them (see CONNECTION_TARGET_KEY).
+const ADDRESS_ALIASES = /api_?base|instance_?connection_?name|connection_?string|^shop$/i;
+/** A name that says the field is an address, by whole words: `security_token` is not one, `security_protocol` neither */
+const isAddressName = (key: string): boolean =>
+  (namesAnAddress(key) || ADDRESS_ALIASES.test(key)) && !TLS_KEY.test(key);
+
 /** A field that is a closed list of values: an `enum` or a `const`, or a list of strings whose items are one. */
 function isClosedList(schema: any): boolean {
   const closed = (s: any) => isPlainObject(s) && ("const" in s || Array.isArray(s.enum));
@@ -871,16 +878,22 @@ const specMatcher = (
   };
   return {
     isTarget: (key, path) => {
+      // the stored spec says the stored value is a secret: it is never compared with a submitted one (that would tell a
+      // member whether a guess is right), whatever another version calls the field
+      if (kinds.get(specPath([...path, key])) === "secret") {
+        return false;
+      }
       const verdicts = [targetBy(kinds, key, path), submittedKinds && targetBy(submittedKinds, key, path)].filter(
         (verdict): verdict is boolean => verdict !== undefined
       );
       // a field no spec knows falls back to the name rule; otherwise it is a target when either version says so
       return verdicts.length === 0 ? nameMatcher.isTarget(key, path) : verdicts.some(Boolean);
     },
+    // a stored secret that is an address: by its name, or because the submitted version says it is a target
     isSecretTarget: secretTargets
       ? (key, path) =>
-          nameMatcher.isTarget(key, path) &&
-          [kinds, submittedKinds].some(known => known?.get(specPath([...path, key])) === "secret")
+          kinds.get(specPath([...path, key])) === "secret" &&
+          (isAddressName(key) || (submittedKinds !== undefined && targetBy(submittedKinds, key, path) === true))
       : undefined,
     // the stored version's defaults only: a field the submitted version adds with a default is a change, not a default
     isSpecDefault: (key, path, value) => {
@@ -1245,11 +1258,7 @@ function suppliedSecretTargets(
     .filter(path => {
       const keys = keysOf(path);
       const key = keys[keys.length - 1];
-      if (
-        !nameMatcher.isTarget(key, []) ||
-        kinds.get(specPath(keys)) !== "secret" ||
-        isEmptyValue(valueAt(original, path))
-      ) {
+      if (!isAddressName(key) || kinds.get(specPath(keys)) !== "secret" || isEmptyValue(valueAt(original, path))) {
         return false;
       }
       const supplied = Array.isArray(path) ? getOwn(patch, path) : get(patch, keys);

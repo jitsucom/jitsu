@@ -118,7 +118,7 @@ export class DebugService {
           object,
           existingEntity.config as any,
           comparedWith,
-          await serviceUnmaskOptions(type, existingEntity.config)
+          await serviceUnmaskOptions(type, existingEntity.config, object)
         );
         object = await applyServiceSpecDefaults(type, object, comparedWith);
       }

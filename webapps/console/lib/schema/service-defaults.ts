@@ -85,11 +85,18 @@ export async function withServiceSpecDefaults<T extends { package?: any; version
  * compared with the stored one at those positions (never at a secret one). A lookup that fails counts as no spec. Any
  * other type has nothing to assume.
  */
-export async function serviceUnmaskOptions(type: string, stored: any): Promise<UnmaskOptions> {
+export async function serviceUnmaskOptions(type: string, stored: any, submitted?: any): Promise<UnmaskOptions> {
   const secrets = await secretPositionOptions(type, stored);
   // JITSU-285: which fields move the connection comes from the connector spec (undefined without a usable spec)
   const kinds = type === "service" ? await serviceTargetKindsOf(stored) : undefined;
-  return kinds ? { ...secrets, kinds } : secrets;
+  if (!kinds) {
+    return secrets;
+  }
+  // a submitted version other than the stored one can classify a field otherwise: the checks look at both
+  const otherVersion =
+    isPlainObject(submitted) && (submitted.package !== stored.package || submitted.version !== stored.version);
+  const submittedKinds = otherVersion ? await serviceTargetKindsOf(submitted) : undefined;
+  return submittedKinds ? { ...secrets, kinds, submittedKinds } : { ...secrets, kinds };
 }
 
 async function secretPositionOptions(type: string, stored: any): Promise<UnmaskOptions> {

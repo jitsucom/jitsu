@@ -32,7 +32,12 @@ const specsByVersion = (byVersion: Record<string, any>) =>
   mocks.findUnique.mockImplementation(async (arg: any) => byVersion[arg?.where?.package_version?.version]);
 
 async function connectionCheck(submitted: any, stored: any) {
-  const unmasked = unmaskSecretsFromOriginal(submitted, stored, stored, await serviceUnmaskOptions("service", stored));
+  const unmasked = unmaskSecretsFromOriginal(
+    submitted,
+    stored,
+    stored,
+    await serviceUnmaskOptions("service", stored, submitted)
+  );
   return applyServiceSpecDefaults("service", unmasked, stored);
 }
 const outcome = async (run: () => Promise<any>) => {
@@ -155,5 +160,77 @@ describe("saving a service whose secret field is also an address", () => {
     await expect(save({ api_url: "https://new.example", api_key: "NEW-KEY" })).resolves.toMatchObject({
       credentials: { api_url: "https://new.example", api_key: "NEW-KEY" },
     });
+  });
+});
+
+describe("a secret whose classification differs between the stored and the submitted version", () => {
+  const stored = service({ password: "PW", access_value: "the-stored-secret" }, "1.0.0");
+  const v1 = specOf({
+    password: { type: "string", airbyte_secret: true },
+    access_value: { type: "string", airbyte_secret: true },
+  });
+  const v2 = specOf({ password: { type: "string", airbyte_secret: true }, access_value: { type: "string" } });
+
+  it("answers a right and a wrong guess of the stored secret the same way", async () => {
+    specsByVersion({ "1.0.0": v1, "2.0.0": v2 });
+    const guess = (value: string) =>
+      outcome(() => connectionCheck(service({ password: MASKED_SECRET, access_value: value }, "2.0.0"), stored));
+    const right = await guess("the-stored-secret");
+    expect(await guess("a-wrong-guess")).toBe(right);
+    // and neither gets the stored password to a value the caller typed for a field the new version calls a target
+    expect(right).toMatch(/^rejected: .*credentials\.access_value changed/);
+  });
+
+  it("keeps the secret as it was when it is sent back masked", async () => {
+    specsByVersion({ "1.0.0": v1, "2.0.0": v2 });
+    await expect(
+      connectionCheck(service({ password: MASKED_SECRET, access_value: MASKED_SECRET }, "2.0.0"), stored)
+    ).resolves.toMatchObject({ credentials: { password: "PW", access_value: "the-stored-secret" } });
+  });
+});
+
+describe("what counts as a secret address", () => {
+  const token = specOf({
+    host: { type: "string" },
+    password: { type: "string", airbyte_secret: true },
+    security_token: { type: "string", airbyte_secret: true },
+    api_base: { type: "string", airbyte_secret: true },
+  });
+  const stored = service({
+    host: "db.example.com",
+    password: "PW",
+    security_token: "T1",
+    api_base: "https://a.example",
+  });
+  const submitted = (more: any) => service({ host: "db.example.com", password: MASKED_SECRET, ...more });
+
+  it("rotates a token whose name only contains the letters of an address word (`security_token`)", async () => {
+    specsByVersion({ "1.0.0": token });
+    expect(await outcome(() => connectionCheck(submitted({ security_token: "T2" }), stored))).toBe("accepted");
+    await expect(
+      getConfigObjectType("service").merge(
+        structuredClone(stored) as any,
+        {
+          credentials: { password: MASKED_SECRET, security_token: "T2" },
+        } as any
+      )
+    ).resolves.toMatchObject({ credentials: { security_token: "T2", password: "PW" } });
+  });
+
+  it("still refuses a replaced secret `api_base`, an alias that is no address word, in both flows", async () => {
+    specsByVersion({ "1.0.0": token });
+    expect(await outcome(() => connectionCheck(submitted({ api_base: "https://evil.example" }), stored))).toMatch(
+      /^rejected: .*credentials\.api_base changed/
+    );
+    expect(
+      await outcome(() =>
+        getConfigObjectType("service").merge(
+          structuredClone(stored) as any,
+          {
+            credentials: { password: MASKED_SECRET, api_base: "https://evil.example" },
+          } as any
+        )
+      )
+    ).toMatch(/^rejected: Cannot keep the saved secrets \(.*\) because credentials\.api_base changed/);
   });
 });

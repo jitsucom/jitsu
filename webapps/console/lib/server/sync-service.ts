@@ -456,7 +456,7 @@ export class SyncService {
           source,
           existing.config as any,
           comparedWith,
-          await serviceUnmaskOptions("service", existing.config)
+          await serviceUnmaskOptions("service", existing.config, source)
         );
         source = await applyServiceSpecDefaults("service", source, comparedWith);
       }

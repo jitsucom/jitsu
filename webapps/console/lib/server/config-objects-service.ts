@@ -289,7 +289,7 @@ export class ConfigObjectsService {
           object,
           clonesOriginal.config as any,
           comparedWith,
-          await serviceUnmaskOptions(type, clonesOriginal.config)
+          await serviceUnmaskOptions(type, clonesOriginal.config, object)
         );
         object = await applyServiceSpecDefaults(type, object, comparedWith);
       }
