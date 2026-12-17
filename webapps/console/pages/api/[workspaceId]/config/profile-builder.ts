@@ -3,7 +3,7 @@ import type { NextApiRequest } from "next";
 import { createRoute, verifyAccessWithRole } from "../../../../lib/api";
 import { db } from "../../../../lib/server/db";
 import { ProfileBuilderDbModel } from "../../../../prisma/schema";
-import { safeParseWithDate } from "../../../../lib/zod";
+import { safeParseWithDate, validationIssues } from "../../../../lib/zod";
 import { ApiError } from "../../../../lib/shared/errors";
 import { MASKED_SECRET } from "../../../../lib/schema/destinations";
 import { configObjectAuditLog } from "../../../../lib/server/audit-log";
@@ -77,8 +77,11 @@ const upsertHandler = async (ctx: any) => {
   await verifyAccessWithRole(user, workspaceId, "editEntities");
   const parseResult = safeParseWithDate(ProfileBuilderDbModel, body.profileBuilder);
   if (!parseResult.success) {
+    // The body holds what the caller sent, and the handler returns the response object and writes it to the log: say where
+    // it failed, not what was sent.
     throw new ApiError(`Failed to validate schema of profile-builder`, {
-      responseObject: { object: body, error: parseResult.error },
+      status: 400,
+      responseObject: { error: validationIssues(parseResult.error) },
     });
   }
   const pb = parseResult.data;

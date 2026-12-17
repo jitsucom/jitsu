@@ -83,6 +83,23 @@ process directly — there's no `dotenv-cli` parent in the tree.
 `.env.example` documents the variables the apps expect. Runtime defaults belong in code
 (`process.env.FOO ?? "default"`), not in a tracked `.env`.
 
+## Auth tokens of the backend services
+
+The backend services refuse to start without auth tokens (an empty token variable used to switch authentication off
+silently). To run one locally, set a token in `<repo>/.env.local`, or switch authentication off on purpose:
+
+- `pnpm rotor:dev` needs `ROTOR_RAW_AUTH_TOKENS=<any token>` or `ROTOR_AUTH_DISABLED=true`. Rotor reads the flag as
+  `true`, `1` or `yes`, in any case.
+- The Go services (`bulker`, `sync-controller`, `config-keeper`, `ingress-manager`, `admin`, `operator`) need
+  `<PREFIX>_RAW_AUTH_TOKENS` or `<PREFIX>_AUTH_DISABLED=true`, for example `BULKER_AUTH_DISABLED=true`. They read the flag as
+  a Go boolean (`1`, `t`, `T`, `TRUE`, `true`, `True`); `yes` or `on` makes them fail to start. Every setting is also
+  read without its prefix, so a bare `AUTH_DISABLED=true` in a shared environment switches authentication off for all of
+  them.
+- `ingest` starts without a token and keeps `/debug/pprof*` closed (401), because its event routes need none.
+
+Tokens configured next to the flag are always enforced: the flag never weakens them. The development Helm chart
+(`helm/dev-deploy.sh`) creates the tokens and gives rotor and profiles theirs.
+
 ## How it works
 
 The root [`.npmrc`](.npmrc) sets `node-options=--require=env-preload`,

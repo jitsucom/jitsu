@@ -6,7 +6,7 @@ import { SessionUser } from "../schema";
 import { verifyAccessWithRole } from "../api";
 import { ApiError } from "../shared/errors";
 import { getConfigObjectType, parseObject, withSchemaDefaults } from "../schema/config-objects";
-import { containsMaskedSecrets, unmaskSecretsFromOriginal } from "../schema/secrets";
+import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal } from "../schema/secrets";
 import { httpAgent, httpsAgent } from "./http-agent";
 import { getServerEnv } from "./serverEnv";
 import { getServerLog } from "./log";
@@ -100,15 +100,23 @@ export class DebugService {
     const configObjectType = getConfigObjectType(type);
     let object = parseObject(type, body);
     if (containsMaskedSecrets(object)) {
-      const existingEntity = body.cloneId
-        ? await this.prisma.configurationObject.findFirst({ where: { id: body.cloneId, workspaceId } })
-        : testedExisting;
+      let existingEntity: { config: any } | null = testedExisting;
+      if (body.cloneId) {
+        // JITSU-281: a live object of the same type, as for a clone on create
+        existingEntity = await this.prisma.configurationObject.findFirst({
+          where: { id: body.cloneId, workspaceId, type, deleted: false },
+        });
+        if (!existingEntity) {
+          throw new ApiError(`${type} with id ${body.cloneId} does not exist`, { status: 404 });
+        }
+      }
       if (existingEntity?.config) {
         log.atInfo().log(`Unmasking secrets for ${type} test: ${body.id}`);
         object = unmaskSecretsFromOriginal(
           object,
           existingEntity.config as any,
-          withSchemaDefaults(type, existingEntity.config)
+          withSchemaDefaults(type, existingEntity.config),
+          await serviceTargetKindsOf(existingEntity.config)
         );
       }
     }
