@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -57,8 +58,9 @@ const (
 	FunctionsClassPremium   = "premium"   // Premium tier with dedicated resources
 
 	// HPA suffix
-	hpaSuffix                = "-fs-hpa"
-	annotationHPAMaxOverride = "jitsu.com/hpa-max-replicas-override"
+	hpaSuffix                   = "-fs-hpa"
+	annotationHPAMaxOverride    = "jitsu.com/hpa-max-replicas-override"
+	annotationHPAMaxBeforeFloor = "jitsu.com/hpa-max-replicas-before-floor"
 	// PDB suffix
 	pdbSuffix = "-fs-pdb"
 )
@@ -1834,6 +1836,8 @@ func (o *Operator) reconcileHPALimits(ctx context.Context, desired, existing map
 			continue
 		}
 		overridden := hpa.Annotations[annotationHPAMaxOverride] != ""
+		savedMax := hpa.Annotations[annotationHPAMaxBeforeFloor]
+		previousFloor := hpa.Spec.MinReplicas
 		_, configured := o.config.maxReplicasByDeployment[id]
 		floorChanged := false
 		data, live := desired[id], existing[id]
@@ -1864,10 +1868,18 @@ func (o *Operator) reconcileHPALimits(ctx context.Context, desired, existing map
 		if configured || overridden {
 			o.config.setHPAMaxReplicas(id, hpa)
 		} else {
-			// Only the floor changed. Preserve any manually tuned ceiling.
-			hpa.Spec.MaxReplicas = max(previous, *hpa.Spec.MinReplicas)
+			// Restore a temporarily raised ceiling unless someone has since
+			// tuned the live maximum independently of the floor.
+			limit := previous
+			if savedMax != "" && previousFloor != nil && previous == *previousFloor {
+				if saved, err := strconv.ParseInt(savedMax, 10, 32); err == nil && saved > 0 {
+					limit = int32(saved)
+				}
+			}
+			setHPABoundedMax(hpa, limit)
 		}
-		if !floorChanged && hpa.Spec.MaxReplicas == previous && overridden == (hpa.Annotations[annotationHPAMaxOverride] != "") {
+		if !floorChanged && hpa.Spec.MaxReplicas == previous && overridden == (hpa.Annotations[annotationHPAMaxOverride] != "") &&
+			savedMax == hpa.Annotations[annotationHPAMaxBeforeFloor] {
 			continue
 		}
 		if _, err := o.clientset.AutoscalingV2().HorizontalPodAutoscalers(o.config.KubernetesNamespace).Update(ctx, hpa, metav1.UpdateOptions{}); err != nil {
@@ -1906,11 +1918,8 @@ func (c *Config) setHPAMaxReplicas(id string, hpa *autoscalingv2.HorizontalPodAu
 	}
 	if !ok {
 		limit = c.HPAMaxReplicas
-		if hpa.Spec.MinReplicas != nil {
-			limit = max(limit, *hpa.Spec.MinReplicas)
-		}
 	}
-	hpa.Spec.MaxReplicas = limit
+	setHPABoundedMax(hpa, limit)
 	if ok {
 		if hpa.Annotations == nil {
 			hpa.Annotations = make(map[string]string)
@@ -1918,6 +1927,21 @@ func (c *Config) setHPAMaxReplicas(id string, hpa *autoscalingv2.HorizontalPodAu
 		hpa.Annotations[annotationHPAMaxOverride] = "true"
 	} else {
 		delete(hpa.Annotations, annotationHPAMaxOverride)
+	}
+}
+
+// Kubernetes requires maxReplicas >= minReplicas. Keep the unclamped limit
+// on the HPA so a later floor decrease can restore it across operator restarts.
+func setHPABoundedMax(hpa *autoscalingv2.HorizontalPodAutoscaler, limit int32) {
+	hpa.Spec.MaxReplicas = limit
+	if hpa.Spec.MinReplicas != nil && limit < *hpa.Spec.MinReplicas {
+		if hpa.Annotations == nil {
+			hpa.Annotations = make(map[string]string)
+		}
+		hpa.Annotations[annotationHPAMaxBeforeFloor] = strconv.Itoa(int(limit))
+		hpa.Spec.MaxReplicas = *hpa.Spec.MinReplicas
+	} else {
+		delete(hpa.Annotations, annotationHPAMaxBeforeFloor)
 	}
 }
 

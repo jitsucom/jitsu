@@ -144,16 +144,19 @@ func TestHPAMaxByDeployment(t *testing.T) {
 	reconcile(0)
 }
 
-func TestHPACeilingAfterPremiumMinimumIncreases(t *testing.T) {
+func TestHPACeilingAfterPremiumMinimumChanges(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		globalMax int32
 		manualMax int32
 		wantMax   int32
+		retuned   int32
+		restored  int32
 	}{
-		{name: "removed override falls back to new minimum", globalMax: 6, wantMax: 8},
-		{name: "preserve manual ceiling", globalMax: 80, manualMax: 96, wantMax: 96},
-		{name: "raise manual ceiling to new minimum", globalMax: 80, manualMax: 6, wantMax: 8},
+		{name: "removed override falls back to global", globalMax: 6, wantMax: 8, restored: 6},
+		{name: "preserve manual ceiling", globalMax: 80, manualMax: 96, wantMax: 96, restored: 96},
+		{name: "temporarily raise manual ceiling", globalMax: 80, manualMax: 6, wantMax: 8, restored: 6},
+		{name: "keep manual change while clamped", globalMax: 6, wantMax: 8, retuned: 24, restored: 24},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -192,6 +195,29 @@ func TestHPACeilingAfterPremiumMinimumIncreases(t *testing.T) {
 			}
 			if h.Spec.MinReplicas == nil || *h.Spec.MinReplicas != 8 || h.Spec.MaxReplicas != tc.wantMax || h.Annotations[annotationHPAMaxOverride] != "" {
 				t.Fatalf("unexpected HPA bounds or override: spec=%+v annotations=%v", h.Spec, h.Annotations)
+			}
+			if tc.retuned != 0 {
+				h.Spec.MaxReplicas = tc.retuned
+				if _, err := hpas.Update(ctx, h, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Multiple floor changes must not replace the original ceiling with an intermediate one.
+			for _, floor := range []int32{10, 7, 4} {
+				c.MinReplicasPremium = floor
+				if err := op.reconcileHPALimits(ctx, deployments, deployments); err != nil {
+					t.Fatal(err)
+				}
+				h, err = hpas.Get(ctx, name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if *h.Spec.MinReplicas != floor || h.Spec.MaxReplicas != max(floor, tc.restored) {
+					t.Fatalf("floor %d: unexpected bounds %d..%d", floor, *h.Spec.MinReplicas, h.Spec.MaxReplicas)
+				}
+			}
+			if h.Annotations[annotationHPAMaxBeforeFloor] != "" {
+				t.Fatalf("stale ceiling after restoration: %v", h.Annotations)
 			}
 		})
 	}
