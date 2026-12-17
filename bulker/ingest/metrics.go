@@ -6,6 +6,13 @@ import (
 )
 
 var (
+	ingestAuthMisconfigured = promauto.NewGauge(prometheus.GaugeOpts{
+		Namespace: "bulkerapp",
+		Subsystem: "ingest",
+		Name:      "auth_misconfigured",
+		Help:      "1 when no auth tokens are configured and AUTH_DISABLED is not set: the routes that need a token answer 401",
+	})
+
 	ingestHandlerRequests = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "bulkerapp",
 		Subsystem: "handler",

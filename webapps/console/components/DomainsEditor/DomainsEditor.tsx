@@ -1,7 +1,12 @@
 import React, { PropsWithChildren, useState } from "react";
 import { CustomWidgetProps } from "../ConfigObjectEditor/Editors";
 import { useWorkspace } from "../../lib/context";
-import { DomainCheckResponse } from "../../lib/shared/domain-check-response";
+import { DomainCheckResponse, DomainVerificationInfo } from "../../lib/shared/domain-check-response";
+import {
+  describeVerification,
+  describeVerifyOutcome,
+  txtInstructionRows,
+} from "../../lib/shared/domain-verification-ui";
 import { get } from "../../lib/useApi";
 import { confirmOp, feedbackError } from "../../lib/ui";
 import { Button, Input, notification, Tag, Tooltip } from "antd";
@@ -197,6 +202,14 @@ const CustomDomain: React.FC<{
             }
           })()}
         </div>
+        {data?.verification && (
+          <DomainOwnership
+            domain={domain}
+            info={data.verification}
+            disabled={deleting}
+            onChanged={() => setReloadTrigger(t => t + 1)}
+          />
+        )}
         {error && (
           <div className="flex items-start mt-1">
             <div className={"mr-2"}>Description:</div>
@@ -227,6 +240,73 @@ const CustomDomain: React.FC<{
     </div>
   );
 };
+/** JITSU-304: where the proof of ownership stands, with the action to check it. Shown only when the server has it switched on. */
+const DomainOwnership: React.FC<{
+  domain: string;
+  info: DomainVerificationInfo;
+  disabled?: boolean;
+  onChanged: () => void;
+}> = ({ domain, info, disabled, onChanged }) => {
+  const workspace = useWorkspace();
+  const [verifying, setVerifying] = useState(false);
+  const badge = describeVerification(info);
+  if (!badge) {
+    return null;
+  }
+  const verify = async () => {
+    try {
+      setVerifying(true);
+      const result = await get(`/api/${workspace.id}/domain-verify`, { method: "POST", body: { domain } });
+      const message = describeVerifyOutcome(result.outcome, result.error);
+      notification[message.kind]({ message: message.message });
+      onChanged();
+    } catch (e) {
+      displayErrorFeedback({ message: `Can't verify domain ${domain}`, error: e });
+    } finally {
+      setVerifying(false);
+    }
+  };
+  return (
+    <>
+      <div className="flex items-center mt-1">
+        <div className={"mr-2"}>Ownership:</div>
+        <StatusBadge status={badge.tone === "success" ? "success" : badge.tone === "warning" ? "warning" : "info"}>
+          {badge.label}
+        </StatusBadge>
+        {badge.canVerify && (info.txt || (info.ancestors?.length ?? 0) > 0) && (
+          <>
+            <JitsuButton
+              requiredPermission={"editEntities"}
+              size="small"
+              className="ml-2"
+              disabled={disabled || verifying}
+              loading={verifying}
+              onClick={verify}
+            >
+              Verify
+            </JitsuButton>
+            <Button
+              type="link"
+              size="small"
+              className="ml-1"
+              onClick={() => DomainVerificationInstructions.show({ domain, info })}
+            >
+              <u>TXT record instructions</u>
+            </Button>
+          </>
+        )}
+      </div>
+      <div className="flex items-start mt-1">
+        <div className={"mr-2"}>Description:</div>
+        <div>
+          {badge.description}
+          {info.status === "pending" && info.lastError && <div className="text-red-600">{info.lastError}</div>}
+        </div>
+      </div>
+    </>
+  );
+};
+
 export type DNSRecordTableProps = {
   records: { name: string; type: string; value: string; ok: boolean }[];
 };
@@ -284,6 +364,57 @@ DomainConfigurationInstructions.show = p => {
       </h2>
     ),
     content: <DomainConfigurationInstructions {...p} />,
+  });
+};
+
+const DomainVerificationInstructions: React.FC<{ domain: string; info: DomainVerificationInfo }> & {
+  show: (p: { domain: string; info: DomainVerificationInfo }) => void;
+} = ({ domain, info }) => {
+  const rows = txtInstructionRows(info);
+  return (
+    <div>
+      <h3 className="mt-6 mb-2">Add this TXT record on your DNS provider to prove you control {domain}</h3>
+      {rows.own.length > 0 ? (
+        <p className="bg-bgLight">
+          <DNSRecordTable records={rows.own} />
+        </p>
+      ) : (
+        <p>
+          The record for this exact name would be longer than a DNS name can be, so it cannot be added. Use the record
+          of a parent name below.
+        </p>
+      )}
+      <p className="mt-4">
+        The record is at <code>_jitsu-challenge.</code> followed by the domain, not at the domain itself, because a
+        domain that points to Jitsu with a CNAME cannot hold other records. DNS changes can take a while to spread; then
+        press Verify.
+      </p>
+      {rows.ancestors.length > 0 && (
+        <>
+          <h3 className="mt-6 mb-2">To verify a whole zone at once</h3>
+          <p>
+            Add the record of a parent name instead, and every domain below it is verified. Use this only for a name you
+            want this workspace to be able to use for all its subdomains.
+          </p>
+          <p className="bg-bgLight mt-2">
+            <DNSRecordTable records={rows.ancestors} />
+          </p>
+        </>
+      )}
+    </div>
+  );
+};
+
+DomainVerificationInstructions.show = p => {
+  getAntdModal().info({
+    width: "80%",
+    style: { maxWidth: "80%" },
+    title: (
+      <h2 className="text-2xl">
+        <code>{p.domain}</code> ownership verification
+      </h2>
+    ),
+    content: <DomainVerificationInstructions {...p} />,
   });
 };
 

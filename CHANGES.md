@@ -80,6 +80,15 @@ fixes* section and `docker/README.md`).
 #### Other breaking / behavior changes
 
 - `MAX_INGEST_PAYLOAD_SIZE` default lowered to 1,000,000 bytes.
+- **Backend services refuse to start without auth tokens.** An empty or missing token variable (a lost secret key,
+  a typo in the name) used to switch authentication off silently. Now `bulker`, `rotor` (also as `profiles`),
+  `sync-controller`, `config-keeper`, `ingress-manager`, `admin` and `operator` stop at startup with an error unless
+  `<PREFIX>_AUTH_TOKENS` or `<PREFIX>_RAW_AUTH_TOKENS` is set, or authentication is switched off on purpose with
+  `<PREFIX>_AUTH_DISABLED=true` (local development only; it never weakens configured tokens). **An install that runs
+  without a token must set one before upgrading**; the development Helm chart creates them. `ingest` still starts
+  without a token, because only its `/debug/pprof*` routes use it: they answer 401 until a token is set, an error is
+  logged and the metric `bulkerapp_ingest_auth_misconfigured` is 1. `pnpm rotor:dev` needs a token or
+  `ROTOR_AUTH_DISABLED=true` (see `CONTRIBUTING.md`).
 
 ---
 
