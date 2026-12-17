@@ -13,6 +13,7 @@ func TestHPAMaxByDeployment(t *testing.T) {
 	ctx := context.Background()
 	client := fake.NewSimpleClientset()
 	t.Setenv("OPERATOR_REPOSITORY_BASE_URL", "test")
+	t.Setenv("OPERATOR_RAW_AUTH_TOKENS", "test")
 	t.Setenv("OPERATOR_HPA_ENABLED", "true")
 	t.Setenv("OPERATOR_MIN_REPLICAS_PREMIUM", "4")
 	t.Setenv("OPERATOR_HPA_MAX_REPLICAS", "80")
@@ -86,6 +87,15 @@ func TestHPAMaxByDeployment(t *testing.T) {
 	c.maxReplicasByDeployment["heavy"] = 96
 	reconcile(1)
 	delete(desired, "heavy")
+	c.maxReplicasByDeployment["heavy"] = 120
+	reconcile(1)
+	check("heavy", 120, true)
+	c.maxReplicasByDeployment["heavy"] = 2
+	reconcile(1)
+	check("heavy", 80, false)
+	c.maxReplicasByDeployment["heavy"] = 96
+	reconcile(1)
+	check("heavy", 96, true)
 	delete(c.maxReplicasByDeployment, "heavy")
 	reconcile(1)
 	check("heavy", 80, false)

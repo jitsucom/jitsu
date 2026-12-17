@@ -1856,9 +1856,9 @@ func (o *Operator) reconcileHPALimits(ctx context.Context, desired, existing map
 				}
 				hpa.Spec.Behavior.ScaleUp = o.config.hpaScaleUp(floor)
 			}
-		} else if data == nil && (live == nil || !overridden || configured) {
-			// During handoff the old deployment can keep serving. Clear a
-			// removed override, but leave its other scaling settings alone.
+		} else if live == nil {
+			// Leave orphaned HPAs alone. Still-serving deployments use the
+			// live floor for both changed and removed overrides during handoff.
 			continue
 		}
 		if !floorChanged && !overridden && !configured {
