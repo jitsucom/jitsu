@@ -118,7 +118,12 @@ export async function applyServiceSpecDefaults<T>(type: string, object: T, compa
   }
   const withDefaults = await withServiceSpecDefaults(object as any);
   if (withDefaults !== object && comparedWith) {
-    assertTargetsUnchanged(withDefaults, await withServiceSpecDefaults(comparedWith));
+    // the classification of the stored service: its connector spec says which fields are targets and which are secret
+    assertTargetsUnchanged(
+      withDefaults,
+      await withServiceSpecDefaults(comparedWith),
+      await serviceUnmaskOptions(type, comparedWith)
+    );
   }
   return withDefaults as T;
 }

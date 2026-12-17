@@ -903,11 +903,19 @@ export function changedConnectionTargets(
  * one. The checks before the restore saw only what the caller sent; anything added afterwards (the defaults of the
  * connector spec) could point a field somewhere else while the stored secrets go with it.
  */
-export function assertTargetsUnchanged(object: any, original: any): void {
+export function assertTargetsUnchanged(
+  object: any,
+  original: any,
+  optionsOrKinds: UnmaskOptions | ServiceFieldKinds = {}
+): void {
+  // The same classification as the check before the restore (JITSU-285 `kinds`, and the positions the spec marks secret):
+  // with the name rule alone a harmless enum such as `security_protocol` counts as a target, and a secret whose name
+  // looks like a target is compared, which tells a member whether a guess is right
+  const options = asUnmaskOptions(optionsOrKinds);
   const changed = [
     ...changedDestinationType(object, original),
     ...changedServiceImage(object, original),
-    ...findChangedTargets(object, original, [], targetMatcherFor(object, original), {}),
+    ...findChangedTargets(object, original, [], targetMatcherFor(object, original, options.kinds), options),
   ];
   if (changed.length > 0) {
     throw targetsChanged(changed);
