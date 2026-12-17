@@ -395,8 +395,11 @@ describe("a limited key of a platform admin is refused by the remaining verifyAd
     for (const key of [await keyString(id, admin.workspace.id), await keyString(id, undefined, "analyst")]) {
       const before = await protectedState();
       // ClickHouse is not in the snapshot above: a route that issued a command (a partition drop, a table creation) before its guard
-      // would still answer 403 with nothing streamed, so every call to the client is watched
-      const chCalls = (["command", "insert", "exec", "query"] as const).map(m => vi.spyOn(clickhouse as any, m));
+      // would still answer 403 with nothing streamed, so every call to a client is watched. The shared client and the clients a route
+      // creates for itself (events-log-trim has its own, with a longer timeout) are instances of one class: spying on its prototype
+      // sees a call from any of them, where a spy on the shared instance would miss the others.
+      const clientClass = Object.getPrototypeOf(clickhouse);
+      const chCalls = (["command", "insert", "exec", "query"] as const).map(m => vi.spyOn(clientClass, m));
       let res: any;
       try {
         res = await call(handler, method, key, undefined, query);
