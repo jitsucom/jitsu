@@ -518,3 +518,64 @@ describe("uniqueItems on a list that holds masks", () => {
     ).toEqual(["/apps uniqueItems"]);
   });
 });
+
+// JITSU-284 (review of the uniqueItems change): the duplicate error of masks has to be ignored where a choice is weighed too, and
+// a list that holds no mask is not rescanned.
+describe("uniqueItems next to a masked choice, and on long lists", () => {
+  const ajv = () => new Ajv({ allErrors: true, strictSchema: false, useDefaults: true, allowUnionTypes: true });
+  const choice = {
+    type: "object",
+    oneOf: [
+      {
+        required: ["mode"],
+        properties: {
+          mode: { const: "a" },
+          tokens: { type: "array", uniqueItems: true, items: { type: "string" } },
+          port: { type: "integer", maximum: 10 },
+        },
+      },
+      { required: ["mode"], properties: { mode: { const: "b" }, port: { type: "integer", minimum: 100 } } },
+    ],
+  };
+  const choiceErrors = (credentials: any) =>
+    validateKeepingMasks(ajv().compile(choice), credentials).map(e => `${e.instancePath} ${e.keyword}`);
+
+  it("counts the saved option as fitting when its only error is the masks of a list of secrets", () => {
+    expect(choiceErrors({ mode: MASKED_SECRET, tokens: [MASKED_SECRET], port: 5 })).toEqual([]);
+    expect(choiceErrors({ mode: MASKED_SECRET, tokens: [MASKED_SECRET, MASKED_SECRET], port: 5 })).toEqual([]);
+  });
+
+  it("still reports typed duplicates in the saved option, and a port that fits no option", () => {
+    expect(choiceErrors({ mode: MASKED_SECRET, tokens: ["x", "x"], port: 5 })).toContain("/tokens uniqueItems");
+    expect(
+      choiceErrors({ mode: MASKED_SECRET, tokens: [MASKED_SECRET, MASKED_SECRET], port: 50 }).length
+    ).toBeGreaterThan(0);
+  });
+
+  const listSpec = {
+    type: "object",
+    properties: { names: { type: "array", uniqueItems: true, items: { type: "string" } } },
+  };
+  const timed = (credentials: any) => {
+    const validate = ajv().compile(listSpec);
+    const started = performance.now();
+    const errors = validateKeepingMasks(validate, credentials);
+    return { errors, ms: performance.now() - started };
+  };
+
+  it("keeps Ajv's answer for a long list with no mask, without scanning it again", () => {
+    const names = Array.from({ length: 20000 }, (_, i) => `item-${i}`);
+    names.push(names[names.length - 1]);
+    const { errors, ms } = timed({ names });
+    expect(errors.map(e => e.keyword)).toEqual(["uniqueItems"]);
+    expect(ms).toBeLessThan(1000); // the quadratic scan took about 10 seconds for this list
+  });
+
+  it("checks a long list that holds a mask in linear time, and still finds a duplicate in plain view", () => {
+    const names = Array.from({ length: 20000 }, (_, i) => `item-${i}`);
+    expect(timed({ names: [MASKED_SECRET, MASKED_SECRET, ...names] })).toMatchObject({ errors: [] });
+    const { errors, ms } = timed({ names: [MASKED_SECRET, MASKED_SECRET, ...names, "item-7"] });
+    expect(errors.map(e => e.keyword)).toEqual(["uniqueItems"]);
+    expect(ms).toBeLessThan(1000);
+  });
+});

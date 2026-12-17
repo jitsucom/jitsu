@@ -1,4 +1,3 @@
-import isEqual from "lodash/isEqual";
 import { MASKED_SECRET } from "./destinations";
 
 /** The part of an Ajv error the editor needs to tell which field, and which part of the schema, it is about */
@@ -152,7 +151,7 @@ function maskedChoiceGroups(errors: FieldError[], credentials: any, schema: any)
           e => (e.schemaPath ?? "").startsWith(`${schemaPath}/${i}/`) && isWithin(e.instancePath ?? "", instancePath)
         )
         .every(e =>
-          isConditional(e)
+          isConditional(e) || isMaskOnlyDuplicate(e, credentials)
             ? true
             : (e.instancePath ?? "") === instancePath
             ? OWN_OBJECT_KEYWORDS.has(e.keyword ?? "")
@@ -189,7 +188,7 @@ export function withoutMaskedFieldErrors<T extends FieldError>(
         return false;
       }
     }
-    if (error.keyword === "uniqueItems" && duplicatesAreMasksOnly(valueAtPointer(credentials, pointer))) {
+    if (isMaskOnlyDuplicate(error, credentials)) {
       return false;
     }
     return pointer === "" || valueAtPointer(credentials, pointer) !== MASKED_SECRET;
@@ -206,18 +205,48 @@ function hasMask(value: any): boolean {
   return value !== null && typeof value === "object" && Object.values(value).some(hasMask);
 }
 
+/** The same text for equal JSON values, whatever the order of the keys: Ajv's deep equality, as a key for a set */
+function canonical(value: any): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonical).join(",")}]`;
+  }
+  if (value !== null && typeof value === "object") {
+    return `{${Object.keys(value)
+      .sort()
+      .map(key => `${JSON.stringify(key)}:${canonical(value[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "undefined";
+}
+
 /**
- * Whether a `uniqueItems` error is only about masks. A list of secrets reaches the editor with every entry replaced by the
- * same mask, and Ajv reports those identical masks as duplicates at the path of the list, where the value is an array and
- * not a mask. Each mask stands for a different stored value, so an entry that holds a mask is not compared: what is left
- * is the user's to fix only when two of the entries typed or kept in plain view are equal.
+ * Whether an error is a `uniqueItems` one that is only about masks. A list of secrets reaches the editor with every entry
+ * replaced by the same mask, and Ajv reports those identical masks as duplicates at the path of the list, where the value
+ * is an array and not a mask. Each mask stands for a different stored value, so an entry that holds a mask is not
+ * compared: what is left is the user's to fix only when two of the entries typed or kept in plain view are equal.
+ * A list with no mask is not looked at: Ajv has found a real duplicate, and rescanning a long list is wasted time in the
+ * editor, which runs this on every Save and Test.
  */
-function duplicatesAreMasksOnly(list: unknown): boolean {
-  if (!Array.isArray(list)) {
+function isMaskOnlyDuplicate(error: FieldError, credentials: any): boolean {
+  if (error.keyword !== "uniqueItems") {
     return false;
   }
-  const visible = list.filter(item => !hasMask(item));
-  return visible.every((item, i) => visible.findIndex(other => isEqual(other, item)) === i);
+  const list = valueAtPointer(credentials, error.instancePath ?? "");
+  if (!Array.isArray(list) || !hasMask(list)) {
+    return false;
+  }
+  const seen = new Set<string>();
+  for (const item of list) {
+    if (hasMask(item)) {
+      continue;
+    }
+    const key = canonical(item);
+    if (seen.has(key)) {
+      return false;
+    }
+    seen.add(key);
+  }
+  return true;
 }
 
 /**
