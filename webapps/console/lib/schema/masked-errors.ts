@@ -1,3 +1,4 @@
+import isEqual from "lodash/isEqual";
 import { MASKED_SECRET } from "./destinations";
 
 /** The part of an Ajv error the editor needs to tell which field, and which part of the schema, it is about */
@@ -188,6 +189,9 @@ export function withoutMaskedFieldErrors<T extends FieldError>(
         return false;
       }
     }
+    if (error.keyword === "uniqueItems" && duplicatesAreMasksOnly(valueAtPointer(credentials, pointer))) {
+      return false;
+    }
     return pointer === "" || valueAtPointer(credentials, pointer) !== MASKED_SECRET;
   });
 }
@@ -200,6 +204,20 @@ function hasMask(value: any): boolean {
     return value.some(hasMask);
   }
   return value !== null && typeof value === "object" && Object.values(value).some(hasMask);
+}
+
+/**
+ * Whether a `uniqueItems` error is only about masks. A list of secrets reaches the editor with every entry replaced by the
+ * same mask, and Ajv reports those identical masks as duplicates at the path of the list, where the value is an array and
+ * not a mask. Each mask stands for a different stored value, so an entry that holds a mask is not compared: what is left
+ * is the user's to fix only when two of the entries typed or kept in plain view are equal.
+ */
+function duplicatesAreMasksOnly(list: unknown): boolean {
+  if (!Array.isArray(list)) {
+    return false;
+  }
+  const visible = list.filter(item => !hasMask(item));
+  return visible.every((item, i) => visible.findIndex(other => isEqual(other, item)) === i);
 }
 
 /**

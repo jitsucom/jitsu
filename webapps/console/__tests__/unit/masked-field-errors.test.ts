@@ -459,3 +459,62 @@ describe("a choice (oneOf) whose discriminator still holds the mask", () => {
     expect(withoutMaskedFieldErrors(validate.errors, credentials).length).toBeGreaterThan(0);
   });
 });
+
+// JITSU-284: a list of secrets reaches the editor with every entry replaced by the same mask. `uniqueItems` reports those
+// identical masks at the path of the list, where the value is an array, so an untouched list blocked Save and Test.
+describe("uniqueItems on a list that holds masks", () => {
+  const uniqueSpec = {
+    type: "object",
+    properties: {
+      tokens: { type: "array", uniqueItems: true, items: { type: "string", airbyte_secret: true } },
+      names: { type: "array", uniqueItems: true, items: { type: "string" } },
+      apps: {
+        type: "array",
+        uniqueItems: true,
+        items: {
+          type: "object",
+          properties: { name: { type: "string" }, key: { type: "string", airbyte_secret: true } },
+        },
+      },
+    },
+  };
+  const check = (credentials: any) =>
+    validateKeepingMasks(
+      new Ajv({ allErrors: true, strictSchema: false, useDefaults: true, allowUnionTypes: true }).compile(uniqueSpec),
+      credentials
+    ).map(e => `${e.instancePath} ${e.keyword}`);
+
+  it("accepts an untouched list of secrets: each mask stands for a different stored value", () => {
+    expect(check({ tokens: [MASKED_SECRET, MASKED_SECRET, MASKED_SECRET] })).toEqual([]);
+  });
+
+  it("accepts an untouched list of objects whose secret field is masked, and one entry replaced", () => {
+    expect(
+      check({
+        apps: [
+          { name: "a", key: MASKED_SECRET },
+          { name: "a", key: MASKED_SECRET },
+        ],
+      })
+    ).toEqual([]);
+    expect(check({ tokens: [MASKED_SECRET, "new-token"] })).toEqual([]);
+  });
+
+  it("keeps the error of a value typed twice, next to a mask or alone", () => {
+    expect(check({ tokens: ["dup", "dup"] })).toEqual(["/tokens uniqueItems"]);
+    expect(check({ tokens: [MASKED_SECRET, "x", "x"] })).toEqual(["/tokens uniqueItems"]);
+  });
+
+  it("keeps the error of a plain list with a duplicate, and of a list of objects equal in plain view", () => {
+    expect(check({ names: ["a", "a"] })).toEqual(["/names uniqueItems"]);
+    expect(
+      check({
+        apps: [
+          { name: "a", key: "k" },
+          { name: "a", key: "k" },
+          { name: "b", key: MASKED_SECRET },
+        ],
+      })
+    ).toEqual(["/apps uniqueItems"]);
+  });
+});
