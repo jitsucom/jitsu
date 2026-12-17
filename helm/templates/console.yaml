@@ -19,6 +19,8 @@ spec:
       labels:
         app.kubernetes.io/name: console
         app.kubernetes.io/instance: {{ .Release.Name }}
+      annotations:
+        jitsu.com/rotor-key-checksum: {{ include "jitsu-dev.rotorKeyChecksum" . | quote }}
     spec:
       containers:
         - name: console

@@ -49,11 +49,22 @@ type Config struct {
 
 	// See AuthTokens
 	TokenSecrets string `mapstructure:"TOKEN_SECRET"`
+	// AuthDisabled must be set to `true` to run the HTTP interface without any auth tokens, for local development and tests.
+	// Without it the service refuses to start when neither AuthTokens nor RawAuthTokens is set. It has no effect when tokens
+	// are configured: they are always enforced.
+	AuthDisabled bool `mapstructure:"AUTH_DISABLED"`
 
 	// # LOGGING
 
 	// LogFormat log format. Can be `text` or `json`. Default: `text`
 	LogFormat string `mapstructure:"LOG_FORMAT"`
+}
+
+// CheckAuthConfig is called by InitAppConfig: a service whose guarded routes are its data routes does not start without auth tokens, unless AUTH_DISABLED
+// is set. A config that embeds this one can define its own CheckAuthConfig to start anyway (ingest: its event routes need no token, so a missing one must
+// not stop the ingestion; the routes that do need it stay closed, see Router.ClosedWithoutTokens).
+func (c Config) CheckAuthConfig() error {
+	return checkAuthConfig(c)
 }
 
 func (c *Config) PostInit(settings *AppSettings) error {
@@ -142,6 +153,12 @@ func InitAppConfig[C InstanceConfig](appConfig C, settings *AppSettings) error {
 	}
 	if err = appConfig.PostInit(settings); err != nil {
 		return fmt.Errorf("❗error initializing config: %s", err)
+	}
+	// Before anything of the service has started: a replica without auth must not start its producers and consumers just to exit afterwards.
+	if checked, ok := any(appConfig).(interface{ CheckAuthConfig() error }); ok {
+		if err = checked.CheckAuthConfig(); err != nil {
+			return fmt.Errorf("❗%s", err)
+		}
 	}
 	return nil
 }

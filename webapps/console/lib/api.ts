@@ -10,7 +10,12 @@ import { nextAuthConfig } from "./nextauth.config";
 import { inferTokenTypeFromId, SessionUser } from "./schema";
 import { db } from "./server/db";
 import { isMaintenanceActive, isReadOnly } from "./server/maintenance";
-import { prepareZodObjectForDeserialization, safeParseWithDate } from "./zod";
+import {
+  escapeControlCharacters,
+  prepareZodObjectForDeserialization,
+  safeParseWithDate,
+  validationIssues,
+} from "./zod";
 import { ApiError, requireFound } from "./shared/errors";
 import { getServerLog } from "./server/log";
 import { runWithRequestContext } from "./server/request-context";
@@ -28,6 +33,7 @@ import {
 } from "./server/oidc-token-service";
 import { OidcSessionData } from "./server/oidc-types";
 import { isSecure } from "./server/origin";
+import { hasBearerAuthorizationHeader, shouldRefuseCrossSite } from "./server/cross-site";
 import { loggableResponseObject, loggableUrl } from "./server/loggable-url";
 import {
   WorkspaceRoleType,
@@ -85,6 +91,10 @@ export type ApiMethod<RequireAuth extends boolean = boolean, Res = any, Body = a
   // a `lastUsed` timestamp) — those should remain non-mutating from the gate's
   // perspective, with the write itself wrapped in try/catch by the caller.
   mutates?: boolean;
+  // Refuse a cross-site GET or HEAD that carries no bearer credential (see `shouldRefuseCrossSite`). Applies to
+  // every route with `mutates: true`; set it on a GET that changes state but must not be blocked by the
+  // maintenance gate (logout, domain re-check).
+  rejectCrossSite?: boolean;
   handle: (ctx: HandlerOpts<Body, Query, RequireAuth>) => Promise<Res>;
 };
 
@@ -353,6 +363,14 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
       res.status(405).json({ error: `${method} method not supported` });
       return;
     }
+    // A GET that changes state is refused when another site sent the browser to it (the session cookies are
+    // SameSite=Lax, which still travel on a cross-site navigation). Clients with a bearer header and schedulers are
+    // not affected; a token in the query is not enough (a link can set it, see `shouldRefuseCrossSite`).
+    if (shouldRefuseCrossSite(req, handler, hasBearerAuthorizationHeader(req.headers))) {
+      log.atWarn().log(`Refused a cross-site ${method} of ${loggableUrl(req.url)}`);
+      res.status(403).json({ error: "Cross-site request refused" });
+      return;
+    }
     // Real read-only during maintenance: reject mutating requests at the API
     // layer (the Prisma read-only extension is a further backstop). The gate
     // treats a request as mutating if its HTTP method is POST/PUT/PATCH/DELETE
@@ -439,6 +457,9 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
           return;
         }
       }
+      // The body, the parser's message about it and the issues zod reports can all carry what the caller sent, which may be
+      // a password or a connector credential. A failed request says where and what kind of failure, never the value:
+      // neither the response nor the log gets the body.
       let body = undefined;
       // A route with a body schema checks the body whenever one was sent, so a JSON `null`, `0` or `false` gets the 400
       // for the fields it lacks and does not reach the handler as `undefined`. No body at all (`undefined`, or the empty
@@ -464,7 +485,7 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
             throw new ApiError(`Can't parse request body for ${req.method} ${loggableUrl(req.url)}`, {
               status: 400,
               responseObject: {
-                zodError: parseResult.error,
+                zodError: validationIssues(parseResult.error),
               },
             });
           }
@@ -480,7 +501,7 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
           throw new ApiError(`Can't parse request query for ${req.method} ${loggableUrl(req.url)}`, {
             status: 400,
             responseObject: {
-              zodError: parseResult.error,
+              zodError: validationIssues(parseResult.error),
             },
           });
         }
@@ -508,7 +529,7 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
             );
           throw new ApiError(`Response for ${req.method} ${loggableUrl(req.url)} doesn't match required schema`, {
             responseObject: {
-              zodError: parseResult.error,
+              zodError: validationIssues(parseResult.error),
             },
           });
         }
@@ -545,16 +566,16 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
             .atError()
             .withCause(e)
             .log(
-              `Request for ${req.method} ${loggableUrl(req.url)} failed - ${JSON.stringify(
-                loggableResponseObject(e.responseObject)
+              `Request for ${req.method} ${loggableUrl(req.url)} failed - ${escapeControlCharacters(
+                JSON.stringify(loggableResponseObject(e.responseObject))
               )}`
             );
         } else {
           log
             .atError()
             .log(
-              `Request for ${req.method} ${loggableUrl(req.url)} failed - ${JSON.stringify(
-                loggableResponseObject(e.responseObject)
+              `Request for ${req.method} ${loggableUrl(req.url)} failed - ${escapeControlCharacters(
+                JSON.stringify(loggableResponseObject(e.responseObject))
               )}: ${errorBody.message}`
             );
         }
@@ -872,6 +893,7 @@ export type RouteMethodSpec<
   rateLimit?: RouteRateLimitSpec;
   allowDuringMaintenance?: boolean;
   mutates?: boolean;
+  rejectCrossSite?: boolean;
 };
 
 export type RouteBuilderBase = {
@@ -917,6 +939,7 @@ export function createRoute(): RouteBuilder {
             rateLimit: spec.rateLimit,
             allowDuringMaintenance: spec.allowDuringMaintenance,
             mutates: spec.mutates,
+            rejectCrossSite: spec.rejectCrossSite,
           };
           specByMethod[method] = {
             query: spec.query,
