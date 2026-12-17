@@ -4,7 +4,7 @@ import { useRouter } from "next/router";
 import { useWorkspace, useWorkspaceRole } from "../../../lib/context";
 import { useApi } from "../../../lib/useApi";
 import { classifyDiscoverResponse } from "../../../lib/shared/discover-response";
-import { billingLockReason, canEditNow } from "../../../lib/shared/role-gated-actions";
+import { canEditNow, disabledControlReason } from "../../../lib/shared/role-gated-actions";
 import { requireDefined, rpc } from "juava";
 import { useConfigObjectLinks, useConfigObjectList } from "../../../lib/store";
 import { Button } from "antd";
@@ -25,9 +25,14 @@ function StateEditor() {
   const { data: userProperties } = useApi<{ admin: boolean }>(`/api/user/properties`);
   // the server refuses to overwrite or reset a saved state without editEntities and, in a workspace locked for billing, to anyone
   // but a Jitsu admin
-  const editAccess = { editEntities: role.editEntities, featuresEnabled: workspace.featuresEnabled, userProperties };
+  const editAccess = {
+    editEntities: role.editEntities,
+    featuresEnabled: workspace.featuresEnabled,
+    userProperties,
+    roleResolved: role.resolved,
+  };
   const canEdit = canEditNow(editAccess);
-  const lockReason = billingLockReason(editAccess);
+  const lockReason = disabledControlReason(editAccess);
 
   const existingLink = requireDefined(
     router.query.id ? links.find(link => link.id === router.query.id) : undefined,

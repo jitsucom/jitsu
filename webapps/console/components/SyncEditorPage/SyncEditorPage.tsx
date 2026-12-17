@@ -1,6 +1,7 @@
 import { useAppConfig, useWorkspace, useWorkspaceRole } from "../../lib/context";
 import { get, useApi } from "../../lib/useApi";
-import { billingLockReason } from "../../lib/shared/role-gated-actions";
+import { disabledControlReason } from "../../lib/shared/role-gated-actions";
+import { destinationNamespacesOf } from "../../lib/shared/destination-namespaces";
 import { streamsFromSyncOptions } from "../../lib/shared/configured-streams";
 import { classifyDiscoverResponse } from "../../lib/shared/discover-response";
 import { DestinationConfig, SelectedStreamSettings, ServiceConfig, SyncOptionsType } from "../../lib/schema";
@@ -157,7 +158,12 @@ function SyncEditor({
   const canEdit = role.editEntities;
   const { data: userProperties } = useApi<{ admin: boolean }>(`/api/user/properties`);
   // the server refuses a catalog refresh without editEntities and, in a workspace locked for billing, to anyone but a Jitsu admin
-  const editAccess = { editEntities: canEdit, featuresEnabled: workspace.featuresEnabled, userProperties };
+  const editAccess = {
+    editEntities: canEdit,
+    featuresEnabled: workspace.featuresEnabled,
+    userProperties,
+    roleResolved: role.resolved,
+  };
   const [dstId, setDstId] = useState(
     existingLink?.toId || (router.query.destinationId as string) || destinations[0].id
   );
@@ -205,12 +211,13 @@ function SyncEditor({
     ? (s: string) => (destinationType.id === "snowflake" ? s.toUpperCase() : s.toLowerCase())
     : (s: string) => s;
 
-  const destinationNamespaces = (sourceNamespaces?.length > 0 ? sourceNamespaces : [""])
-    .map(ns => (syncOptions.namespace ? syncOptions.namespace.replaceAll("${SOURCE_NAMESPACE}", ns ?? "") : ""))
-    .map(ns => ns?.trim())
-    .map(ns => ns || (destination?.[namespaceImpl.field] as string) || "")
-    .filter(ns => ns !== "")
-    .filter(onlyUnique);
+  // undefined when the template needs the namespaces of a catalog that is missing: then there is nothing to preview
+  const destinationNamespaces = destinationNamespacesOf({
+    namespace: syncOptions.namespace,
+    sourceNamespaces,
+    defaultNamespace: destination?.[namespaceImpl.field] as string | undefined,
+    catalogMissing: !!catalogMissing,
+  });
 
   const [showCustomSchedule, setShowCustomSchedule] = useState(
     syncOptions.schedule && !scheduleOptions.find(o => o.value === syncOptions.schedule)
@@ -514,7 +521,12 @@ function SyncEditor({
                 </div>
                 <SettingsLocker />
               </div>
-              {destination && (
+              {destination && !destinationNamespaces && (
+                <div className="text-xs text-textLight">
+                  The schema depends on the source namespaces, which are not loaded: the catalog is missing.
+                </div>
+              )}
+              {destination && destinationNamespaces && (
                 <div className="text-xs text-textLight">
                   Current value{destinationNamespaces.length > 1 ? "s" : ""}:{" "}
                   <>
@@ -1009,7 +1021,7 @@ function SyncEditor({
                     {usesBulker && (
                       <JitsuButton
                         requiredPermission={"editEntities"}
-                        disabledReason={billingLockReason(editAccess)}
+                        disabledReason={disabledControlReason(editAccess)}
                         type="primary"
                         ghost
                         onClick={() => {

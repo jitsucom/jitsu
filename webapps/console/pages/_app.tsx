@@ -10,6 +10,7 @@ import { Alert } from "antd";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   AppConfigContextProvider,
+  ClientWorkspaceRole,
   useAppConfig,
   UserContextProvider,
   useUser,
@@ -33,7 +34,8 @@ import { BillingProvider } from "../components/Billing/BillingProvider";
 import { useConfigObjectsUpdater, useLoadedWorkspace } from "../lib/store";
 import { useQuery } from "@tanstack/react-query";
 import { get } from "../lib/useApi";
-import { WorkspaceRoleType, WorkspaceRoleWithPermissions, WorkspaceRolePermissions } from "../lib/workspace-roles";
+import { WorkspaceRolePermissions } from "../lib/workspace-roles";
+import { workspaceRoleOf } from "../lib/shared/role-gated-actions";
 import { RedirectToSignIn } from "../components/Redirect/Redirect";
 import { PreviousRouteContextProvider } from "../lib/previous-route";
 import { OidcAuthorizer } from "../components/OidcAuthorizer/OidcAuthorizer";
@@ -443,13 +445,13 @@ const WorkspaceLoader: React.FC<
     enabled: !!workspace?.id,
   });
 
-  // Find current user's role
-  const currentUserData = users?.find((u: any) => u.user?.id === user.internalId);
-  const role = (currentUserData?.role || "owner") as WorkspaceRoleType;
+  // Find current user's role. Until the answer is in it is a provisional `owner`, and `resolved` says so.
+  const { role, resolved } = workspaceRoleOf(users as any, user.internalId);
 
-  const userRole: WorkspaceRoleWithPermissions = {
+  const userRole: ClientWorkspaceRole = {
     role,
     ...WorkspaceRolePermissions[role],
+    resolved,
   };
 
   useEffect(() => {

@@ -142,6 +142,7 @@ function SyncsTable({ links, services, destinations }: RemoteEntitiesProps) {
     editEntities: role.editEntities,
     featuresEnabled: workspace.featuresEnabled,
     userProperties,
+    roleResolved: role.resolved,
   });
 
   const [sorting, setSorting] = useQueryStringState<SortingSettings>("sorting", {

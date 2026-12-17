@@ -3,8 +3,10 @@ import {
   billingLockReason,
   canEditNow,
   canStartFullSync,
+  disabledControlReason,
   isBillingLocked,
   notificationTestAvailable,
+  workspaceRoleOf,
 } from "../../lib/shared/role-gated-actions";
 
 // JITSU-287: a full sync and the Slack test now need `editEntities`, and a full sync is also refused in a workspace locked
@@ -121,5 +123,60 @@ describe("the reason a control is off in a locked workspace", () => {
     expect(billingLockReason({ ...base, featuresEnabled: ["syncs"] })).toBeUndefined();
     expect(billingLockReason({ ...base, userProperties: { admin: true } })).toBeUndefined();
     expect(billingLockReason({ ...base, editEntities: false })).toBeUndefined();
+  });
+});
+
+// The console holds a provisional `owner` role while the workspace users request is pending or has failed (WorkspaceLoader in
+// pages/_app.tsx). A control that needs editEntities must not take that role for the real one.
+describe("the role before and after the workspace users answer", () => {
+  const users = [
+    { role: "analyst", user: { id: "u-analyst" } },
+    { role: "editor", user: { id: "u-editor" } },
+  ];
+
+  it("is a provisional owner, not resolved, while the answer is pending or failed", () => {
+    expect(workspaceRoleOf(undefined, "u-analyst")).toEqual({ role: "owner", resolved: false });
+  });
+
+  it("is the role on the list once the answer is in", () => {
+    expect(workspaceRoleOf(users, "u-analyst")).toEqual({ role: "analyst", resolved: true });
+    expect(workspaceRoleOf(users, "u-editor")).toEqual({ role: "editor", resolved: true });
+  });
+
+  it("keeps the owner fallback for a viewer who is not on the list (a Jitsu admin who has not joined), once the answer is in", () => {
+    expect(workspaceRoleOf(users, "u-admin")).toEqual({ role: "owner", resolved: true });
+    expect(workspaceRoleOf([], "u-admin")).toEqual({ role: "owner", resolved: true });
+  });
+});
+
+describe("a control that needs editEntities while the role is not resolved", () => {
+  const provisionalOwner = { editEntities: true, featuresEnabled: ["syncs"], userProperties: { admin: false } };
+
+  it("is off for the provisional owner, and on once the role is resolved", () => {
+    expect(canEditNow({ ...provisionalOwner, roleResolved: false })).toBe(false);
+    expect(canEditNow({ ...provisionalOwner, roleResolved: true })).toBe(true);
+    expect(canEditNow(provisionalOwner)).toBe(true);
+  });
+
+  it("is off for the Full Sync action and the Slack test too, and a Jitsu admin does not get past it either", () => {
+    expect(canStartFullSync({ ...provisionalOwner, roleResolved: false })).toBe(false);
+    expect(
+      notificationTestAvailable(
+        { channel: "slack", slackWebhookUrl: "https://hooks.example/x" },
+        { ...provisionalOwner, roleResolved: false }
+      )
+    ).toBe(false);
+    expect(canEditNow({ ...provisionalOwner, userProperties: { admin: true }, roleResolved: false })).toBe(false);
+  });
+
+  it("says why it is off: the access is being checked, not a billing problem", () => {
+    expect(disabledControlReason({ ...provisionalOwner, roleResolved: false })).toMatch(/Checking your access/);
+    expect(
+      billingLockReason({ ...provisionalOwner, featuresEnabled: ["readonly"], roleResolved: false })
+    ).toBeUndefined();
+    expect(disabledControlReason({ ...provisionalOwner, featuresEnabled: ["readonly"], roleResolved: true })).toMatch(
+      /billing/
+    );
+    expect(disabledControlReason({ ...provisionalOwner, roleResolved: true })).toBeUndefined();
   });
 });

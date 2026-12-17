@@ -199,6 +199,7 @@ const NotificationChannelList: React.FC<{}> = () => {
         editEntities: role.editEntities,
         featuresEnabled: workspace.featuresEnabled,
         userProperties,
+        roleResolved: role.resolved,
       }),
     testButtonLabel: "Send test notification",
     onTest: async obj => {

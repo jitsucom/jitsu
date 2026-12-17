@@ -46,7 +46,12 @@ export const ServiceEditor: React.FC<ServiceEditorProps> = props => {
   const canEdit = role.editEntities;
   const { data: userProperties } = useApi<{ admin: boolean }>(`/api/user/properties`);
   // the source check is refused without editEntities and, in a workspace locked for billing, to anyone but a Jitsu admin
-  const canTest = canEditNow({ editEntities: canEdit, featuresEnabled: workspace.featuresEnabled, userProperties });
+  const canTest = canEditNow({
+    editEntities: canEdit,
+    featuresEnabled: workspace.featuresEnabled,
+    userProperties,
+    roleResolved: role.resolved,
+  });
   const { push, query } = useRouter();
   const [obj, setObj] = useState<Partial<ServiceConfig>>({
     ...props.object,

@@ -2,6 +2,8 @@
 // without `editEntities` and, in a workspace carrying the `readonly` billing flag, refuses it to everyone but a Jitsu admin
 // (`verifyAccessWithRole` in lib/api.ts). A button that the server will refuse should not look available.
 
+import type { WorkspaceRoleType } from "../workspace-roles";
+
 /** A workspace locked for unpaid invoices carries the `readonly` feature flag. */
 export function isBillingLocked(featuresEnabled: readonly string[] | undefined): boolean {
   return !!featuresEnabled?.includes("readonly");
@@ -23,14 +25,37 @@ export type ViewerAccess = {
   editEntities: boolean;
   featuresEnabled: readonly string[] | undefined;
   userProperties: { admin?: boolean } | undefined;
+  /**
+   * False while the role is only a provisional one (the workspace users request is pending or failed). Left out, it means
+   * the role is known. A control that needs `editEntities` stays off until then.
+   */
+  roleResolved?: boolean;
 };
+
+/**
+ * The role of the viewer in a workspace from the answer of `GET /api/workspace/<id>/users`, and whether that answer is in.
+ * Until it is, the role is a provisional `owner` and `resolved` is false: the controls that need `editEntities` wait for it.
+ * Once the answer is in, a viewer who is not on the list (a Jitsu admin who has not joined the workspace) keeps the `owner`
+ * fallback, as before.
+ */
+export function workspaceRoleOf(
+  users: { role?: string; user?: { id?: string } }[] | undefined,
+  userId: string | undefined
+): { role: WorkspaceRoleType; resolved: boolean } {
+  const found = users?.find(u => u.user?.id === userId);
+  return { role: (found?.role || "owner") as WorkspaceRoleType, resolved: users !== undefined };
+}
 
 /**
  * Whether the server accepts a call that `verifyAccessWithRole(.., "editEntities")` guards: the role allows it and, in a
  * workspace locked for billing, the viewer is a Jitsu admin.
  */
 export function canEditNow(opts: ViewerAccess): boolean {
-  return opts.editEntities && (!!opts.userProperties?.admin || !isBillingLocked(opts.featuresEnabled));
+  return (
+    opts.roleResolved !== false &&
+    opts.editEntities &&
+    (!!opts.userProperties?.admin || !isBillingLocked(opts.featuresEnabled))
+  );
 }
 
 /**
@@ -46,7 +71,12 @@ export function notificationTestAvailable(
 
 /** Why a control that needs `editEntities` is off for a viewer whose role allows it: the workspace is locked for billing. */
 export function billingLockReason(access: ViewerAccess): string | undefined {
-  return access.editEntities && !canEditNow(access)
+  return access.roleResolved !== false && access.editEntities && !canEditNow(access)
     ? "The workspace is read-only because of a billing issue. Resolve it on the billing page to edit."
     : undefined;
+}
+
+/** Why a control that needs `editEntities` is off for now: the role is not known yet, or the workspace is locked for billing. */
+export function disabledControlReason(access: ViewerAccess): string | undefined {
+  return access.roleResolved === false ? "Checking your access to this workspace." : billingLockReason(access);
 }
