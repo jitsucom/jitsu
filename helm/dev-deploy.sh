@@ -553,40 +553,194 @@ expose() {
     fi
 }
 
+# Reads one key of the secret jitsu-secrets, decoded. An absent key (or an absent secret key value) is an empty answer; a read that FAILS (a dropped
+# connection, an expired credential) is an error and is returned as one. Taking a failed read for "never provisioned" would generate a new token and
+# patch it over the provisioned ones of every service. Command substitution does not inherit `set -e` here, hence the explicit return.
+read_secret_key() {
+    local raw
+    raw=$(kubectl get secret jitsu-secrets -n "$NAMESPACE" -o jsonpath="{.data.$1}") || return 1
+    printf '%s' "$raw" | base64 --decode
+}
+
 # Ensure the jitsu-secrets Secret exists with an AUTH_TOKEN and its derived
 # keys. Idempotent: reuses the existing token when present so a redeploy
 # doesn't invalidate running services; generates a fresh one otherwise.
 # Connection URLs (DATABASE_URL, CLICKHOUSE_URL, MONGODB_URL) are no longer
 # stored here — the chart computes them for the in-cluster dependencies, and
 # explicit `env` entries take precedence over this secret's envFrom values.
+# Rotor and profiles read ROTOR_RAW_AUTH_TOKENS with a secretKeyRef (helm/templates), so the helm upgrade that follows rolls them when the key is
+# added to an existing secret: nothing is restarted here.
+# A comma separated token list, one clean entry per token: split on commas over the WHOLE value (as the servers do: a value that spans lines is not read up
+# to its first newline), every entry trimmed, blank entries (empty, spaces, a newline, a byte-order mark, a Unicode space) dropped, the rest joined with commas. The servers compare each entry AS
+# IT IS (console findServiceAccount, the bulker router), so a blank entry in the list is a credential a blank bearer secret could match, and a token with a
+# space around it is one that no client sends. What is written to the secret is this form, so the servers accept exactly what the clients send.
+clean_tokens() {
+    local parts part probe out=""
+    # -d '' reads to the end of the value; it returns 1 at the end of the input, which is not an error here
+    IFS=, read -d '' -ra parts <<< "$1" || true
+    for part in "${parts[@]}"; do
+        part="${part#"${part%%[![:space:]]*}"}"
+        part="${part%"${part##*[![:space:]]}"}"
+        # An entry that is blank by rotor's rule (only a byte-order mark or a Unicode space) is dropped too: the console compares a non-empty credential verbatim, the
+        # __unsafe_token query parameter included, and grants the admin service account on a match, so such an entry is a credential anybody can guess.
+        probe=$(strip_rotor_blanks "$part")
+        probe="${probe#"${probe%%[![:space:]]*}"}"
+        if [ -n "$part" ] && [ -n "$probe" ]; then
+            out="${out:+$out,}$part"
+        fi
+    done
+    printf '%s' "$out"
+}
+
+# What this script says about RAW_AUTH_TOKENS, and no more. The first token of the list is the one every client sends (BULKER_AUTH_KEY, SYNCCTL_AUTH_KEY, ...); the
+# servers accept every token of it. Every service reads jitsu-secrets only when it starts (envFrom), and editing the secret does not roll a Deployment: a changed list
+# or key reaches a running pod when that service is restarted. `./dev-deploy.sh deploy` rolls only the pods that read rotor's credentials (rotor and profiles carry a
+# checksum of the tokens, console and ingest of the key); bulker and syncctl read the shared list through envFrom and have no checksum, so they keep accepting a token
+# that was removed until they are restarted. A token therefore has to be accepted by the servers before the clients send it, and the script warns when a run changes
+# the token the clients send. It does not rotate a token across the services. Several keep a copy of their own, which whoever provisioned it rotates: rotor and profiles
+# (ROTOR_RAW_AUTH_TOKENS, ROTOR_AUTH_TOKENS and ROTOR_AUTH_KEY, which the script seeds from the shared token once and then leaves alone) and the Reverse ETL runners
+# (RETL_CONSOLE_TOKEN, in their runtime Secret, which has to follow the console's SYNCCTL_AUTH_KEY).
+# The first token of a list; nothing when the list holds no token. RAW_AUTH_TOKENS is the list a server accepts (several tokens while one is rotated); what a
+# client sends is ONE token, so every client key is derived from this. An entry that rotor reads as blank is not a token here either: rotor drops the entries that
+# JavaScript's trim() leaves empty, and trim() also removes the byte-order mark and the Unicode spaces. The shell's [:space:] does not remove the mark, and decides the
+# other spaces by the locale of whoever runs the script, so the marks are removed byte by byte before the entry is judged. A shared token that started with such an
+# entry would otherwise be the token rotor is seeded with, and rotor and profiles would refuse to start. Only the choice follows rotor: the entry that is returned
+# is the one clean_tokens wrote.
+strip_rotor_blanks() {
+    local value="$1" mark
+    local marks=(
+        $'\xef\xbb\xbf' $'\xc2\xa0' $'\xe1\x9a\x80'
+        $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' $'\xe2\x80\x83' $'\xe2\x80\x84' $'\xe2\x80\x85'
+        $'\xe2\x80\x86' $'\xe2\x80\x87' $'\xe2\x80\x88' $'\xe2\x80\x89' $'\xe2\x80\x8a'
+        $'\xe2\x80\xa8' $'\xe2\x80\xa9' $'\xe2\x80\xaf' $'\xe2\x81\x9f' $'\xe3\x80\x80'
+    )
+    for mark in "${marks[@]}"; do
+        value=${value//"$mark"/}
+    done
+    printf '%s' "$value"
+}
+
+# With "client" as the second argument an entry that holds a line break is skipped too: it is a token for the servers and for rotor (they compare the entry as it is),
+# but no client can send it, because an HTTP client rejects a line break in an Authorization header. The client token is chosen that way; whether a rotor list holds
+# a token is not (has_rotor_token), and an entry with a line break in it counts there.
+first_token() {
+    local cleaned entries entry probe mode="${2:-any}"
+    cleaned=$(clean_tokens "$1")
+    # -d '' reads the whole value: a plain read stops at the first newline, and an entry can hold one (rotor reads the entries after it); it returns 1 at the end of
+    # the input, which is not an error here
+    IFS=, read -d '' -ra entries <<< "$cleaned" || true
+    for entry in "${entries[@]}"; do
+        # the here-string adds a newline, which -d '' reads into the last entry; clean_tokens has already trimmed every real trailing newline, so this is only that one
+        entry=${entry%$'\n'}
+        probe=$(strip_rotor_blanks "$entry")
+        probe="${probe#"${probe%%[![:space:]]*}"}"
+        if [ -n "$probe" ]; then
+            if [ "$mode" = "client" ]; then
+                case "$entry" in
+                    *$'\n'* | *$'\r'*) continue ;;
+                esac
+            fi
+            printf '%s' "$entry"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# The token every client sends: the first entry of the shared list that rotor reads as a token and that a client can send.
+client_token_of() {
+    first_token "$1" client
+}
+
+# Whether a list holds a token, by the rule rotor applies.
+has_rotor_token() {
+    [ -n "$(first_token "$1")" ]
+}
+
 ensure_secrets() {
-    local auth_token=""
-    if kubectl get secret jitsu-secrets -n "$NAMESPACE" &>/dev/null; then
-        auth_token=$(kubectl get secret jitsu-secrets -n "$NAMESPACE" \
-            -o jsonpath='{.data.RAW_AUTH_TOKENS}' 2>/dev/null | base64 --decode || true)
+    local auth_token="" rotor_tokens="" rotor_hashed="" rotor_key="" current_client="" existing=""
+    # ONE lookup decides between patching what is there and creating it. --ignore-not-found makes only a confirmed absence an empty answer; a lookup that
+    # fails (a dropped connection) aborts here (set -e) and is not taken for an absent secret, which would replace the provisioned tokens.
+    existing=$(kubectl get secret jitsu-secrets -n "$NAMESPACE" --ignore-not-found -o name)
+    if [ -n "$existing" ]; then
+        auth_token=$(read_secret_key RAW_AUTH_TOKENS)
+        # Rotor's own tokens: keep a value somebody provisioned, seed the key only when it is missing or empty.
+        rotor_tokens=$(read_secret_key ROTOR_RAW_AUTH_TOKENS)
+        # rotor also reads a hashed list and gives it precedence: an install that holds only that list is provisioned too
+        rotor_hashed=$(read_secret_key ROTOR_AUTH_TOKENS)
+        rotor_key=$(read_secret_key ROTOR_AUTH_KEY)
+        # the token the clients send now, to say when this run changes it
+        current_client=$(read_secret_key BULKER_AUTH_KEY)
     fi
 
-    if [ -z "$auth_token" ]; then
-        auth_token=$(openssl rand -hex 16)
+    # a list without a token a client can send is either one that was never provisioned (empty, only separators) or one that holds only entries that no client can send
+    # (each holds a line break). The first has nothing to keep. The second is kept: the servers accept those entries as they are, and the console also takes a credential
+    # from the __unsafe_token query parameter and compares it verbatim, so they can still authenticate a caller and replacing them would answer it with a 401. A token
+    # a client can send is added after them.
+    if [ -z "$(client_token_of "$auth_token")" ]; then
+        local kept generated
+        kept=$(clean_tokens "$auth_token")
+        generated=$(openssl rand -hex 16)
+        if [ -n "$kept" ]; then
+            auth_token="$kept,$generated"
+            log_warn "RAW_AUTH_TOKENS holds no entry that a client can send (each has a line break, or is blank for rotor): they are kept, and a generated token is added after them for the clients"
+        else
+            auth_token="$generated"
+        fi
         log_info "Generated new AUTH_TOKEN for inter-service communication"
     else
         log_info "Reusing existing AUTH_TOKEN from secret 'jitsu-secrets'"
+    fi
+
+    # The list the servers read (RAW_AUTH_TOKENS, copied to CONSOLE_RAW_AUTH_TOKENS) is written in its clean form, and what every client sends is one token of it.
+    # What was provisioned for rotor is NOT rewritten: rotor compares what follows "Bearer " as it is, so a token with a leading space can be a working
+    # credential, and ROTOR_AUTH_KEY can be checked against a hash in ROTOR_AUTH_TOKENS; trimming or cutting either would roll rotor and profiles and leave
+    # callers with a credential that no longer matches. Only what the script seeds from the client token is clean.
+    auth_token=$(clean_tokens "$auth_token")
+    local client_token
+    client_token=$(client_token_of "$auth_token")
+    # The first token is what every client sends, so a list whose first token is not the one the clients send now switches them at the next upgrade. Bulker and
+    # syncctl read the list only when they start, so one that has not been restarted with the new token answers 401. Saying so is all the script does: which
+    # token comes first is the operator's switch. No token is printed.
+    if [ -n "$current_client" ] && [ "$current_client" != "$client_token" ]; then
+        log_warn "The first token of RAW_AUTH_TOKENS is not the one the clients send now (BULKER_AUTH_KEY): the console, rotor and the other clients will send the new first token once they restart. Every service reads the secret only when it starts, so the servers have to accept a token before the clients send it: restart them, and wait for the rollouts, before you switch the clients. Several services keep an own copy of a token that this script does not rotate (rotor and profiles, the Reverse ETL runners): see the comment above first_token."
+    fi
+
+    # Rotor's two keys are written only when this script seeds them. What rotor already holds is the operator's: a merge patch of the value read a moment ago would
+    # write it back over a change made since (an old token removed from the list, a key moved), and the old token would be accepted again.
+    local write_rotor_list=0 write_rotor_key=0
+    if ! has_rotor_token "$rotor_tokens" && ! has_rotor_token "$rotor_hashed"; then
+        # no list of any kind: seed the raw one from the shared token
+        rotor_tokens="$client_token"
+        # The client key must match the token seeded here, whatever it was before.
+        rotor_key="$client_token"
+        write_rotor_list=1
+        write_rotor_key=1
+    elif [ -z "$rotor_key" ]; then
+        rotor_key="$client_token"
+        write_rotor_key=1
     fi
 
     # Build the payload with --from-literal so arbitrary token characters are
     # escaped by kubectl instead of being interpolated into hand-built JSON.
     local literals=(
         --from-literal="RAW_AUTH_TOKENS=$auth_token"
-        --from-literal="BULKER_AUTH_KEY=$auth_token"
-        --from-literal="ROTOR_AUTH_KEY=$auth_token"
-        --from-literal="SYNCCTL_AUTH_KEY=$auth_token"
+        --from-literal="BULKER_AUTH_KEY=$client_token"
+        --from-literal="SYNCCTL_AUTH_KEY=$client_token"
         --from-literal="CONSOLE_RAW_AUTH_TOKENS=$auth_token"
-        --from-literal="REPOSITORY_AUTH_TOKEN=service-admin-account:$auth_token"
-        --from-literal="CONSOLE_TOKEN=service-admin-account:$auth_token"
-        --from-literal="CONFIG_SOURCE_HTTP_AUTH_TOKEN=service-admin-account:$auth_token"
+        --from-literal="REPOSITORY_AUTH_TOKEN=service-admin-account:$client_token"
+        --from-literal="CONSOLE_TOKEN=service-admin-account:$client_token"
+        --from-literal="CONFIG_SOURCE_HTTP_AUTH_TOKEN=service-admin-account:$client_token"
     )
 
-    if kubectl get secret jitsu-secrets -n "$NAMESPACE" &>/dev/null; then
+    if [ "$write_rotor_list" -eq 1 ]; then
+        literals+=(--from-literal="ROTOR_RAW_AUTH_TOKENS=$rotor_tokens")
+    fi
+    if [ "$write_rotor_key" -eq 1 ]; then
+        literals+=(--from-literal="ROTOR_AUTH_KEY=$rotor_key")
+    fi
+
+    if [ -n "$existing" ]; then
         # merge-patch so any extra keys a user added to the secret
         # (e.g. legacy connection URLs) are preserved
         kubectl create secret generic jitsu-secrets --namespace "$NAMESPACE" \

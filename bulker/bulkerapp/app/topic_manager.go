@@ -209,7 +209,7 @@ func (tm *TopicManager) isClosed() bool {
 
 func (tm *TopicManager) LoadMetadata() {
 	// the same cut-off decides which topics are checked for unread messages and which are retired
-	staleTopicsCutOff := time.Now().Add(-1 * time.Duration(tm.config.KafkaTopicRetentionHours) * time.Hour)
+	staleTopicsCutOff := time.Now().Add(-1 * time.Duration(tm.config.TopicLivenessThresholdHours()) * time.Hour)
 	metadata, err := tm.kaftaAdminClient.GetMetadata(nil, true, tm.config.KafkaAdminMetadataTimeoutMs)
 	if err != nil {
 		metrics.TopicManagerError("load_metadata_error").Inc()

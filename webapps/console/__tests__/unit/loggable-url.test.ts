@@ -55,7 +55,8 @@ describe("request URLs in logs and errors", () => {
     );
   };
 
-  type Use = { line: number; allowedAs?: "echo" | "scheme-check"; text: string };
+  type UseKind = "echo" | "scheme-check" | "url-parse";
+  type Use = { line: number; allowedAs?: UseKind; text: string };
   // What a property key is called, however it is written: `url`, `"url"`, `'url'`, `["url"]` and `[`url`]` are all `url`. A key that is
   // computed from something else has no name here.
   const keyName = (name: ts.Node): string | undefined => {
@@ -79,7 +80,28 @@ describe("request URLs in logs and errors", () => {
     const u = unwrap(n);
     return ts.isIdentifier(u) && (u.text === "req" || u.text === "request");
   };
-  // every place a file reads the url of a request, with whether it is inside loggableUrl() or one of the two known non-logging shapes
+  // the url read is the string given to `new URL(...)` to take its path and query apart, directly or as the left side of a default
+  // (`new URL(req.url || "/", base)`): the parser does not log. It only sees the argument, not where the parsed value goes, so a
+  // file that uses it has to be listed below.
+  const isUrlParseArgument = (n: ts.Node): boolean => {
+    let arg: ts.Node = n;
+    while (
+      ts.isBinaryExpression(arg.parent) &&
+      arg.parent.left === arg &&
+      (arg.parent.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+        arg.parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+    ) {
+      arg = arg.parent;
+    }
+    const call = arg.parent;
+    return (
+      ts.isNewExpression(call) &&
+      ts.isIdentifier(call.expression) &&
+      call.expression.text === "URL" &&
+      call.arguments?.[0] === arg
+    );
+  };
+  // every place a file reads the url of a request, with whether it is inside loggableUrl() or one of the three known non-logging shapes
   function urlUses(file: string): Use[] {
     const source = readFileSync(file, "utf8");
     const sf = ts.createSourceFile(
@@ -116,9 +138,10 @@ describe("request URLs in logs and errors", () => {
           // `error` property of the object given to `send`. A concatenation anywhere else in that file is checked like any other.
           const echo = isSentError(p);
           const check = ts.isPropertyAccessExpression(p) && p.expression === n && p.name.text === "startsWith";
+          const parse = isUrlParseArgument(n);
           uses.push({
             line: lineOf(n),
-            allowedAs: echo ? "echo" : check ? "scheme-check" : undefined,
+            allowedAs: echo ? "echo" : check ? "scheme-check" : parse ? "url-parse" : undefined,
             text: n.getText(sf).slice(0, 60),
           });
         }
@@ -129,12 +152,12 @@ describe("request URLs in logs and errors", () => {
     return uses;
   }
 
-  // The uses that are not a log line: the 404 answer repeats the path to the caller who sent it, and two OIDC routes read the
-  // scheme of the url. Anything else that reads the url of a request is a failure until it goes through loggableUrl().
-  const NOT_LOGGING: Record<string, "echo" | "scheme-check"> = {
-    [join("pages", "api", "[...not-found-404].ts")]: "echo",
-    [join("pages", "api", "auth", "dynamic-oidc", "callback.ts")]: "scheme-check",
-    [join("pages", "api", "auth", "dynamic-oidc", "authorize.ts")]: "scheme-check",
+  // The uses that are not a log line: the 404 answer repeats the path to the caller who sent it, and the OIDC login state reads the
+  // scheme of the url and takes its path and query apart to build the redirect to the canonical host (JITSU-302). Anything else
+  // that reads the url of a request is a failure until it goes through loggableUrl().
+  const NOT_LOGGING: Record<string, UseKind[]> = {
+    [join("pages", "api", "[...not-found-404].ts")]: ["echo"],
+    [join("lib", "server", "oidc-login-state.ts")]: ["scheme-check", "url-parse"],
   };
 
   it("scans the code it is meant to scan", () => {
@@ -150,15 +173,17 @@ describe("request URLs in logs and errors", () => {
     const offenders = files.flatMap(file => {
       const rel = relative(root, file);
       return urlUses(file)
-        .filter(u => !(u.allowedAs && NOT_LOGGING[rel] === u.allowedAs))
+        .filter(u => !(u.allowedAs && NOT_LOGGING[rel]?.includes(u.allowedAs)))
         .map(u => `${rel}:${u.line}: ${u.text}`);
     });
     expect(offenders).toEqual([]);
   });
 
   it("the list of uses that are not logging is current: each listed file still has such a use", () => {
-    for (const [rel, kind] of Object.entries(NOT_LOGGING)) {
-      expect(urlUses(join(root, rel)).some(u => u.allowedAs === kind)).toBe(true);
+    for (const [rel, kinds] of Object.entries(NOT_LOGGING)) {
+      for (const kind of kinds) {
+        expect(urlUses(join(root, rel)).some(u => u.allowedAs === kind)).toBe(true);
+      }
     }
   });
 
@@ -207,6 +232,15 @@ describe("request URLs in logs and errors", () => {
       expect(kinds('logger.info({ error: "x " + req.url });')).toEqual([undefined]);
       expect(kinds('const m = { error: "x " + req.url };')).toEqual([undefined]);
       expect(kinds('res.send({ error: "x" });\nlog("y " + req.url);')).toEqual([undefined]);
+      // the url given to `new URL(...)` to be taken apart is the allowed parse; the same url as its base, or joined to something, is not
+      expect(kinds('const u = new URL(req.url || "/", "http://placeholder.invalid");')).toEqual(["url-parse"]);
+      expect(kinds('const u = new URL(req.url ?? "/", "http://placeholder.invalid");')).toEqual(["url-parse"]);
+      expect(kinds('const u = new URL(req.url, "http://placeholder.invalid");')).toEqual(["url-parse"]);
+      expect(kinds('const u = new URL("/", req.url);')).toEqual([undefined]);
+      expect(kinds('const u = new URL("x" + req.url);')).toEqual([undefined]);
+      expect(kinds('const u = new URL("/" || req.url);')).toEqual([undefined]);
+      expect(kinds("const u = new Other(req.url);")).toEqual([undefined]);
+      expect(kinds('log(req.url || "/");')).toEqual([undefined]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -246,7 +246,7 @@ func (tm *TopicManager) refreshBacklogCache(topics []string, partitions map[stri
 		previous, cached := tm.backlogCache[topic]
 		tm.backlogCache[topic] = backlogCacheEntry{hasBacklog: has, known: true, checkedAt: started}
 		if has && (!cached || !previous.known || !previous.hasBacklog) {
-			tm.Infof("Topic %s has no new messages for more than %d hours but still has unread messages. Consumer is kept", topic, tm.config.KafkaTopicRetentionHours)
+			tm.Infof("Topic %s has no new messages for more than %d hours but still has unread messages. Consumer is kept", topic, tm.config.TopicLivenessThresholdHours())
 		}
 	}
 	tm.backlogChecking = false

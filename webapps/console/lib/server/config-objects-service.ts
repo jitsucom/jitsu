@@ -8,10 +8,10 @@ import {
   parseObject,
   withSchemaDefaults,
 } from "../schema/config-objects";
-import { containsMaskedSecrets, unmaskSecretsFromOriginal } from "../schema/secrets";
+import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal } from "../schema/secrets";
 import { getCoreDestinationTypeNonStrict, MASKED_SECRET } from "../schema/destinations";
 import { hasAdminProfile, isPlatformAdmin, keyWorkspaceScope, verifyAccess, verifyAccessWithRole } from "../api";
-import { prepareZodObjectForDeserialization } from "../zod";
+import { describeValidationIssues, prepareZodObjectForDeserialization, validationIssues } from "../zod";
 import { ApiError } from "../shared/errors";
 import { assertCustomDomainsAllowed, assertIdentityStitchingAllowed } from "./plan-gate";
 import { configObjectAuditLog } from "./audit-log";
@@ -286,7 +286,8 @@ export class ConfigObjectsService {
         object = unmaskSecretsFromOriginal(
           object,
           clonesOriginal.config as any,
-          withSchemaDefaults(type, clonesOriginal.config)
+          withSchemaDefaults(type, clonesOriginal.config),
+          await serviceTargetKindsOf(clonesOriginal.config)
         );
       }
     }
@@ -765,9 +766,9 @@ export class ConfigObjectsService {
     if (type === "sync") {
       const parseResult = SyncOptionsType.safeParse(data);
       if (!parseResult.success) {
-        throw new ApiError(`Invalid sync options: ${parseResult.error.message}`, {
+        throw new ApiError(`Invalid sync options: ${describeValidationIssues(parseResult.error)}`, {
           status: 400,
-          responseObject: { zodError: parseResult.error },
+          responseObject: { zodError: validationIssues(parseResult.error) },
         });
       }
       return;
@@ -781,10 +782,10 @@ export class ConfigObjectsService {
         const parseResult = destinationType.connectionOptions.safeParse(data);
         if (!parseResult.success) {
           throw new ApiError(
-            `Invalid connection options for ${(destination.config as any)?.["destinationType"]}: ${
-              parseResult.error.message
-            }`,
-            { status: 400, responseObject: { zodError: parseResult.error } }
+            `Invalid connection options for ${
+              (destination.config as any)?.["destinationType"]
+            }: ${describeValidationIssues(parseResult.error)}`,
+            { status: 400, responseObject: { zodError: validationIssues(parseResult.error) } }
           );
         }
       }
