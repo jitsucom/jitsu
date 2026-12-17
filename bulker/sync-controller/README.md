@@ -22,7 +22,7 @@ All request should have `Authorization` header with value `Bearer ${token}`.
 Token should be one of the tokens defined in `SYNCCTL_AUTH_TOKENS` env variable,
 [see configuration section](#configuration).
 
-If `SYNCCTL_AUTH_TOKENS` is not configured, then no authorization is required.
+If neither `SYNCCTL_AUTH_TOKENS` nor `SYNCCTL_RAW_AUTH_TOKENS` is configured, the service refuses to start. Set `SYNCCTL_AUTH_DISABLED=true` to run without authorization (local development only). It has no effect when tokens are configured.
 
 ## Endpoints
 
@@ -148,3 +148,19 @@ Request body:
 | `source_task`    | Status of running `read` command.                                                                    |
 | `source_state`   | State objects obtained while running `read` command.                                                 |
 | `task_log`       | Logs of source tasks                                                                                 |
+
+## Autoscaler eviction protection
+
+Connector pods (scheduled reads and manual spec/check/discover/read) and reverse
+ETL pods carry `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`. This lets
+finite jobs finish during GKE autoscaled blue-green's wait before draining, and
+prevents ordinary cluster-autoscaler scale-down from interrupting running jobs.
+It does not block explicit deletion, node failure, job deadlines, or upgrade
+termination after the configured wait.
+
+Deploy this controller before enabling autoscaled blue-green on the sync node
+pool. CronJob reconciliation hashes the full rendered pod template and updates
+existing CronJobs automatically. Existing Pods and Jobs are not retroactively
+changed: let old Jobs finish or annotate existing Pods and verify newly-created
+Pods from old Jobs before enabling autoscaling. No change to termination grace or
+SIGTERM handling is needed; the protection delays eviction rather than shutdown.

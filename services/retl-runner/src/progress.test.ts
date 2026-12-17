@@ -48,6 +48,27 @@ const head = (): ArtifactHead => ({
 });
 
 describe("redacted run progress", () => {
+  it("reports sealed snapshot aggregates without treating them as a delivery change", async () => {
+    const h = head();
+    h.snapshot!.sealed = false;
+    expect(batchStatistics(h).snapshot).toBeUndefined();
+    const writeStats = vi.fn().mockResolvedValue(undefined);
+    const progress = new RunProgress(async () => {}, writeStats);
+    await progress.observe(h, true);
+    h.snapshot!.sealed = true;
+    await progress.observe(h);
+    expect(writeStats.mock.calls.at(-1)![0].snapshot).toEqual({
+      sourceRows: 4601,
+      uniqueMembers: 4244,
+      projectedMembers: 4601,
+      excludedRows: 0,
+    });
+    expect(progress.deliveryChanged).toBe(false);
+    h.batches[0] = batch({ accepted: 64, staged: 0 });
+    await progress.observe(h);
+    expect(progress.deliveryChanged).toBe(true);
+  });
+
   it("counts each batch once per action, with pending and mixed outcomes distinct", () => {
     const h = head();
     h.batches = [
@@ -147,7 +168,7 @@ describe("redacted run progress", () => {
     await progress.summarize(head());
     const text = messages.join("\n");
     for (const expected of [
-      "4183 previously acknowledged",
+      "4183 baseline members",
       "64 new",
       "4180 unchanged skipped",
       "3 to remove",
@@ -213,7 +234,7 @@ describe("redacted run progress", () => {
     await nextAttempt.observe(h);
     expect(resumed).toHaveLength(1);
     await nextAttempt.summarize(h);
-    expect(resumed[0]).toContain("4183 previously acknowledged");
+    expect(resumed[0]).toContain("4183 baseline members");
     expect(resumed[1]).toContain("including earlier attempts");
   });
   it.each(["prepared", "unknown"] as const)(

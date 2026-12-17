@@ -24,7 +24,6 @@ import {
   getLog,
   getThrottle,
   int32Hash,
-  isTruish,
   LogLevel,
   LogMessageBuilder,
   newError,
@@ -34,6 +33,33 @@ import {
 import * as dns from "node:dns";
 import * as net from "node:net";
 import NodeCache from "node-cache";
+// Node's global fetch uses whatever undici ships with the running Node version. On
+// Node 24 that's undici 7.x, which has a keepalive connection-pool regression
+// (nodejs/undici#5910): once a server responds with `Connection: close`, every
+// later request to that host opens a fresh connection instead of reusing the pool,
+// and the stale ones are never reclaimed. Under sustained load against destinations
+// that close connections, this leaks sockets over time (rotor's active Socket/TCP
+// handle counts climb for hours, only resetting on a pod restart). Fixed upstream
+// in 8.11.0 — import undici's own fetch, pinned to that floor, instead of relying
+// on whatever the Node runtime happens to bundle.
+import { fetch as undiciFetch, type RequestInit as UndiciRequestInit } from "undici";
+import { createGuardedAgent, normalizeHostname } from "./guarded-agent";
+import { isBlockedAddressError, isForbidLocalEnabled, parseLocalWhitelist } from "./guarded-fetch";
+import { isBlockedAddress } from "./public-address";
+
+// This module also runs inside the Deno-based functions-server (UDF sandbox), which
+// monkey-patches globalThis.fetch with its own tuned connection pool (Deno.createHttpClient,
+// see functions-server.ts) for proxied UDF fetch calls — but only after its own top-level
+// code runs, which happens *after* this module is imported and evaluated. So the Deno check
+// itself is safe to do once here, but globalThis.fetch must be read fresh at call time below,
+// not captured into a module-level constant — capturing it here would grab the pre-wrap
+// native fetch and silently skip the pool configuration for the module's whole lifetime.
+const isDeno = typeof (globalThis as any).Deno !== "undefined";
+// With FETCH_FORBID_LOCAL the guarded undici agent does the connecting under Deno too: Deno's native fetch takes no
+// dispatcher, so it cannot check the address a connection is actually made to (DNS rebinding) or each redirect hop.
+// Without the guard the native fetch (and its tuned pool) stays in use.
+const platformFetch: typeof undiciFetch = (...args) =>
+  (isDeno && !fetchForbidLocal ? (globalThis.fetch as unknown as typeof undiciFetch) : undiciFetch)(...args);
 
 const log = getLog("functions-context");
 
@@ -68,11 +94,12 @@ export function isPrivateIP(addr: string): boolean {
   return false;
 }
 
-const fetchForbidLocal = isTruish(process.env.FETCH_FORBID_LOCAL);
-const fetchLocalWhitelist = process.env.FETCH_LOCAL_WHITELIST
-  ? process.env.FETCH_LOCAL_WHITELIST.split(",").map(h => h.trim().toLowerCase())
-  : [];
+const fetchForbidLocal = isForbidLocalEnabled(process.env.FETCH_FORBID_LOCAL);
+const fetchLocalWhitelist = parseLocalWhitelist(process.env.FETCH_LOCAL_WHITELIST);
 const publicHostnamesCache = new NodeCache({ stdTTL: 300, checkperiod: 60, useClones: false });
+// The pre-check in makeFetch resolves a hostname on its own and is cached, so it cannot see a DNS answer that changes
+// before the connection or a redirect to another host: with FETCH_FORBID_LOCAL on, the connection itself is guarded too
+const guardedAgent = fetchForbidLocal ? createGuardedAgent({ allowedHosts: fetchLocalWhitelist }) : undefined;
 
 /**
  * Origin of an events-log record: ids of the workspace and the source event the record was produced for.
@@ -530,13 +557,26 @@ export const makeFetch = (
       return false;
     }
     for (const addr of addresses) {
-      if (isPrivateIP(addr.address)) {
+      // same classifier as the connect-time guard: it also decodes IPv4-mapped forms such as ::ffff:7f00:1
+      if (isBlockedAddress(addr.address)) {
         publicHostnamesCache.set(hostname, false);
         return false;
       }
     }
     publicHostnamesCache.set(hostname, true);
     return true;
+  }
+
+  // With FETCH_FORBID_LOCAL on, a host has to be whitelisted or resolve to public addresses only
+  async function assertHostAllowed(url: string) {
+    if (!fetchForbidLocal) {
+      return;
+    }
+    const host = new URL(url).hostname;
+    if (!fetchLocalWhitelist.includes(normalizeHostname(host)) && !(await isPublic(normalizeHostname(host)))) {
+      // the message stays as for any network error; the code lets the caller tell a refusal from a failure
+      throw Object.assign(newError(`fetch failed`), { code: "EBLOCKED" });
+    }
   }
 
   return async (
@@ -571,22 +611,21 @@ export const makeFetch = (
 
     let fetchResult: any = undefined;
     try {
-      const host = new URL(url).hostname; //this will throw if url is invalid
-      if (fetchForbidLocal && !fetchLocalWhitelist.includes(host.toLowerCase()) && !(await isPublic(host))) {
-        throw newError(`fetch failed`);
-      }
+      new URL(url); //this will throw if url is invalid
+      await assertHostAllowed(url);
       const throttleValue = throttle.throttle();
       if (throttleValue > 0 && Math.random() < throttleValue) {
         const e = new Error(`Fetch request throttled because of timeout rate: ${throttleValue}`);
         e.name = "ThrottleError";
         throw e;
       }
-      const internalInit: RequestInit = {
+      const internalInit: UndiciRequestInit = {
         ...init,
         keepalive: true,
         signal: AbortSignal.timeout(fetchTimeoutMs),
+        ...(guardedAgent ? { dispatcher: guardedAgent } : {}),
       };
-      fetchResult = await fetch(url, internalInit);
+      fetchResult = await platformFetch(url, internalInit);
       throttle.success();
     } catch (err: any) {
       if (err.name === "TimeoutError") {
@@ -595,6 +634,16 @@ export const makeFetch = (
       } else if (err.name !== "ThrottleError") {
         // we throttle only timeout errors. all other cases considered as success here
         throttle.success();
+      }
+      if (isBlockedAddressError(err)) {
+        // the function sees a plain "fetch failed"; the operator needs to tell a guard refusal from a network error
+        let host = "?";
+        try {
+          host = new URL(url).hostname;
+        } catch {
+          // keep "?"
+        }
+        log.atWarn().log(`[CON:${connectionId}]: [f:${id}] fetch to ${host} refused by FETCH_FORBID_LOCAL`);
       }
       if (logEnabled) {
         const elapsedMs = sw.elapsedMs();

@@ -1,4 +1,7 @@
-import { checkHash, checkRawToken, disableService, getLog, setServerJsonFormat, isTruish } from "juava";
+// the first import: it ends the process when no auth token is configured, before the modules below start any work
+import "./lib/auth-guard";
+import { disableService, getLog, setServerJsonFormat, isTruish } from "juava";
+import { createTokenChecker, tokenList } from "./lib/http-auth";
 import { destinationMessagesTopic, getCredentialsFromEnv, rotorConsumerGroupId } from "./lib/kafka-config";
 import { kafkaRotor } from "./lib/rotor";
 import { DummyEventsStore, EventsStore, MultiEventsStore } from "@jitsu/destination-functions";
@@ -208,6 +211,9 @@ async function main() {
 }
 
 function initHTTP(rotorContext: Omit<MessageHandlerContext, "connectionStore" | "functionsStore" | "streamsStore">) {
+  if (tokenList(serverEnv.ROTOR_AUTH_TOKENS).length === 0 && tokenList(serverEnv.ROTOR_RAW_AUTH_TOKENS).length === 0) {
+    log.atWarn().log("ROTOR_AUTH_DISABLED is set and no auth tokens are provided. Rotor is open for everyone.");
+  }
   http.use((req, res, next) => {
     if (req.path === "/health" || req.path === "/version") {
       return next();
@@ -243,45 +249,54 @@ function initHTTP(rotorContext: Omit<MessageHandlerContext, "connectionStore" | 
       diagnostics: isTruish(serverEnv.__DANGEROUS_ENABLE_FULL_DIAGNOSTICS) ? getDiagnostics() : undefined,
     });
   });
-  http.get("/health", async (req, res) => {
-    const mongoRequired = (serverEnv.REQUIRED_STORES ?? "").split(",").includes("mongodb");
-    if (mongoRequired) {
-      try {
-        await pingMongo();
-      } catch (e: any) {
-        log.atError().withCause(e).log("MongoDB is not healthy");
-        res.status(500).json({ error: "MongoDB is not healthy" });
+  const health =
+    (detailed: boolean): express.RequestHandler =>
+    async (req, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      const mongoRequired = (serverEnv.REQUIRED_STORES ?? "").split(",").includes("mongodb");
+      if (mongoRequired) {
+        try {
+          await pingMongo();
+        } catch (e: any) {
+          log.atError().withCause(e).log("MongoDB is not healthy");
+          res.status(500).json(detailed ? { status: "fail", error: "MongoDB is not healthy" } : { status: "fail" });
+          return;
+        }
+      }
+      if (!detailed) {
+        res.json({ status: "pass" });
         return;
       }
-    }
-    res.json({
-      status: "pass",
-      workspacesStore: {
-        enabled: workspacesStore.getCurrent()?.enabled || "loading",
-        status: workspacesStore.status(),
-        lastUpdated: workspacesStore.lastRefresh(),
-        lastModified: workspacesStore.lastModified(),
-      },
-      connectionsStore: {
-        enabled: connectionsStore.getCurrent()?.enabled || "loading",
-        status: connectionsStore.status(),
-        lastUpdated: connectionsStore.lastRefresh(),
-        lastModified: connectionsStore.lastModified(),
-      },
-      functionsStore: {
-        enabled: functionsStore.getCurrent()?.enabled || "loading",
-        status: functionsStore.status(),
-        lastUpdated: functionsStore.lastRefresh(),
-        lastModified: functionsStore.lastModified(),
-      },
-      streamsStore: {
-        enabled: streamsStore.getCurrent()?.enabled || "loading",
-        status: streamsStore.status(),
-        lastUpdated: streamsStore.lastRefresh(),
-        lastModified: streamsStore.lastModified(),
-      },
-    });
-  });
+      res.json({
+        status: "pass",
+        workspacesStore: {
+          enabled: workspacesStore.getCurrent()?.enabled || "loading",
+          status: workspacesStore.status(),
+          lastUpdated: workspacesStore.lastRefresh(),
+          lastModified: workspacesStore.lastModified(),
+        },
+        connectionsStore: {
+          enabled: connectionsStore.getCurrent()?.enabled || "loading",
+          status: connectionsStore.status(),
+          lastUpdated: connectionsStore.lastRefresh(),
+          lastModified: connectionsStore.lastModified(),
+        },
+        functionsStore: {
+          enabled: functionsStore.getCurrent()?.enabled || "loading",
+          status: functionsStore.status(),
+          lastUpdated: functionsStore.lastRefresh(),
+          lastModified: functionsStore.lastModified(),
+        },
+        streamsStore: {
+          enabled: streamsStore.getCurrent()?.enabled || "loading",
+          status: streamsStore.status(),
+          lastUpdated: streamsStore.lastRefresh(),
+          lastModified: streamsStore.lastModified(),
+        },
+      });
+    };
+  http.get("/health", health(false));
+  http.get("/status", health(true));
   http.post("/profileudfrun", ProfileUDFRunHandler);
   http.post("/profileevents", ProfileEventsHandler);
   http.get("/wtf", async (req, res) => {
@@ -325,28 +340,7 @@ async function pingMongo() {
   await mongodb.waitInit().then(c => c.connect().then(c => c.db().admin().ping()));
 }
 
-function checkAuth(token: string): boolean {
-  let tokens: string[] = [];
-  let checkFunction: (token: string, secret: string) => boolean = () => false;
-  if (serverEnv.ROTOR_AUTH_TOKENS) {
-    tokens = serverEnv.ROTOR_AUTH_TOKENS.split(",");
-    checkFunction = checkHash;
-  } else if (serverEnv.ROTOR_RAW_AUTH_TOKENS) {
-    tokens = serverEnv.ROTOR_RAW_AUTH_TOKENS.split(",");
-    checkFunction = checkRawToken;
-  } else {
-    log.atWarn().log("No auth tokens are configured. Rotor is open for everyone.");
-    return true;
-  }
-  if (tokens.length > 0) {
-    for (const tokenHashOrPlain of tokens) {
-      if (checkFunction(tokenHashOrPlain, token)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
+const checkAuth = createTokenChecker(serverEnv);
 
 function refreshLoop(eventsLogger: EventsStore) {
   (async () => {

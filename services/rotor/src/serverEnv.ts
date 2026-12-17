@@ -78,12 +78,16 @@ const ServerEnvSchema = z.object({
   FAST_STORE_WORKSPACE_ID: z.string().optional(),
   // Functions server service URL template (use ${workspaceId} as placeholder)
   // Service name uses prefix to ensure it starts with letter (workspaceId may start with number)
+  FUNCTIONS_SERVER_PRIVATE_KEY: z.string().optional(),
+  FUNCTIONS_SERVER_PUBLIC_KEY: z.string().optional(),
   FUNCTIONS_SERVER_URL_TEMPLATE: z.string().default("http://fs-${workspaceId}:3456"),
   FUNCTIONS_SERVER_TIMEOUT_MS: z.string().optional().default("30000"),
 
   // Authentication Configuration
   ROTOR_AUTH_TOKENS: z.string().optional(),
   ROTOR_RAW_AUTH_TOKENS: z.string().optional(),
+  // Must be "true" to run without any auth tokens (local development). Rotor refuses to start without tokens otherwise.
+  ROTOR_AUTH_DISABLED: z.string().optional(),
 
   // Shutdown Configuration
   SHUTDOWN_EXTRA_DELAY_SEC: z.string().optional().default("5"),

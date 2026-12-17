@@ -30,6 +30,20 @@ export function batchStatistics(head: ArtifactHead): ReverseDeliveryStats {
     remove: empty(),
     records: { accepted: 0, pending: 0, rejected: 0 },
     recordCounts,
+    ...(head.snapshot?.sealed && head.snapshot.summary
+      ? {
+          snapshot: {
+            sourceRows: head.snapshot.keys,
+            uniqueMembers: head.snapshot.summary.uniqueMembers,
+            ...(head.snapshot.summary.projectedMembers === undefined
+              ? {}
+              : { projectedMembers: head.snapshot.summary.projectedMembers }),
+            ...(head.snapshot.summary.excludedRows === undefined
+              ? {}
+              : { excludedRows: head.snapshot.summary.excludedRows }),
+          },
+        }
+      : {}),
     ...(head.snapshot?.strategy === "native-replace"
       ? { replacement: head.snapshot.replacementStatus ?? "not_started" }
       : {}),
@@ -144,7 +158,7 @@ export class RunProgress {
 
   /** Restored batches seed progress without presenting earlier submissions as new uploads. */
   async observe(head: ArtifactHead, restored = false) {
-    const { observedAt, ...delivery } = batchStatistics(head);
+    const { observedAt, snapshot: _snapshot, ...delivery } = batchStatistics(head);
     const fingerprint = JSON.stringify(delivery);
     if (!restored && this.deliveryBaseline !== undefined && fingerprint !== this.deliveryBaseline)
       this.deliveryChanged = true;
@@ -165,7 +179,17 @@ export class RunProgress {
               p.uniqueMembers
             } members will be uploaded, including unchanged members. Older audience membership is cleaned up only after every upload is accepted.`
           : p
-          ? `Mirror comparison (entire logical run): ${p.baselineMembers} previously acknowledged members; ${p.newMembers} new, ${p.changedMembers} changed, ${p.refreshMembers} unchanged due for expiry refresh, ${p.unchangedMembers} unchanged skipped, ${p.removals} to remove. Snapshot: ${snapshot.keys} source rows, ${p.uniqueMembers} unique members` +
+          ? `Mirror comparison (entire logical run): ${p.baselineMembers} baseline members; ${p.newMembers} new, ${
+              p.changedMembers
+            } changed, ${
+              p.unconfirmedRefreshMembers === undefined
+                ? `${p.refreshMembers} unchanged requiring refresh (reason unavailable in this saved snapshot)`
+                : `${p.refreshMembers - p.unconfirmedRefreshMembers} unchanged due for expiry refresh, ${
+                    p.unconfirmedRefreshMembers
+                  } unconfirmed requiring refresh`
+            }, ${p.unchangedMembers} unchanged skipped, ${p.removals} to remove. Snapshot: ${
+              snapshot.keys
+            } source rows, ${p.uniqueMembers} unique members` +
             (p.projectedMembers === undefined
               ? "; original duplicate count unavailable"
               : `, ${p.projectedMembers} projected members, ${

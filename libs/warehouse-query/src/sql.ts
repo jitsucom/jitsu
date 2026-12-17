@@ -27,8 +27,13 @@ function validateSelect(query: string, parse: SqlDialectRules["parse"]) {
   let ast: any;
   try {
     ast = parse(query);
-  } catch {
-    throw new Error("Query must be a single supported read-only SELECT (including SELECT CTEs)");
+  } catch (error) {
+    const location = (error as { location?: { start?: { line?: number; column?: number } } }).location?.start;
+    throw new Error(
+      `Query must be a single supported read-only SELECT (including SELECT CTEs). ${
+        location ? `At line ${location.line}, column ${location.column}: ` : ""
+      }${error instanceof Error ? error.message.slice(0, 2000) : "SQL could not be parsed"}`
+    );
   }
   const statements = Array.isArray(ast) ? ast : [ast];
   if (statements.length !== 1 || statements[0]?.type !== "select") throw new Error("Only one SELECT is allowed");
@@ -49,12 +54,17 @@ function validateSelect(query: string, parse: SqlDialectRules["parse"]) {
   check(statements[0]);
 }
 
-/** Remove only delimiters outside comments/literals; never reserialize the AST. */
-function withoutDelimiter(query: string, rules: SqlDialectRules): string {
+/** Transform SQL code only, preserving comments and quoted literals/identifiers verbatim. */
+export function mapSqlCode(
+  query: string,
+  rules: Pick<SqlDialectRules, "lineCommentPrefixes" | "backslashEscapes" | "dollarQuote">,
+  map: (code: string) => string
+): string {
   let result = "";
   let start = 0;
   for (let i = 0; i < query.length; i++) {
     const c = query[i];
+    const protectedStart = i;
     if (rules.lineCommentPrefixes.some(prefix => query.startsWith(prefix, i))) {
       while (i < query.length && !["\n", "\r"].includes(query[i])) i++;
     } else if (query.startsWith("/*", i)) {
@@ -84,12 +94,16 @@ function withoutDelimiter(query: string, rules: SqlDialectRules): string {
       const end = query.indexOf(delimiter, i + delimiter.length);
       if (end < 0) throw new Error("Unterminated SQL literal");
       i = end + delimiter.length - 1;
-    } else if (c === ";") {
-      result += query.slice(start, i);
-      start = i + 1;
-    }
+    } else continue;
+    result += map(query.slice(start, protectedStart)) + query.slice(protectedStart, i + 1);
+    start = i + 1;
   }
-  return result + query.slice(start);
+  return result + map(query.slice(start));
+}
+
+/** Remove only delimiters outside comments/literals; never reserialize the AST. */
+function withoutDelimiter(query: string, rules: SqlDialectRules): string {
+  return mapSqlCode(query, rules, code => code.replaceAll(";", ""));
 }
 
 /** Compose a pure SQL dialect from warehouse rules and common model invariants. */

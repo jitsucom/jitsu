@@ -38,6 +38,18 @@ type Config struct {
 	//Cache dir for repository and javascript data
 	CacheDir string `mapstructure:"CACHE_DIR"`
 
+	// Independent producer budgets. Byte limits are uncompressed payload KiB;
+	// native clients, message metadata and Go buffers consume additional memory.
+	ProducerQueueSizeKB          int `mapstructure:"PRODUCER_QUEUE_SIZE_KB" default:"1048576"`
+	BackupProducerQueueSize      int `mapstructure:"BACKUP_PRODUCER_QUEUE_SIZE" default:"100000"`
+	BackupProducerQueueSizeKB    int `mapstructure:"BACKUP_PRODUCER_QUEUE_SIZE_KB" default:"262144"`
+	TelemetryProducerQueueSize   int `mapstructure:"TELEMETRY_PRODUCER_QUEUE_SIZE" default:"10000"`
+	TelemetryProducerQueueSizeKB int `mapstructure:"TELEMETRY_PRODUCER_QUEUE_SIZE_KB" default:"32768"`
+
+	BackupShadowWorkspace string `mapstructure:"BACKUP_SHADOW_WORKSPACE"`
+	BackupShadowURL       string `mapstructure:"BACKUP_SHADOW_URL"`
+	BackupShadowToken     string `mapstructure:"BACKUP_SHADOW_TOKEN"`
+
 	BackupLogDir         string `mapstructure:"BACKUP_LOG_DIR"`
 	BackupLogTTL         int    `mapstructure:"BACKUP_LOG_TTL_DAYS" default:"7"`
 	BackupLogRotateHours int    `mapstructure:"BACKUP_LOG_ROTATE_HOURS" default:"24"`
@@ -50,6 +62,7 @@ type Config struct {
 	EventsLogMaxSize int    `mapstructure:"EVENTS_LOG_MAX_SIZE" default:"1000"`
 
 	RotorAuthKey               string `mapstructure:"ROTOR_AUTH_KEY"`
+	FunctionsServerPrivateKey  string `mapstructure:"FUNCTIONS_SERVER_PRIVATE_KEY"`
 	FunctionsServerURLTemplate string `mapstructure:"FUNCTIONS_SERVER_URL_TEMPLATE" default:"http://fs-${workspaceId}:3456"`
 	DefaultFunctionsClass      string `mapstructure:"DEFAULT_FUNCTIONS_CLASS" default:"free"`
 	DeviceFunctionsTimeoutMs   int    `mapstructure:"DEVICE_FUNCTIONS_TIMEOUT_MS" default:"200"`
@@ -81,6 +94,14 @@ type Config struct {
 
 func init() {
 	viper.SetDefault("HTTP_PORT", utils.NvlString(os.Getenv("PORT"), "3049"))
+}
+
+// CheckAuthConfig overrides the check of appbase.Config, which makes a service refuse to start without auth tokens. The only routes of ingest that need
+// a token are /debug/pprof*; every event route is in the no-auth list of the router. A missing token (a lost secret key, a typo) must not stop the
+// ingestion of events when pods recycle or scale up. Ingest starts, the router answers 401 on the routes that need a token, logs an error and the
+// metric bulkerapp_ingest_auth_misconfigured is 1 (see recordAuthState).
+func (ac *Config) CheckAuthConfig() error {
+	return nil
 }
 
 func (ac *Config) PostInit(settings *appbase.AppSettings) error {

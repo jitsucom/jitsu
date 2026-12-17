@@ -1,18 +1,24 @@
+import { signFunctionsRequest } from "juava/src/functions-auth";
 import type { PrismaClient } from "@prisma/client";
+import type { NextApiRequest } from "next";
 import { getErrorMessage, randomId, requireDefined, rpc } from "juava";
 import { SessionUser } from "../schema";
-import { verifyAccess, verifyAccessWithRole } from "../api";
+import { verifyAccessWithRole } from "../api";
 import { ApiError } from "../shared/errors";
-import { getConfigObjectType, parseObject } from "../schema/config-objects";
-import { containsMaskedSecrets, unmaskSecretsFromOriginal } from "../schema/secrets";
+import { getConfigObjectType, parseObject, withSchemaDefaults } from "../schema/config-objects";
+import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal } from "../schema/secrets";
 import { httpAgent, httpsAgent } from "./http-agent";
 import { getServerEnv } from "./serverEnv";
 import { getServerLog } from "./log";
+import { assertCustomDomainsAllowed } from "./plan-gate";
+import { createWarehouseReader } from "@jitsu/warehouse-query";
+import { warehouseErrorMessage } from "./warehouse-errors";
 
 const log = getServerLog("debug-service");
 
 export interface DebugServiceDeps {
   prisma: PrismaClient;
+  createWarehouseReader?: typeof createWarehouseReader;
 }
 
 // Class priority order: premium > dedicated > free (same as function/run.ts).
@@ -46,13 +52,15 @@ const runtimeNotReady = (what: string): FunctionRunResult => ({
  */
 export class DebugService {
   private readonly prisma: PrismaClient;
+  private readonly createWarehouseReader: typeof createWarehouseReader;
 
   constructor(deps: DebugServiceDeps) {
     this.prisma = deps.prisma;
+    this.createWarehouseReader = deps.createWarehouseReader ?? createWarehouseReader;
   }
 
   /**
-   * Synchronous credential test via bulker `/test` (mirrors `config/[type]/test.ts`). Either
+   * Credential test via Bulker, or the read-only reader for source-only Redshift. Either
    * pass a full `config` (masked secrets are unmasked from the stored object referenced by
    * `config.id`/`config.cloneId`) or just `id` to test an existing object as stored.
    */
@@ -60,18 +68,18 @@ export class DebugService {
     user: SessionUser,
     workspaceId: string,
     type: string,
-    opts: { config?: any; id?: string }
+    opts: { config?: any; id?: string; req?: NextApiRequest }
   ): Promise<any> {
-    await verifyAccess(user, workspaceId);
-    const serverEnv = getServerEnv();
-    const bulkerURLEnv = requireDefined(serverEnv.BULKER_URL, "env BULKER_URL is not defined");
-    const bulkerAuthKey = serverEnv.BULKER_AUTH_KEY ?? "";
-    const isHttps = bulkerURLEnv.startsWith("https://");
+    // Testing an arbitrary configuration can run mutating input filters (stream
+    // domain provisioning is one), so it requires the same permission as a
+    // configuration write.
+    await verifyAccessWithRole(user, workspaceId, "editEntities");
     const workspace = requireDefined(
       await this.prisma.workspace.findFirst({ where: { id: workspaceId } }),
       `Workspace ${workspaceId} not found`
     );
     let body = opts.config;
+    let testedExisting: { config: any } | null = null;
     if (!body) {
       const id = requireDefined(opts.id, "either `config` or `id` must be provided");
       const existing = await this.prisma.configurationObject.findFirst({
@@ -80,22 +88,64 @@ export class DebugService {
       if (!existing) {
         throw new ApiError(`${type} with id ${id} does not exist`, { status: 404 });
       }
+      testedExisting = existing;
       body = { ...(existing.config as any), id };
+    } else if (body.id) {
+      testedExisting = await this.prisma.configurationObject.findFirst({
+        where: { id: body.id, workspaceId, type, deleted: false },
+        select: { config: true },
+      });
     }
     body = { ...body, workspaceId, type, id: body.id ?? randomId() };
     const configObjectType = getConfigObjectType(type);
     let object = parseObject(type, body);
     if (containsMaskedSecrets(object)) {
-      const existingEntity = await this.prisma.configurationObject.findFirst({
-        where: { id: body.cloneId || body.id, workspaceId },
-      });
+      let existingEntity: { config: any } | null = testedExisting;
+      if (body.cloneId) {
+        // JITSU-281: a live object of the same type, as for a clone on create
+        existingEntity = await this.prisma.configurationObject.findFirst({
+          where: { id: body.cloneId, workspaceId, type, deleted: false },
+        });
+        if (!existingEntity) {
+          throw new ApiError(`${type} with id ${body.cloneId} does not exist`, { status: 404 });
+        }
+      }
       if (existingEntity?.config) {
         log.atInfo().log(`Unmasking secrets for ${type} test: ${body.id}`);
-        object = unmaskSecretsFromOriginal(object, existingEntity.config as any);
+        object = unmaskSecretsFromOriginal(
+          object,
+          existingEntity.config as any,
+          withSchemaDefaults(type, existingEntity.config),
+          await serviceTargetKindsOf(existingEntity.config)
+        );
       }
     }
+    // Must run before inputFilter: a stream filter provisions submitted
+    // domains in ingress. Treat domains already stored on the tested object as
+    // grandfathered, matching update and domain-check behavior.
+    await assertCustomDomainsAllowed(user, workspace, type, object, testedExisting?.config, opts.req);
     object = await configObjectType.inputFilter(object, "create", workspace);
 
+    if (type === "destination" && object.destinationType === "redshift" && !object.bucket?.trim()) {
+      // No ingestion/S3 staging is involved. Test the same TLS/password path the
+      // runner uses, after authorization, parsing and stored-secret unmasking.
+      try {
+        const reader = this.createWarehouseReader(object);
+        try {
+          await reader.preview("SELECT 1 AS jitsu_connection_test", AbortSignal.timeout(30_000));
+          return { ok: true };
+        } finally {
+          await reader.close();
+        }
+      } catch (error) {
+        return { ok: false, error: warehouseErrorMessage(error, object, "Warehouse connection test failed.") };
+      }
+    }
+
+    const serverEnv = getServerEnv();
+    const bulkerURLEnv = requireDefined(serverEnv.BULKER_URL, "env BULKER_URL is not defined");
+    const bulkerAuthKey = serverEnv.BULKER_AUTH_KEY ?? "";
+    const isHttps = bulkerURLEnv.startsWith("https://");
     const options: any = {
       method: "POST",
       agent: (isHttps ? httpsAgent : httpAgent)(),
@@ -147,19 +197,20 @@ export class DebugService {
     }
     const url = this.functionsServerUrl(deploymentId, "/udfrun");
     log.atInfo().log(`Running function ${opts.functionId} for workspace ${workspaceId} via ${url}`);
+    const body = {
+      functionId: opts.functionId,
+      functionName,
+      code,
+      event: opts.event,
+      variables: opts.variables ?? {},
+      store: opts.store ?? {},
+      userAgent: opts.userAgent,
+      workspaceId,
+    };
     return await rpc(url, {
       method: "POST",
-      body: {
-        functionId: opts.functionId,
-        functionName,
-        code,
-        event: opts.event,
-        variables: opts.variables ?? {},
-        store: opts.store ?? {},
-        userAgent: opts.userAgent,
-        workspaceId,
-      },
-      headers: this.rotorAuthHeaders(),
+      body,
+      headers: this.functionsAuthHeaders(deploymentId, url, body),
     });
   }
 
@@ -202,20 +253,23 @@ export class DebugService {
     }
     const url = this.profileBuilderRunUrl(deploymentId);
     log.atInfo().log(`Running profile builder ${opts.profileBuilderId} for workspace ${workspaceId} via ${url}`);
+    const body = {
+      id: pb.id,
+      name: pb.name,
+      version: opts.version ?? pb.version,
+      code,
+      events: opts.events,
+      settings: opts.settings ?? pb.connectionOptions ?? {},
+      store: opts.store ?? {},
+      userAgent: opts.userAgent,
+      workspaceId,
+    };
     return await rpc(url, {
       method: "POST",
-      body: {
-        id: pb.id,
-        name: pb.name,
-        version: opts.version ?? pb.version,
-        code,
-        events: opts.events,
-        settings: opts.settings ?? pb.connectionOptions ?? {},
-        store: opts.store ?? {},
-        userAgent: opts.userAgent,
-        workspaceId,
-      },
-      headers: this.rotorAuthHeaders(),
+      body,
+      headers: getServerEnv().FUNCTIONS_SERVER_URL_TEMPLATE
+        ? this.functionsAuthHeaders(deploymentId, url, body)
+        : this.rotorAuthHeaders(),
     });
   }
 
@@ -254,6 +308,13 @@ export class DebugService {
       return rotorURL + "/profileudfrun";
     }
     return this.functionsServerUrl(deploymentId, "/profileudfrun");
+  }
+
+  private functionsAuthHeaders(deploymentId: string, url: string, body: unknown): Record<string, string> {
+    return {
+      "Content-Type": "application/json",
+      ...signFunctionsRequest(getServerEnv().FUNCTIONS_SERVER_PRIVATE_KEY, deploymentId, url, JSON.stringify(body)),
+    };
   }
 
   private rotorAuthHeaders(): Record<string, string> {

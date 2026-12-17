@@ -17,6 +17,8 @@ spec:
       labels:
         app.kubernetes.io/name: rotor
         app.kubernetes.io/instance: {{ .Release.Name }}
+      annotations:
+        jitsu.com/rotor-tokens-checksum: {{ include "jitsu.rotorTokensChecksum" . | quote }}
     spec:
       containers:
         - name: rotor
@@ -41,6 +43,9 @@ spec:
                 optional: true
           env:
             {{- include "jitsu.env" (dict "ctx" . "service" "rotor") | nindent 12 }}
+            {{- with (include "jitsu.rotorTokenEnv" (dict "ctx" . "service" "rotor")) }}
+            {{- . | trim | nindent 12 }}
+            {{- end }}
           volumeMounts:
             - name: node-cache
               mountPath: /cache

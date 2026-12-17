@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { deps, seedWorkspace } from "./support/harness";
 import { exportReverseSyncs, readReverseSync } from "../../lib/server/reverse-sync-export";
 import { seedPendingReverseRun } from "./support/reverse-pending";
+import { createHash } from "node:crypto";
 
 async function seed() {
   const { workspace } = await seedWorkspace();
@@ -35,6 +36,57 @@ async function seed() {
   return { workspace, warehouse, model, destination, options, link, prisma };
 }
 describe("reverse sync export/admission", () => {
+  it("preserves the legacy revision when switching leaveAsIs/stringify, but binds flatten", async () => {
+    const f = await seed();
+    const initial = (await readReverseSync(f.prisma, f.link.id))!;
+    const { nestedObjects, ...oldModel } = initial.model;
+    const { schedule, timezone, checkpointEvery, disabled, name, ...deliveryOptions } = initial.options;
+    const legacyRevision = createHash("sha256")
+      .update(
+        JSON.stringify({
+          model: oldModel,
+          warehouse: f.warehouse.config,
+          destination: f.destination.config,
+          options: deliveryOptions,
+        })
+      )
+      .digest("hex");
+    expect(initial.configRevision).toBe(legacyRevision);
+    expect(nestedObjects).toBe("leaveAsIs");
+    for (const mode of ["leaveAsIs", "stringify", "leaveAsIs", "flatten", "stringify"] as const) {
+      await f.prisma.configurationObject.update({
+        where: { id: f.model.id },
+        data: { config: { ...oldModel, nestedObjects: mode } },
+      });
+      const exported = (await readReverseSync(f.prisma, f.link.id))!;
+      expect(exported.model.nestedObjects).toBe(mode);
+      if (mode === "flatten") expect(exported.configRevision).not.toBe(legacyRevision);
+      else expect(exported.configRevision).toBe(legacyRevision);
+    }
+    // Excluding the representation setting must not exclude the rest of the model.
+    await f.prisma.configurationObject.update({
+      where: { id: f.model.id },
+      data: { config: { ...oldModel, nestedObjects: "stringify", query: "SELECT id FROM other_users" } },
+    });
+    expect((await readReverseSync(f.prisma, f.link.id))?.configRevision).not.toBe(legacyRevision);
+  });
+  it("exports tenant credentials for provisioned ClickHouse without changing stored endpoint or revision", async () => {
+    const f = await seed();
+    const config = {
+      destinationType: "clickhouse",
+      provisioned: true,
+      protocol: "clickhouse-secure",
+      hosts: ["tenant.test:9440"],
+      username: "tenant",
+      password: "private",
+      database: "tenant",
+    };
+    await f.prisma.configurationObject.update({ where: { id: f.warehouse.id }, data: { config } });
+    const first = await readReverseSync(f.prisma, f.link.id, f.workspace.id);
+    expect(first?.warehouse).toEqual(config);
+    expect((await readReverseSync(f.prisma, f.link.id, f.workspace.id))?.configRevision).toBe(first?.configRevision);
+    expect(await readReverseSync(f.prisma, f.link.id, "foreign-workspace")).toBeUndefined();
+  });
   it("exports paused pending delivery without a schedule and admits only its saved task", async () => {
     const f = await seed();
     const initial = (await readReverseSync(f.prisma, f.link.id))!;

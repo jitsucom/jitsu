@@ -1,7 +1,12 @@
 import React, { PropsWithChildren, useState } from "react";
 import { CustomWidgetProps } from "../ConfigObjectEditor/Editors";
 import { useWorkspace } from "../../lib/context";
-import { DomainCheckResponse } from "../../lib/shared/domain-check-response";
+import { DomainCheckResponse, DomainVerificationInfo } from "../../lib/shared/domain-check-response";
+import {
+  describeVerification,
+  describeVerifyOutcome,
+  txtInstructionRows,
+} from "../../lib/shared/domain-verification-ui";
 import { get } from "../../lib/useApi";
 import { confirmOp, feedbackError } from "../../lib/ui";
 import { Button, Input, notification, Tag, Tooltip } from "antd";
@@ -13,6 +18,9 @@ import { ReloadOutlined } from "@ant-design/icons";
 import { useRouter } from "next/router";
 import { WLink } from "../Workspace/WLink";
 import { JitsuButton } from "../JitsuButton/JitsuButton";
+import { useBilling } from "../Billing/BillingProvider";
+import { EntitlementStatus } from "../Billing/EntitlementStatus";
+import { useEntitlements } from "../../lib/entitlements";
 
 const StatusBadge: React.FC<
   PropsWithChildren<{ status: "error" | "warning" | "info" | "success" | "loading"; className?: string }>
@@ -48,11 +56,28 @@ function displayErrorFeedback(opts?: { message?: string; error?: any }) {
   });
 }
 
-const CustomDomain: React.FC<{ domain: string; deleteDomain?: () => Promise<void>; workspaceDomain?: boolean }> = ({
-  domain,
-  deleteDomain,
-  workspaceDomain,
-}) => {
+/** Why Add is locked. Shown as a tooltip, so it must stand alone. */
+export function domainsLockedTooltip(billingEnabled: boolean): string {
+  return (
+    "Custom domains are available on the Business and Enterprise plans. Your existing domains keep working. " +
+    (billingEnabled ? "Upgrade to add more." : "Contact your workspace administrator to change the plan.")
+  );
+}
+
+/** Confirmation text for removing a domain. A plan without the entitlement cannot add it back. */
+export function removeDomainConfirmation(domain: string, removalIsFinal: boolean): string {
+  return removalIsFinal
+    ? `Remove domain ${domain}? Your plan doesn't include custom domains, so you won't be able to add it back unless you upgrade to Business or Enterprise.`
+    : `Are you sure you want to remove domain ${domain}?`;
+}
+
+const CustomDomain: React.FC<{
+  domain: string;
+  deleteDomain?: () => Promise<void>;
+  workspaceDomain?: boolean;
+  /** True when the plan cannot add domains, so removing this one cannot be undone. */
+  removalIsFinal?: boolean;
+}> = ({ domain, deleteDomain, workspaceDomain, removalIsFinal = false }) => {
   const workspace = useWorkspace();
   const router = useRouter();
 
@@ -126,7 +151,7 @@ const CustomDomain: React.FC<{ domain: string; deleteDomain?: () => Promise<void
                 disabled={deleting}
                 loading={deleting}
                 onClick={async () => {
-                  if (await confirmOp(`Are you sure you want to remove domain ${domain}?`)) {
+                  if (await confirmOp(removeDomainConfirmation(domain, removalIsFinal))) {
                     try {
                       setDeleting(true);
                       await deleteDomain();
@@ -177,6 +202,14 @@ const CustomDomain: React.FC<{ domain: string; deleteDomain?: () => Promise<void
             }
           })()}
         </div>
+        {data?.verification && (
+          <DomainOwnership
+            domain={domain}
+            info={data.verification}
+            disabled={deleting}
+            onChanged={() => setReloadTrigger(t => t + 1)}
+          />
+        )}
         {error && (
           <div className="flex items-start mt-1">
             <div className={"mr-2"}>Description:</div>
@@ -207,6 +240,73 @@ const CustomDomain: React.FC<{ domain: string; deleteDomain?: () => Promise<void
     </div>
   );
 };
+/** JITSU-304: where the proof of ownership stands, with the action to check it. Shown only when the server has it switched on. */
+const DomainOwnership: React.FC<{
+  domain: string;
+  info: DomainVerificationInfo;
+  disabled?: boolean;
+  onChanged: () => void;
+}> = ({ domain, info, disabled, onChanged }) => {
+  const workspace = useWorkspace();
+  const [verifying, setVerifying] = useState(false);
+  const badge = describeVerification(info);
+  if (!badge) {
+    return null;
+  }
+  const verify = async () => {
+    try {
+      setVerifying(true);
+      const result = await get(`/api/${workspace.id}/domain-verify`, { method: "POST", body: { domain } });
+      const message = describeVerifyOutcome(result.outcome, result.error);
+      notification[message.kind]({ message: message.message });
+      onChanged();
+    } catch (e) {
+      displayErrorFeedback({ message: `Can't verify domain ${domain}`, error: e });
+    } finally {
+      setVerifying(false);
+    }
+  };
+  return (
+    <>
+      <div className="flex items-center mt-1">
+        <div className={"mr-2"}>Ownership:</div>
+        <StatusBadge status={badge.tone === "success" ? "success" : badge.tone === "warning" ? "warning" : "info"}>
+          {badge.label}
+        </StatusBadge>
+        {badge.canVerify && (info.txt || (info.ancestors?.length ?? 0) > 0) && (
+          <>
+            <JitsuButton
+              requiredPermission={"editEntities"}
+              size="small"
+              className="ml-2"
+              disabled={disabled || verifying}
+              loading={verifying}
+              onClick={verify}
+            >
+              Verify
+            </JitsuButton>
+            <Button
+              type="link"
+              size="small"
+              className="ml-1"
+              onClick={() => DomainVerificationInstructions.show({ domain, info })}
+            >
+              <u>TXT record instructions</u>
+            </Button>
+          </>
+        )}
+      </div>
+      <div className="flex items-start mt-1">
+        <div className={"mr-2"}>Description:</div>
+        <div>
+          {badge.description}
+          {info.status === "pending" && info.lastError && <div className="text-red-600">{info.lastError}</div>}
+        </div>
+      </div>
+    </>
+  );
+};
+
 export type DNSRecordTableProps = {
   records: { name: string; type: string; value: string; ok: boolean }[];
 };
@@ -267,13 +367,75 @@ DomainConfigurationInstructions.show = p => {
   });
 };
 
+const DomainVerificationInstructions: React.FC<{ domain: string; info: DomainVerificationInfo }> & {
+  show: (p: { domain: string; info: DomainVerificationInfo }) => void;
+} = ({ domain, info }) => {
+  const rows = txtInstructionRows(info);
+  return (
+    <div>
+      <h3 className="mt-6 mb-2">Add this TXT record on your DNS provider to prove you control {domain}</h3>
+      {rows.own.length > 0 ? (
+        <p className="bg-bgLight">
+          <DNSRecordTable records={rows.own} />
+        </p>
+      ) : (
+        <p>
+          The record for this exact name would be longer than a DNS name can be, so it cannot be added. Use the record
+          of a parent name below.
+        </p>
+      )}
+      <p className="mt-4">
+        The record is at <code>_jitsu-challenge.</code> followed by the domain, not at the domain itself, because a
+        domain that points to Jitsu with a CNAME cannot hold other records. DNS changes can take a while to spread; then
+        press Verify.
+      </p>
+      {rows.ancestors.length > 0 && (
+        <>
+          <h3 className="mt-6 mb-2">To verify a whole zone at once</h3>
+          <p>
+            Add the record of a parent name instead, and every domain below it is verified. Use this only for a name you
+            want this workspace to be able to use for all its subdomains.
+          </p>
+          <p className="bg-bgLight mt-2">
+            <DNSRecordTable records={rows.ancestors} />
+          </p>
+        </>
+      )}
+    </div>
+  );
+};
+
+DomainVerificationInstructions.show = p => {
+  getAntdModal().info({
+    width: "80%",
+    style: { maxWidth: "80%" },
+    title: (
+      <h2 className="text-2xl">
+        <code>{p.domain}</code> ownership verification
+      </h2>
+    ),
+    content: <DomainVerificationInstructions {...p} />,
+  });
+};
+
 export const DomainsEditor: React.FC<
   { context: "site" | "workspace"; workspaceDomains?: string[] } & CustomWidgetProps<string[]>
 > = ({ onChange, value: domains, workspaceDomains, context, disabled }) => {
   const [addValue, setAddValue] = useState<string | undefined>();
   const [addPending, setAddPending] = useState(false);
   const workspace = useWorkspace();
+  const billing = useBilling();
+  // JITSU-228: custom domains are Business and Enterprise. Resolved by the
+  // server rather than from useBilling() — that is gated on
+  // appConfig.billingEnabled, which is false on an EE install without Firebase,
+  // where the server still enforces. Self-hosted consoles have no plans and the
+  // endpoint allows everything there. Domains already configured stay listed and
+  // removable below — only adding one is gated, which is what grandfathers a
+  // workspace that had a domain before the gate existed.
+  const entitlements = useEntitlements();
+  const planTooLow = entitlements.customDomains === false;
   const add = async () => {
+    if (disabled || entitlements.customDomains !== true) return;
     setAddPending(true);
     try {
       if (addValue?.includes("*") && context !== "workspace") {
@@ -328,30 +490,56 @@ export const DomainsEditor: React.FC<
           <div>Subdomains of these domains can be added without additional configuration.</div>
         </div>
       )}
-      <div className="flex">
-        <Input
-          placeholder="subdomain.mywebsite.com"
-          disabled={disabled}
-          value={addValue}
-          onChange={e => setAddValue(e.target.value)}
-          onKeyDown={e => {
-            if (e.key === "Enter") {
-              add();
-              e.preventDefault();
-            }
-          }}
-        />
-        <JitsuButton
-          requiredPermission={"editEntities"}
-          disabled={!addValue}
-          type={"primary"}
-          className="ml-5"
-          onClick={add}
-          loading={addPending}
-        >
-          Add
-        </JitsuButton>
-      </div>
+      {entitlements.customDomains === null ? (
+        <EntitlementStatus loading={entitlements.loading} retry={entitlements.retry} />
+      ) : (
+        <>
+          {/* A plan without custom domains keeps the control on screen, locked, so a
+              workspace that already has domains sees why it cannot add another instead
+              of the control vanishing. The server refuses the add regardless. */}
+          <div className="flex">
+            <Input
+              placeholder="subdomain.mywebsite.com"
+              disabled={disabled || planTooLow}
+              value={addValue}
+              onChange={e => setAddValue(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === "Enter") {
+                  add();
+                  e.preventDefault();
+                }
+              }}
+            />
+            {/* A disabled antd button does not emit the mouse events a Tooltip needs, so
+                the tooltip sits on a wrapper. */}
+            <Tooltip title={planTooLow ? domainsLockedTooltip(billing.enabled) : undefined}>
+              <span className="ml-5 inline-block">
+                <JitsuButton
+                  requiredPermission={"editEntities"}
+                  disabled={disabled || planTooLow || !addValue}
+                  type={"primary"}
+                  onClick={add}
+                  loading={addPending}
+                >
+                  Add
+                </JitsuButton>
+              </span>
+            </Tooltip>
+          </div>
+          {/* The tooltip alone is invisible on touch and to keyboard users, so the same
+              reason is also shown inline. */}
+          {planTooLow && (
+            <div className="mt-2 text-textLight">
+              Available on <b>Business</b> and <b>Enterprise</b>.{" "}
+              {billing.enabled ? (
+                <WLink href="/settings/billing">Upgrade</WLink>
+              ) : (
+                <span>Contact your workspace administrator to change the plan.</span>
+              )}
+            </div>
+          )}
+        </>
+      )}
       <div className="mt-5">
         {(workspaceDomains ?? [])
           .filter(d => !d.includes("*"))
@@ -367,6 +555,7 @@ export const DomainsEditor: React.FC<
             <div key={domain} className="mb-4">
               <CustomDomain
                 domain={domain}
+                removalIsFinal={planTooLow}
                 deleteDomain={async () => {
                   const newVal = domains!.filter(d => d !== domain);
                   await onChange(newVal);

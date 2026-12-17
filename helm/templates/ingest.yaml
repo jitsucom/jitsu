@@ -17,6 +17,8 @@ spec:
       labels:
         app.kubernetes.io/name: ingest
         app.kubernetes.io/instance: {{ .Release.Name }}
+      annotations:
+        jitsu.com/rotor-key-checksum: {{ include "jitsu.rotorKeyChecksum" . | quote }}
     spec:
       initContainers:
         - name: build

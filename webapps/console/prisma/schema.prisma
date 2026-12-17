@@ -150,6 +150,10 @@ model UserApiToken {
   type      String?
   name      String?
   expiresAt DateTime? /// @zod.custom(z.coerce.date())
+  // When set, the key works only in this workspace. Null (all keys created before scoping) = every workspace of the user.
+  workspaceId String?
+  // Upper limit on what the key may do ("owner" | "editor" | "analyst"). Null = whatever the user's role allows.
+  role        String?
 
   // For MCP-issued tokens: oauthClientId is set and this row IS the refresh
   // token. MCP-ness is inferred from oauthClientId IS NOT NULL (we don't set
@@ -645,6 +649,26 @@ model reprocessing_workers {
   @@id([job_id, worker_index])
   @@index([job_id])
   @@index([job_id, status], map: "reprocessing_workers_status_idx")
+}
+
+// JITSU-304: proof that a workspace controls the DNS of a hostname it claims. One row per (workspace, name).
+// The state must not be writable through the config-object API, so it lives here and not in the stream or domain config.
+// A partial unique index (one verified owner per name) is not expressible in prisma: see prisma/domain-claim.sql.
+model DomainClaim {
+  id            String    @id @default(cuid())
+  workspaceId   String
+  domain        String // lower case, no trailing dot
+  status        String    @default("pending") // pending | verified | grandfathered
+  verifiedAt    DateTime? @db.Timestamptz(3)
+  verifiedVia   String? // the name whose _jitsu-challenge record matched (the domain itself or an ancestor)
+  verifiedValue String? // the exact TXT string that matched, re-checked later so a key rotation cannot make a holder look lapsed
+  lastCheckedAt DateTime? @db.Timestamptz(3)
+  lastError     String?
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime  @default(now()) @updatedAt @db.Timestamptz(3)
+
+  @@unique([workspaceId, domain])
+  @@index([domain])
 }
 
 model FunctionsServer {

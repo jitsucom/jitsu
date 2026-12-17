@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, beforeAll, afterAll, beforeEach, describe, it, expect, vi } from "vitest";
 import { GenericContainer, Wait, type StartedTestContainer } from "testcontainers";
 import { Client } from "pg";
@@ -15,14 +16,691 @@ import { Tasks } from "./tasks";
 import { googleAudienceStateStream } from "@jitsu/destination-functions/src/functions/google-ads/audience/state";
 import { ReverseEtlManualReconciliationError } from "@jitsu/destination-functions/src/reverse-etl/failure";
 import { recordKey } from "@jitsu/destination-functions/src/reverse-etl/identity";
+import * as http from "node:http";
+import { createHmac } from "node:crypto";
+import type { AddressInfo } from "node:net";
+import { createWarehouseReader } from "@jitsu/warehouse-query";
+import { createGuardedRequest } from "@jitsu/destination-functions/src/functions/lib/guarded-request";
+import { defaultDeliveryDeps } from "@jitsu/destination-functions/src/functions/webhook/deliver";
+import { createWebhookRuntime } from "@jitsu/destination-functions/src/functions/webhook/runtime";
 
 import { MemoryObjects, persisted } from "./artifacts/test-support";
+import { gunzipSync } from "node:zlib";
+import { Artifacts } from "./artifacts/store";
 const objects = new MemoryObjects();
 const storage = { objectStorage: { store: objects, signal: new AbortController().signal } };
 const durable = () => persisted(admin, objects);
 afterEach(() => vi.useRealTimers());
 
+describe("Meta Reverse ETL runner integration", () => {
+  const metaResponse = (body: unknown) =>
+    new Response(JSON.stringify(body)) as Awaited<ReturnType<typeof globalThis.fetch>>;
+  it("logs a missing website user-agent mapping without leaking row data or submitting events", async () => {
+    const f = fixture();
+    f.input.config.destination = { destinationType: "facebook-conversions", accessToken: "private-meta-token" };
+    f.input.config.model.cursor = undefined;
+    f.input.config.options = {
+      ...f.input.config.options,
+      stream: "conversions",
+      mode: "upsert",
+      mapping: { email: "id", eventSourceUrl: "url" },
+      streamOptions: { pixelId: "789", actionSource: "website", eventName: "Lead" },
+    };
+    f.input.adapters = createAdapterRegistry(vi.fn());
+    const rows = [{ id: "private@example.com", url: "https://example.com/private-path" }];
+    f.setRows(rows);
+    const wire = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected provider request"));
+    try {
+      expect(await execute(f.input)).toBe("FAILED");
+      expect(wire).not.toHaveBeenCalled();
+      const errors = (await admin.query("SELECT message FROM newjitsu.task_log WHERE level='ERROR'")).rows;
+      expect(errors).toHaveLength(1);
+      expect(errors[0].message).toContain('Client user agent is required when Action source is "website"');
+      expect(errors[0].message).toContain("Map a column to Client user agent");
+      expect(errors[0].message).toContain("This row was not submitted");
+      expect(errors[0].message).not.toContain("private");
+      const task = (await admin.query("SELECT error FROM newjitsu.source_task WHERE task_id=$1", [f.input.taskId]))
+        .rows[0];
+      expect(task.error).toBe(errors[0].message);
+    } finally {
+      wire.mockRestore();
+    }
+  });
+  it.each([false, true])(
+    "provisions once and mirrors snapshots with additions before removals (lost receipt: %s)",
+    async lostReceipt => {
+      const f = fixture();
+      f.input.config.destination = { destinationType: "facebook-conversions", accessToken: "meta-token" };
+      f.input.config.model.cursor = undefined;
+      f.input.config.options = {
+        ...f.input.config.options,
+        stream: "audience",
+        mode: "mirror",
+        mapping: { email: "id" },
+        streamOptions: {
+          accountId: "123",
+          audience: { kind: "managed", name: "Test" },
+          exclusiveManagementConfirmed: true,
+        },
+      };
+      const token = vi.fn(async () => "unused-oauth");
+      f.input.adapters = createAdapterRegistry(token);
+      let marker = "";
+      let loseResponse = lostReceipt;
+      let lastSession: { session_id: string; num_received: number; num_invalid_entries: number } | undefined;
+      const calls: { method: string; payload?: any }[] = [];
+      const wire = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+        const method = init!.method!;
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        if (String(url).includes("/customaudiences") && method === "POST") {
+          marker = body.description;
+          calls.push({ method: "create" });
+          return metaResponse({ id: "456" });
+        }
+        if (String(url).includes("/456/users")) {
+          calls.push({ method, payload: body.payload });
+          lastSession = {
+            session_id: String(body.session.session_id),
+            num_received: body.payload.data.length,
+            num_invalid_entries: 0,
+          };
+          if (loseResponse) {
+            loseResponse = false;
+            throw new Error("Response lost after ingestion");
+          }
+          return metaResponse({ audience_id: "456", ...lastSession });
+        }
+        if (String(url).includes("/456/sessions")) {
+          expect(String(url)).toContain(`session_id=${lastSession!.session_id}`);
+          return metaResponse({ data: [lastSession] });
+        }
+        return metaResponse({
+          id: "456",
+          account_id: "123",
+          subtype: "CUSTOM",
+          is_value_based: false,
+          description: marker,
+        });
+      });
+      try {
+        f.setRows([{ id: "a@example.com" }, { id: "b@example.com" }]);
+        expect(await execute(f.input)).toBe(lostReceipt ? "FAILED" : "COMPLETE");
+        if (lostReceipt) {
+          f.input.taskId = "meta-resume";
+          f.calls.length = 0;
+          expect(await execute(f.input)).toBe("COMPLETE");
+          expect(f.calls).not.toContain("reader");
+        }
+        f.input.taskId = "meta-second";
+        f.setRows([{ id: "b@example.com" }, { id: "c@example.com" }]);
+        expect(await execute(f.input)).toBe("COMPLETE");
+        expect(calls.map(c => c.method)).toEqual(["create", "POST", "POST", "DELETE"]);
+        expect(calls.slice(1).map(c => c.payload.data.length)).toEqual([2, 1, 1]);
+        f.input.taskId = "meta-empty";
+        f.setRows([]);
+        expect(await execute(f.input)).toBe("COMPLETE");
+        expect(calls.at(-1)).toMatchObject({ method: "DELETE" });
+        expect(calls.at(-1)!.payload.data).toHaveLength(2);
+        expect((await durable()).members).toHaveLength(0);
+        expect(token).not.toHaveBeenCalled();
+      } finally {
+        wire.mockRestore();
+      }
+    }
+  );
+  it("deduplicates Meta conversion source keys across runs without audience state or OAuth", async () => {
+    const f = fixture();
+    f.input.config.destination = { destinationType: "facebook-conversions", accessToken: "meta-token" };
+    f.input.config.model.cursor = undefined;
+    f.input.config.options = {
+      ...f.input.config.options,
+      stream: "conversions",
+      mode: "upsert",
+      mapping: { email: "id" },
+      streamOptions: { pixelId: "789", actionSource: "physical_store", eventName: "Lead" },
+    };
+    const token = vi.fn(async () => "unused-oauth");
+    f.input.adapters = createAdapterRegistry(token);
+    const uploads: any[][] = [];
+    const wire = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      expect(String(url)).toBe("https://graph.facebook.com/v26.0/789/events");
+      const body = JSON.parse(String(init!.body));
+      uploads.push(body.data);
+      return metaResponse({ events_received: body.data.length });
+    });
+    try {
+      f.setRows([{ id: "a@example.com" }, { id: "b@example.com" }]);
+      expect(await execute(f.input)).toBe("COMPLETE");
+      f.input.taskId = "meta-conversions-next";
+      f.setRows([{ id: "a@example.com" }, { id: "b@example.com" }, { id: "c@example.com" }]);
+      expect(await execute(f.input)).toBe("COMPLETE");
+      expect(uploads.map(batch => batch.length)).toEqual([2, 1]);
+      expect(token).not.toHaveBeenCalled();
+      expect(
+        (await admin.query("SELECT count(*) FROM newjitsu.source_state WHERE stream='_REVERSE_ETL_META_AUDIENCE_' "))
+          .rows[0].count
+      ).toBe("0");
+    } finally {
+      wire.mockRestore();
+    }
+  });
+});
+
+describe("OpenAI Ads Reverse ETL runner integration", () => {
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status }) as Awaited<ReturnType<typeof globalThis.fetch>>;
+  const openAiFixture = () => {
+    const f = fixture();
+    f.input.config.destination = { destinationType: "openai-ads", conversionsApiKey: "openai-key-secret" };
+    f.input.config.model.cursor = undefined;
+    f.input.config.options = {
+      ...f.input.config.options,
+      stream: "conversions",
+      mode: "upsert",
+      mapping: { email: "id" },
+      streamOptions: { pixelId: "px_runner", actionSource: "offline", eventType: "lead_created" },
+    };
+    f.input.adapters = createAdapterRegistry(vi.fn());
+    return f;
+  };
+  it("sends only new source keys to the pixel, with the key as a bearer token and no raw email on the wire", async () => {
+    const f = openAiFixture();
+    const sent: { url: string; auth: unknown; body: any }[] = [];
+    const wire = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const body = JSON.parse(String(init!.body));
+      sent.push({ url: String(url), auth: (init!.headers as Record<string, string>).Authorization, body });
+      return json({ accepted_events: body.events.length });
+    });
+    try {
+      f.setRows([{ id: "a@example.com" }, { id: "b@example.com" }]);
+      expect(await execute(f.input)).toBe("COMPLETE");
+      f.input.taskId = "openai-conversions-next";
+      f.setRows([{ id: "a@example.com" }, { id: "b@example.com" }, { id: "c@example.com" }]);
+      expect(await execute(f.input)).toBe("COMPLETE");
+      expect(sent.map(s => s.body.events.length)).toEqual([2, 1]);
+      expect(sent.every(s => s.url === "https://bzr.openai.com/v1/events?pid=px_runner")).toBe(true);
+      expect(sent.every(s => s.auth === "Bearer openai-key-secret")).toBe(true);
+      expect(sent.every(s => s.body.integration_source === "jitsu")).toBe(true);
+      const ids = sent.flatMap(s => s.body.events.map((e: any) => e.id));
+      expect(new Set(ids).size).toBe(3);
+      expect(JSON.stringify(sent)).not.toContain("@example.com");
+      const logs = (await taskLogs("task")) + (await taskLogs("openai-conversions-next"));
+      expect(logs).not.toContain("openai-key-secret");
+      expect(logs).not.toContain("@example.com");
+    } finally {
+      wire.mockRestore();
+    }
+  });
+  it("fails the run on a definite rejection with a controlled code and field path, not OpenAI's message", async () => {
+    const f = openAiFixture();
+    const wire = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      json(
+        {
+          error: {
+            message: "private detail a@example.com",
+            type: "invalid_request_error",
+            param: "events[0]",
+            code: "invalid_event",
+            errors: [{ message: "private detail", param: "events[0].type", code: "unknown_event_type" }],
+          },
+        },
+        400
+      )
+    );
+    try {
+      f.setRows([{ id: "a@example.com" }, { id: "b@example.com" }]);
+      expect(await execute(f.input)).toBe("FAILED");
+      expect(wire).toHaveBeenCalledTimes(1);
+      const error = String((await task()).error);
+      const logs = await taskLogs("task");
+      for (const text of [error, logs]) {
+        expect(text).not.toContain("private detail");
+        expect(text).not.toContain("@example.com");
+        expect(text).not.toContain("openai-key-secret");
+      }
+      expect(error).toContain("OPENAI_INVALID_EVENT");
+      expect(logs).toContain("2 confirmed submitted in 1 batches; 0 accepted, 0 pending processing, 2 rejected");
+    } finally {
+      wire.mockRestore();
+    }
+  });
+  it("stops on an unconfirmed delivery and never sends the batch again on the next run", async () => {
+    const f = openAiFixture();
+    const wire = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(json({ error: { message: "slow down", type: "rate_limit", code: null, param: null } }, 429));
+    try {
+      f.setRows([{ id: "a@example.com" }, { id: "b@example.com" }]);
+      expect(await execute(f.input)).toBe("FAILED");
+      expect(wire).toHaveBeenCalledTimes(1);
+      const error = String((await task()).error);
+      expect(error).toContain("did not confirm a submitted batch");
+      expect(error).toContain("do not reset sync state");
+      expect(error).not.toContain("slow down");
+      f.input.taskId = "openai-after-unconfirmed";
+      await execute(f.input);
+      expect(wire).toHaveBeenCalledTimes(1);
+    } finally {
+      wire.mockRestore();
+    }
+  });
+});
+
+describe("OpenAI Ads audience runner integration", () => {
+  const reply = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status }) as Awaited<ReturnType<typeof globalThis.fetch>>;
+  const audienceFixture = () => {
+    const f = fixture();
+    f.input.config.destination = { destinationType: "openai-ads", adsApiKey: "ads-key-secret" };
+    f.input.config.model.cursor = undefined;
+    f.input.config.options = {
+      ...f.input.config.options,
+      stream: "audience",
+      mode: "mirror",
+      mapping: { email: "id" },
+      streamOptions: { audience: { kind: "managed", name: "Test audience" }, exclusiveManagementConfirmed: true },
+    };
+    f.input.adapters = createAdapterRegistry(vi.fn());
+    return f;
+  };
+  /** OpenAI's audience API, answering at once: ready on create, operations succeeded on the first poll. */
+  const openAi = (
+    options: { loseAddResponses?: number; failOperations?: boolean; failFrom?: number; refuseSubmit?: number } = {}
+  ) => {
+    const audienceId = `caud_${"0".repeat(31)}1`;
+    let description = "";
+    let lose = options.loseAddResponses ?? 0;
+    const operations = new Map<string, { id: string; action: string; identifiers: any[]; fails: boolean }>();
+    const byKey = new Map<string, string>();
+    const requests: { method: string; path: string; key?: string }[] = [];
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const path = String(url).replace("https://api.ads.openai.com/v1", "");
+      const headers = init!.headers as Record<string, string>;
+      requests.push({ method: init!.method!, path, key: headers["Idempotency-Key"] });
+      expect(headers.Authorization).toBe("Bearer ads-key-secret");
+      if (path === "/ad_account") return reply({ id: "adacct_runner" });
+      if (path === "/custom_audiences" && init!.method === "POST") {
+        description = JSON.parse(String(init!.body)).description;
+        return reply({ id: audienceId, status: "ready", description });
+      }
+      if (path === `/custom_audiences/${audienceId}`) return reply({ id: audienceId, status: "ready", description });
+      const submit = path.match(new RegExp(`^/custom_audiences/${audienceId}/(add|remove)$`));
+      // Access revoked or the like: a definite refusal of the request itself, with OpenAI's error envelope.
+      if (submit && options.refuseSubmit)
+        return reply(
+          { error: { message: "private detail", type: "invalid_request_error", code: "permission_denied" } },
+          options.refuseSubmit
+        );
+      if (submit) {
+        const key = headers["Idempotency-Key"];
+        let id = byKey.get(key);
+        if (!id) {
+          id = `caudop_${operations.size + 1}`;
+          byKey.set(key, id);
+          // Whether an operation fails is fixed when it is created, as at OpenAI: a replay under the same key returns
+          // the same failed operation, whatever the fake's options say afterwards.
+          operations.set(id, {
+            id,
+            action: submit[1],
+            identifiers: JSON.parse(String(init!.body)).identifiers,
+            fails:
+              !!options.failOperations || (options.failFrom !== undefined && operations.size + 1 >= options.failFrom),
+          });
+        }
+        if (lose > 0) {
+          lose--;
+          throw new Error("Response lost after the request was applied");
+        }
+        return reply({ operation_id: id, custom_audience_id: audienceId, operation: submit[1], status: "processing" });
+      }
+      const poll = path.match(new RegExp(`^/custom_audiences/${audienceId}/operations/([^/]+)$`));
+      if (poll)
+        return reply({
+          operation_id: poll[1],
+          custom_audience_id: audienceId,
+          operation: operations.get(poll[1])?.action,
+          status: operations.get(poll[1])?.fails ? "failed" : "succeeded",
+          ...(operations.get(poll[1])?.fails
+            ? { failure_reason: { code: "audience_too_small", message: "private detail" } }
+            : {}),
+        });
+      throw new Error(`Unexpected OpenAI request ${init!.method} ${path}`);
+    });
+    return { fetch, requests, operations, options };
+  };
+  const sha = (value: string) => createHash("sha256").update(value).digest("hex");
+  const emails = (identifiers: any[]) => identifiers.map(i => i.identifier);
+
+  it("creates the audience once and mirrors snapshots, adding new members before removing missing ones", async () => {
+    const f = audienceFixture();
+    const wire = openAi();
+    try {
+      f.setRows([{ id: "a@example.com" }, { id: "b@example.com" }]);
+      expect(await execute(f.input)).toBe("COMPLETE");
+      f.input.taskId = "openai-audience-second";
+      f.setRows([{ id: "b@example.com" }, { id: "c@example.com" }]);
+      expect(await execute(f.input)).toBe("COMPLETE");
+      const sent = [...wire.operations.values()];
+      expect(sent.map(o => o.action)).toEqual(["add", "add", "remove"]);
+      expect(emails(sent[0].identifiers).sort()).toEqual([sha("a@example.com"), sha("b@example.com")].sort());
+      expect(emails(sent[1].identifiers)).toEqual([sha("c@example.com")]);
+      expect(emails(sent[2].identifiers)).toEqual([sha("a@example.com")]);
+      expect(wire.requests.filter(r => r.method === "POST" && r.path === "/custom_audiences")).toHaveLength(1);
+      f.input.taskId = "openai-audience-empty";
+      f.setRows([]);
+      expect(await execute(f.input)).toBe("COMPLETE");
+      expect([...wire.operations.values()].at(-1)).toMatchObject({ action: "remove" });
+      expect(emails([...wire.operations.values()].at(-1)!.identifiers).sort()).toEqual(
+        [sha("b@example.com"), sha("c@example.com")].sort()
+      );
+      expect((await durable()).members).toHaveLength(0);
+      const logs = (await taskLogs("task")) + (await taskLogs("openai-audience-second"));
+      expect(logs).not.toContain("ads-key-secret");
+      expect(logs).not.toContain("@example.com");
+      expect(JSON.stringify(wire.requests)).not.toContain("@example.com");
+    } finally {
+      wire.fetch.mockRestore();
+    }
+  });
+  it("keeps a member two rows share until both rows are gone: one identifier type means one member", async () => {
+    const f = audienceFixture();
+    f.input.config.options = { ...f.input.config.options, mapping: { email: "email" } };
+    const wire = openAi();
+    try {
+      f.setRows([
+        { id: "1", email: "shared@example.com" },
+        { id: "2", email: "shared@example.com" },
+      ]);
+      expect(await execute(f.input)).toBe("COMPLETE");
+      const added = [...wire.operations.values()].flatMap(o => emails(o.identifiers));
+      expect(added).toEqual([sha("shared@example.com")]);
+      f.input.taskId = "openai-audience-shared-one-row-gone";
+      f.setRows([{ id: "2", email: "shared@example.com" }]);
+      expect(await execute(f.input)).toBe("COMPLETE");
+      expect([...wire.operations.values()].map(o => o.action)).toEqual(["add"]);
+      f.input.taskId = "openai-audience-shared-both-gone";
+      f.setRows([]);
+      expect(await execute(f.input)).toBe("COMPLETE");
+      expect([...wire.operations.values()].map(o => o.action)).toEqual(["add", "remove"]);
+    } finally {
+      wire.fetch.mockRestore();
+    }
+  });
+  it("refuses a mirror that maps two identifier types, before reading the source or calling OpenAI", async () => {
+    const f = audienceFixture();
+    f.input.config.options = { ...f.input.config.options, mapping: { email: "id", phone: "id" } };
+    const wire = openAi();
+    try {
+      f.setRows([{ id: "a@example.com" }]);
+      f.calls.length = 0;
+      expect(await execute(f.input)).toBe("FAILED");
+      expect(String((await task()).error)).toContain("one identifier type");
+      expect(f.calls).not.toContain("reader");
+      expect(wire.requests).toHaveLength(0);
+    } finally {
+      wire.fetch.mockRestore();
+    }
+  });
+  it("recovers a lost submit response by replaying the same key, applying the batch once and not reading the source again", async () => {
+    const f = audienceFixture();
+    const wire = openAi({ loseAddResponses: 1 });
+    try {
+      f.setRows([{ id: "a@example.com" }, { id: "b@example.com" }]);
+      expect(await execute(f.input)).toBe("FAILED");
+      const stopped = String((await task()).error);
+      expect(stopped).toContain("Snapshot mirror stopped during delivery");
+      expect(stopped).toContain("do not reset sync state");
+      f.input.taskId = "openai-audience-resume";
+      f.calls.length = 0;
+      expect(await execute(f.input)).toBe("COMPLETE");
+      expect(f.calls).not.toContain("reader");
+      const adds = wire.requests.filter(r => r.path.endsWith("/add"));
+      expect(adds).toHaveLength(2);
+      expect(adds[1].key).toBe(adds[0].key);
+      expect(wire.operations.size).toBe(1);
+    } finally {
+      wire.fetch.mockRestore();
+    }
+  });
+  /** OpenAI is healthy again for NEW operations; the same fake keeps its audience, its marker and its failed operations. */
+  const heal = (wire: ReturnType<typeof openAi>) => {
+    wire.options.failOperations = false;
+    wire.options.failFrom = undefined;
+  };
+  const adds = (wire: ReturnType<typeof openAi>) =>
+    [...wire.operations.values()].map(o => `${o.action}:${o.identifiers.length}`);
+
+  it("fails the run when OpenAI reports an operation failed, with no provider text, key or address in the run", async () => {
+    const f = audienceFixture();
+    const wire = openAi({ failOperations: true });
+    try {
+      f.setRows([{ id: "a@example.com" }]);
+      expect(await execute(f.input)).toBe("FAILED");
+      const error = String((await task()).error);
+      const logs = await taskLogs("task");
+      for (const text of [error, logs]) {
+        expect(text).not.toContain("private detail");
+        expect(text).not.toContain("@example.com");
+        expect(text).not.toContain("ads-key-secret");
+      }
+      expect(error).toContain("do not reset");
+      expect(logs).toContain("part of it may have been applied");
+    } finally {
+      wire.fetch.mockRestore();
+    }
+  });
+  it("stays stopped after a failed operation: the next run replays it, reads nothing and creates no operation", async () => {
+    const f = audienceFixture();
+    const wire = openAi({ failOperations: true });
+    try {
+      f.setRows([{ id: "a@example.com" }]);
+      expect(await execute(f.input)).toBe("FAILED");
+      // OpenAI is healthy again and the member has left the model, but the failed Add may have applied part of its
+      // change. The run is not discarded: the next run replays the same request (the same operation comes back, still
+      // failed), reads nothing and sends no removal.
+      heal(wire);
+      f.input.taskId = "openai-audience-after-failed";
+      f.setRows([]);
+      f.calls.length = 0;
+      expect(await execute(f.input)).toBe("FAILED");
+      expect(f.calls).not.toContain("reader");
+      expect(adds(wire)).toEqual(["add:1"]);
+    } finally {
+      wire.fetch.mockRestore();
+    }
+  });
+  it("stays stopped after a failed Add in a later run, even when the member has left the model since", async () => {
+    const f = audienceFixture();
+    const wire = openAi();
+    try {
+      f.setRows([{ id: "a@example.com" }]);
+      expect(await execute(f.input)).toBe("COMPLETE");
+      // Run 2 adds b, and OpenAI reports the operation failed: part of it may have been applied.
+      wire.options.failOperations = true;
+      f.input.taskId = "openai-audience-failed-add";
+      f.setRows([{ id: "a@example.com" }, { id: "b@example.com" }]);
+      expect(await execute(f.input)).toBe("FAILED");
+      // b has left the model. If b was applied it must not be forgotten: no fresh read of the source, no completion.
+      heal(wire);
+      f.input.taskId = "openai-audience-after-failed-add";
+      f.setRows([{ id: "a@example.com" }]);
+      f.calls.length = 0;
+      expect({ outcome: await execute(f.input), readSource: f.calls.includes("reader") }).toEqual({
+        outcome: "FAILED",
+        readSource: false,
+      });
+      expect(adds(wire)).toEqual(["add:1", "add:1"]);
+    } finally {
+      wire.fetch.mockRestore();
+    }
+  });
+  it("stays stopped after a failed Remove: members that came back are not forgotten by a fresh read", async () => {
+    const f = audienceFixture();
+    const wire = openAi();
+    try {
+      f.setRows([{ id: "a@example.com" }, { id: "b@example.com" }]);
+      expect(await execute(f.input)).toBe("COMPLETE");
+      // Run 2 removes b; OpenAI reports the Remove failed, so b may or may not still be in the audience.
+      wire.options.failFrom = 2;
+      f.input.taskId = "openai-audience-failed-remove";
+      f.setRows([{ id: "a@example.com" }]);
+      expect(await execute(f.input)).toBe("FAILED");
+      heal(wire);
+      f.input.taskId = "openai-audience-after-failed-remove";
+      f.setRows([{ id: "a@example.com" }, { id: "b@example.com" }]);
+      f.calls.length = 0;
+      expect({ outcome: await execute(f.input), readSource: f.calls.includes("reader") }).toEqual({
+        outcome: "FAILED",
+        readSource: false,
+      });
+      expect(adds(wire)).toEqual(["add:2", "remove:1"]);
+    } finally {
+      wire.fetch.mockRestore();
+    }
+  });
+  it("stays stopped after the second of two batches fails: the first batch was accepted", async () => {
+    const f = audienceFixture();
+    // A journal record budget of 2 makes three members two Add batches, without thousands of rows (a 3,001-row
+    // version took over 30 s on a loaded CI runner, past the 10 s idle-in-transaction limit, and was cancelled).
+    const bounded = new Database(
+      {
+        host: container.getHost(),
+        port: container.getMappedPort(5432),
+        database: "runner_test",
+        user: "runner_runtime",
+        password: "runtime",
+      },
+      { ...storage, limits: { batchRecords: 2 } }
+    );
+    f.input.db = bounded;
+    const wire = openAi({ failFrom: 2 });
+    try {
+      f.setRows([{ id: "m0@example.com" }, { id: "m1@example.com" }, { id: "m2@example.com" }]);
+      expect(await execute(f.input)).toBe("FAILED");
+      // The first batch (2 members) was accepted, the second (1 member) failed.
+      expect(adds(wire)).toEqual(["add:2", "add:1"]);
+      heal(wire);
+      f.input.taskId = "openai-audience-after-failed-second-batch";
+      f.setRows([{ id: "m0@example.com" }]);
+      f.calls.length = 0;
+      expect({ outcome: await execute(f.input), readSource: f.calls.includes("reader") }).toEqual({
+        outcome: "FAILED",
+        readSource: false,
+      });
+      expect(adds(wire)).toEqual(["add:2", "add:1"]);
+    } finally {
+      wire.fetch.mockRestore();
+      await bounded.close();
+    }
+  });
+  it("keeps a refused replay uncertain: the original request may have been applied, so the member is still removed later", async () => {
+    const f = audienceFixture();
+    const wire = openAi({ loseAddResponses: 1 });
+    try {
+      // Run 1: the Add is applied at OpenAI but its answer is lost, so the batch is unknown.
+      f.setRows([{ id: "a@example.com" }]);
+      expect(await execute(f.input)).toBe("FAILED");
+      expect(adds(wire)).toEqual(["add:1"]);
+      // Run 2: recovery replays the request and OpenAI refuses it (access revoked, say). That does not show the original
+      // request applied nothing, so the batch must stay unknown, not become a rejection.
+      wire.options.refuseSubmit = 403;
+      f.input.taskId = "openai-audience-replay-refused";
+      expect(await execute(f.input)).toBe("FAILED");
+      // Access is back and the member has left the model. Recovery finishes the original run, and the member, applied by
+      // the original Add, is then removed.
+      wire.options.refuseSubmit = undefined;
+      f.setRows([]);
+      f.input.taskId = "openai-audience-replay-recovered";
+      await execute(f.input);
+      f.input.taskId = "openai-audience-after-recovered";
+      expect(await execute(f.input)).toBe("COMPLETE");
+      expect(adds(wire)).toEqual(["add:1", "remove:1"]);
+    } finally {
+      wire.fetch.mockRestore();
+    }
+  });
+  it("validates the first snapshot before creating the audience, so a wrong mapping stays correctable", async () => {
+    const f = audienceFixture();
+    const wire = openAi();
+    try {
+      // A value that is not an email: the mapping passes save-time validation but the first row cannot be normalized.
+      f.setRows([{ id: "not-an-email" }]);
+      expect(await execute(f.input)).toBe("FAILED");
+      expect(wire.requests.filter(r => r.method === "POST" && r.path === "/custom_audiences")).toHaveLength(0);
+      const state = await admin.query("SELECT count(*)::int AS n FROM newjitsu.source_state WHERE stream=$1", [
+        "_REVERSE_ETL_OPENAI_AUDIENCE_",
+      ]);
+      expect(state.rows[0].n).toBe(0);
+      // The user fixes the data (or the mapping): nothing was locked, and the next run creates the audience once.
+      f.input.taskId = "openai-audience-corrected";
+      f.setRows([{ id: "a@example.com" }]);
+      expect(await execute(f.input)).toBe("COMPLETE");
+      expect(wire.requests.filter(r => r.method === "POST" && r.path === "/custom_audiences")).toHaveLength(1);
+    } finally {
+      wire.fetch.mockRestore();
+    }
+  });
+});
+
 describe("runner-owned Google audience provisioning", () => {
+  it.each(["invalid-row", "duplicate-key", "source-failure", "identifier-type"])(
+    "validates the whole first snapshot before creating an audience: %s",
+    async scenario => {
+      const f = fixture();
+      f.input.config.destination = {
+        destinationType: "google-ads",
+        authorized: true,
+        oauthConnectionId: "destination.destination",
+        customerId: "1234567890",
+      };
+      f.input.config.options = {
+        ...f.input.config.options,
+        mode: "mirror",
+        mapping: { email: "email" },
+        streamOptions: {
+          audience: { kind: "managed", displayName: "Test" },
+          customerMatchTermsAccepted: true,
+          exclusiveManagementConfirmed: true,
+        },
+      };
+      f.input.adapters = createAdapterRegistry(async () => "token");
+      if (scenario === "identifier-type") f.input.config.options.streamOptions.identifierType = "CRM_ID";
+      const inputRows = [
+        { id: "a", email: "good@example.com" },
+        {
+          id: scenario === "duplicate-key" ? "a" : "b",
+          email: scenario === "invalid-row" ? "invalid" : "valid@example.com",
+        },
+      ];
+      f.setRows(inputRows);
+      if (scenario === "source-failure") {
+        const reader = f.input.reader;
+        f.input.reader = config => {
+          const original = reader(config);
+          return {
+            ...original,
+            stream: async function* (model, after, signal) {
+              yield* original.stream(model, after, signal);
+              throw new Error("private SQL error");
+            },
+          };
+        };
+      }
+      const wire = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected Google call"));
+      try {
+        expect(await execute(f.input)).toBe("FAILED");
+        expect(wire).not.toHaveBeenCalled();
+        expect(
+          (await admin.query("SELECT count(*) FROM newjitsu.source_state WHERE stream=$1", [googleAudienceStateStream]))
+            .rows[0].count
+        ).toBe("0");
+        expect(await control()).toBeUndefined();
+        expect(await taskLogs("task")).not.toContain("private SQL");
+      } finally {
+        wire.mockRestore();
+      }
+    }
+  );
   it("does not persist an impossible mobile audience creation intent", async () => {
     const f = fixture();
     f.input.config.destination = {
@@ -222,6 +900,7 @@ describe("runner-owned Google audience provisioning", () => {
       });
       try {
         expect(await execute(f.input)).toBe(scenario === "normal" ? "COMPLETE" : "FAILED");
+        expect(f.calls.filter(call => call === "reader")).toHaveLength(1);
         expect((await saved()).phase).toBe(
           scenario === "normal" ? "ready" : scenario === "oauth-failure" ? "prepared" : "submitting"
         );
@@ -322,7 +1001,7 @@ function fixture() {
   let pending = false;
   let failInit = false;
   let failBatch = false;
-  let rows = [{ id: "a" }, { id: "b" }];
+  let rows: { id: string; email?: string }[] = [{ id: "a" }, { id: "b" }];
   const writer = (ctx: ReverseEtlContext<JsonObject, JsonObject>) => ({
     init: async () => {
       calls.push("init");
@@ -498,6 +1177,214 @@ function asynchronousFixture() {
   });
   return { ...f, receipts };
 }
+
+describe("retention bucket routing through the run loop", () => {
+  // With a retention bucket the projected effects, which stay in the main store, must hold no row data (as for webhook).
+  const payloadFree = (f: ReturnType<typeof fixture>) => {
+    f.adapter.project = (_action, row: any) => [
+      { identity: createHash("sha256").update(String(row.id)).digest("hex"), upsert: {}, remove: {} },
+    ];
+  };
+  const decoded = (store: MemoryObjects) =>
+    [...store.objects.entries()].map(([key, value]) => ({
+      key,
+      value: JSON.parse(gunzipSync(value).toString()).value as any,
+    }));
+  // A batch carries rows either inline (no retention bucket) or as a separate artifact; the manifest has null rows.
+  const carriesRows = (value: any) =>
+    (Array.isArray(value?.rows) && value.rows.length > 0) ||
+    !!value?.batch?.records?.some((record: any) => record.row !== null && record.row !== undefined);
+  function retentionDb(main: MemoryObjects, retention: MemoryObjects) {
+    return new Database(
+      {
+        host: container.getHost(),
+        port: container.getMappedPort(5432),
+        database: "runner_test",
+        user: "runner_runtime",
+        password: "runtime",
+      },
+      { objectStorage: { store: main, signal: new AbortController().signal, retention } }
+    );
+  }
+
+  it("stores the rows, and only the rows, in the retention bucket", async () => {
+    const main = new MemoryObjects(),
+      retention = new MemoryObjects(),
+      rdb = retentionDb(main, retention);
+    try {
+      const f = fixture();
+      payloadFree(f);
+      f.input.db = rdb;
+      expect(await execute(f.input)).toBe("COMPLETE");
+      const kept = decoded(retention);
+      expect(kept.length).toBeGreaterThan(0);
+      expect(kept.every(object => object.key.startsWith("r1/") && Array.isArray(object.value.rows))).toBe(true);
+      expect(kept.flatMap(object => object.value.rows.map((row: any) => row.id)).sort()).toEqual(["a", "b"]);
+      const rest = decoded(main);
+      expect(rest.length).toBeGreaterThan(0);
+      expect(rest.every(object => object.key.startsWith("v1/") && !carriesRows(object.value))).toBe(true);
+      // The batch manifest stays in the main store, with its rows replaced by a reference.
+      const manifests = rest.filter(object => object.value?.batch?.records);
+      expect(manifests.length).toBeGreaterThan(0);
+      expect(
+        manifests.every(object => object.value.rows && object.value.batch.records.every((r: any) => r.row === null))
+      ).toBe(true);
+    } finally {
+      await rdb.close();
+    }
+  });
+
+  it("a destination whose projections hold row data is refused with a readable message when retention is configured", async () => {
+    const main = new MemoryObjects(),
+      retention = new MemoryObjects(),
+      rdb = retentionDb(main, retention);
+    try {
+      const f = fixture(); // the default projection keeps the row in the effects, which would never expire
+      f.input.db = rdb;
+      expect(await execute(f.input)).toBe("FAILED");
+      expect((await task()).error).toContain("cannot expire");
+      expect(retention.objects.size).toBe(0);
+      expect(f.calls).not.toContain("upsert");
+    } finally {
+      await rdb.close();
+    }
+  });
+
+  it("a run without a retention bucket stores everything in the main bucket, as before", async () => {
+    const main = new MemoryObjects(),
+      rdb = retentionDb(main, undefined as any);
+    try {
+      const f = fixture();
+      payloadFree(f);
+      f.input.db = rdb;
+      expect(await execute(f.input)).toBe("COMPLETE");
+      const all = decoded(main);
+      expect(all.every(object => object.key.startsWith("v1/"))).toBe(true);
+      expect(all.some(object => carriesRows(object.value))).toBe(true);
+    } finally {
+      await rdb.close();
+    }
+  });
+
+  it("after the retention window the next run still works: only an unresolved batch needs its rows", async () => {
+    const main = new MemoryObjects(),
+      retention = new MemoryObjects(),
+      rdb = retentionDb(main, retention);
+    try {
+      const f = fixture();
+      payloadFree(f);
+      f.input.db = rdb;
+      expect(await execute(f.input)).toBe("COMPLETE");
+      expect(retention.objects.size).toBeGreaterThan(0);
+      retention.objects.clear(); // the bucket's lifecycle rule has deleted every expired row object
+      f.input = { ...f.input, taskId: "task-after-expiry" };
+      expect(await execute(f.input)).toBe("COMPLETE");
+      // The new run wrote its own rows; the expired objects were never needed.
+      expect(retention.objects.size).toBeGreaterThan(0);
+    } finally {
+      await rdb.close();
+    }
+  });
+
+  it("a poison record stops the run; after its rows expire and the endpoint is fixed the next run delivers everything", async () => {
+    const main = new MemoryObjects(),
+      retention = new MemoryObjects(),
+      rdb = retentionDb(main, retention);
+    try {
+      const f = fixture();
+      payloadFree(f);
+      f.input.db = rdb;
+      // First run: the destination rejects one record, which stops the run (a rejected batch stays in the head).
+      const createWriter = f.adapter.stream.createWriter;
+      f.adapter.stream.createWriter = async ctx => {
+        const writer = await createWriter(ctx);
+        return {
+          ...writer,
+          upsert: async batch => ({
+            outcomes: batch.records.map((record, i) =>
+              i === 0
+                ? {
+                    operationId: record.operationId,
+                    status: "rejected" as const,
+                    code: "invalid",
+                    safeReason: "Invalid",
+                  }
+                : { operationId: record.operationId, status: "accepted" as const }
+            ),
+          }),
+        };
+      };
+      expect(await execute(f.input)).toBe("FAILED");
+      expect(retention.objects.size).toBeGreaterThan(0);
+      // The window passes before anyone fixes the endpoint: the bucket's lifecycle rule deletes the rows.
+      retention.objects.clear();
+      // Endpoint fixed. The next scheduled run must not need the expired rows.
+      f.adapter.stream.createWriter = createWriter;
+      f.writes.length = 0;
+      f.input = { ...f.input, taskId: "task-after-fix" };
+      expect(await execute(f.input)).toBe("COMPLETE");
+      expect(f.writes.flatMap(batch => batch.records.map(record => (record.row as any).id)).sort()).toEqual(["a", "b"]);
+    } finally {
+      await rdb.close();
+    }
+  });
+
+  it("replay refuses rows that do not match the batch manifest instead of sending them", async () => {
+    const main = new MemoryObjects(),
+      retention = new MemoryObjects(),
+      rdb = retentionDb(main, retention);
+    // A writer bug: the stored rows artifact is internally valid but is not the batch the manifest describes.
+    const original = Artifacts.prototype.put;
+    const spy = vi
+      .spyOn(Artifacts.prototype, "put")
+      .mockImplementation(function (this: Artifacts, value: any, kind?: any) {
+        return original.call(
+          this,
+          kind === "rows" ? { rows: value.rows.map(() => ({ id: "not-the-batch" })) } : value,
+          kind
+        );
+      });
+    try {
+      const f = fixture();
+      payloadFree(f);
+      f.input.db = rdb;
+      f.setFailBatch(); // leaves the batch unknown, so the next run must replay it
+      expect(await execute(f.input)).toBe("FAILED");
+      spy.mockRestore();
+      f.input = { ...f.input, taskId: "task-replay" };
+      f.calls.length = 0;
+      expect(await execute(f.input)).toBe("FAILED");
+      // Stopped before the provider was asked to replay anything.
+      expect(f.calls).not.toContain("reconcile");
+      expect(f.writes.every(batch => batch.records.every(record => (record.row as any).id !== "not-the-batch"))).toBe(
+        true
+      );
+    } finally {
+      spy.mockRestore();
+      await rdb.close();
+    }
+  });
+
+  it("a batch that is still unresolved when its rows expire blocks delivery with the recovery message", async () => {
+    const main = new MemoryObjects(),
+      retention = new MemoryObjects(),
+      rdb = retentionDb(main, retention);
+    try {
+      const f = fixture();
+      payloadFree(f);
+      f.input.db = rdb;
+      f.setFailBatch(); // the destination loses the response: the batch is left unknown
+      expect(await execute(f.input)).toBe("FAILED");
+      retention.objects.clear();
+      f.input = { ...f.input, taskId: "task-after-expiry" }; // the next scheduled run starts recovery, as in production
+      const result = await execute(f.input);
+      expect(result).toBe("FAILED");
+      expect((await task("task-after-expiry")).error).toContain("Saved sync data is missing or unreadable");
+    } finally {
+      await rdb.close();
+    }
+  });
+});
 
 describe("executable runner", () => {
   it("records actionable duplicate-identity failures in task details and logs without member values", async () => {
@@ -992,22 +1879,32 @@ describe("executable runner", () => {
     await execute(f.input);
     await makeDue();
     await admin.query(
-      `UPDATE newjitsu.source_task SET metrics=jsonb_set(metrics,'{reverseRecovery,deadline}',to_jsonb('2000-01-02T00:00:00.000Z'::text))`
+      `UPDATE newjitsu.source_task SET metrics=jsonb_set(jsonb_set(metrics,'{reverseRecovery,startedAt}',to_jsonb('2000-01-01T00:00:00.000Z'::text)),'{reverseRecovery,deadline}',to_jsonb('2000-01-03T00:00:00.000Z'::text))`
     );
     f.input.trigger = "recovery";
     f.input.recoveryOf = "task";
     f.input.taskId = "last-check";
-    expect(await execute(f.input)).toBe("FAILED");
-    expect((await task()).error).toContain("after 24 hours");
+    expect(await execute(f.input)).toBe("PENDING");
+    expect((await task()).description).toContain("after 48 hours");
+    expect((await task()).error).toBeNull();
+    expect((await task()).metrics.reverseRecovery.suspended).toBe(true);
     expect((await control()).phase).toBe("batches_pending");
     expect((await durable()).batches.length).toBe(1);
-    expect((await admin.query("SELECT 1 FROM newjitsu.source_task WHERE status='PENDING'")).rowCount).toBe(0);
+    expect((await admin.query("SELECT 1 FROM newjitsu.source_task WHERE status='PENDING'")).rowCount).toBe(1);
+    const expiredSchedule = (await task()).metrics.reverseRecovery;
+    await admin.query(
+      `UPDATE newjitsu.source_task SET metrics=jsonb_set(metrics,'{reverseRecovery,suspended}','false') WHERE task_id='task'`
+    );
+    f.input.taskId = "explicit-after-deadline";
+    expect(await execute(f.input)).toBe("PENDING");
+    expect((await task()).metrics.reverseRecovery).toEqual(expiredSchedule);
+    expect(f.writes).toHaveLength(1);
     // A new extraction has its own deadline; it does not reopen this expired run.
     f.input.trigger = "manual";
     f.input.taskId = "manual-after-timeout";
     delete f.input.recoveryOf;
     expect(await execute(f.input)).toBe("PENDING");
-    expect((await task()).status).toBe("FAILED");
+    expect((await task()).status).toBe("PENDING");
   });
   it("still cleans up incomplete legacy finish-staged sessions through verified abort", async () => {
     const f = asynchronousFixture();
@@ -1120,15 +2017,28 @@ describe("executable runner", () => {
     expect(await execute(f.input)).toBe("FAILED");
     expect(await task("do-not-duplicate-pending")).toBeUndefined();
   });
-  it("does not open persistence or start a task when Kubernetes admission is denied", async () => {
+  it("records lease contention without opening delivery persistence", async () => {
     const f = fixture();
     f.input.lease.acquire = async () => {
-      throw new Error("Another worker holds the lease");
+      throw new Error("Reverse sync already running");
     };
     expect(await execute(f.input)).toBe("FAILED");
     expect(await control()).toBeUndefined();
-    expect(await task()).toBeUndefined();
+    expect(await task()).toMatchObject({ status: "FAILED" });
+    const logs = (await admin.query("SELECT message FROM newjitsu.task_log WHERE task_id=$1", [f.input.taskId])).rows;
+    expect(logs).toHaveLength(1);
+    expect(logs[0].message).toContain("Another worker is running this sync");
     expect(f.calls).toEqual([]);
+  });
+  it("does not overwrite an existing task when a duplicate worker loses admission", async () => {
+    const f = fixture();
+    expect(await execute(f.input)).toBe("COMPLETE");
+    const before = await task();
+    f.input.lease.acquire = async () => {
+      throw new Error("Reverse sync already running");
+    };
+    expect(await execute(f.input)).toBe("FAILED");
+    expect(await task()).toEqual(before);
   });
   it("shares an in-flight heartbeat renewal when slow provisioning finishes", async () => {
     const f = fixture();
@@ -1235,7 +2145,7 @@ describe("executable runner", () => {
     expect(await execute(f.input)).toBe("PENDING");
     const initialLogs = await taskLogs("diff");
     expect(initialLogs).toContain(
-      "2 previously acknowledged members; 1 new, 0 changed, 0 unchanged due for expiry refresh, 1 unchanged skipped, 1 to remove"
+      "2 baseline members; 1 new, 0 changed, 0 unchanged due for expiry refresh, 0 unconfirmed requiring refresh, 1 unchanged skipped, 1 to remove"
     );
     expect(initialLogs).toContain("3 source rows, 2 unique members, 3 projected members, 1 duplicates collapsed");
     expect(initialLogs).toContain("1 confirmed submitted in 1 batches; 0 accepted, 1 pending");
@@ -1249,7 +2159,7 @@ describe("executable runner", () => {
     expect(await execute(f.input)).toBe("COMPLETE");
     const resumedLogs = await taskLogs("diff");
     expect(resumedLogs).toContain("warehouse SQL is not re-read");
-    expect(resumedLogs).toContain("2 previously acknowledged members; 1 new");
+    expect(resumedLogs).toContain("2 baseline members; 1 new");
     expect(resumedLogs).toContain("Removals: 1 confirmed submitted in 1 batches; 1 accepted, 0 pending");
     expect(resumedLogs.match(/Delivery totals/g)).toHaveLength(2);
     expect(resumedLogs).toContain("Preparing 1 removals.");
@@ -1304,6 +2214,48 @@ describe("executable runner", () => {
     expect(await execute(f.input)).toBe("FAILED");
     expect(f.calls).toEqual(["lease", "release"]);
     expect((await task()).status).toBe("FAILED");
+  });
+  describe("retention changed between startup and admission", () => {
+    // The object storage is fixed from the startup configuration, but retention is outside the revision hash, so an
+    // admitted configuration with a different retention bucket must not run with the old storage choice.
+    const admitting = (startup: { bucket: string } | undefined, admitted: { bucket: string } | undefined) => {
+      const f = fixture();
+      f.input.config = { ...f.input.config, ...(startup ? { retention: startup } : {}) };
+      f.input.admit = async () => ({
+        ...f.input.config,
+        ...(admitted ? { retention: admitted } : { retention: undefined }),
+      });
+      return f;
+    };
+    it.each([
+      // The only bucket a run may name is its own workspace's (the fixture's workspace is "workspace").
+      ["enabled after startup", undefined, { bucket: "jitsu-retl-workspace" }],
+      ["disabled after startup", { bucket: "jitsu-retl-workspace" }, undefined],
+    ])(
+      "refuses a run when retention was %s, before anything is constructed or sent",
+      async (_name, startup, admitted) => {
+        const f = admitting(startup, admitted);
+        expect(await execute(f.input)).toBe("FAILED");
+        expect(f.calls).toEqual(["lease", "release"]);
+        expect((await task()).error).toContain("retention settings changed");
+      }
+    );
+    it("refuses retention on a mirror run at admission, before anything is extracted or stored", async () => {
+      // A mirror seals its full snapshot, with the projected provider data, before its first batch, so the per-batch guard
+      // would be too late: the combination is refused up front.
+      const f = fixture();
+      f.input.config = {
+        ...f.input.config,
+        options: { ...f.input.config.options, mode: "mirror" },
+        retention: { bucket: "jitsu-retl-workspace" },
+      };
+      expect(await execute(f.input)).toBe("FAILED");
+      expect(f.calls).toEqual(["lease", "release"]);
+      expect((await task()).error).toContain("snapshot of its data that cannot expire");
+    });
+    it("admits a run whose retention is unchanged, or absent on both sides", async () => {
+      expect(await execute(admitting(undefined, undefined).input)).toBe("COMPLETE");
+    });
   });
   it("does not admit missing provider bindings", async () => {
     const f = fixture();
@@ -1439,12 +2391,16 @@ describe("executable runner", () => {
       f.input.taskId = "refresh";
       expect(await execute(f.input)).toBe("PENDING");
       expect(submits).toBe(2);
-      expect(await taskLogs("refresh")).toContain("1 unchanged due for expiry refresh, 0 unchanged skipped");
+      expect(await taskLogs("refresh")).toContain(
+        "1 unchanged due for expiry refresh, 0 unconfirmed requiring refresh, 0 unchanged skipped"
+      );
       expect(bodies[1]).toEqual(bodies[0]);
       expect(JSON.stringify(bodies)).not.toContain("Private.Person");
       await refresh(f, "refresh-resume", "refresh");
       expect(await execute(f.input)).toBe("COMPLETE");
-      expect(await taskLogs("refresh")).toContain("1 unchanged due for expiry refresh, 0 unchanged skipped");
+      expect(await taskLogs("refresh")).toContain(
+        "1 unchanged due for expiry refresh, 0 unconfirmed requiring refresh, 0 unchanged skipped"
+      );
       expect(await taskLogs("refresh")).toContain("1 confirmed submitted in 1 batches; 1 accepted, 0 pending");
     } finally {
       wire.mockRestore();
@@ -1767,5 +2723,786 @@ describe("executable runner", () => {
     expect(f.calls).not.toContain("init");
     expect((await control()).phase).toBe("init_prepared");
     expect((await task()).error).toContain("ownership");
+  });
+});
+
+describe("rejection reporting", () => {
+  const rejectEverything = (
+    f: ReturnType<typeof fixture>,
+    code: string,
+    details?: Array<{ reason: string; field?: string }>
+  ) => {
+    const create = f.adapter.stream.createWriter;
+    f.adapter.stream.createWriter = async ctx => {
+      const writer = await create(ctx);
+      writer.upsert = async batch => ({
+        outcomes: batch.records.map(row => ({
+          operationId: row.operationId,
+          status: "rejected" as const,
+          code,
+          safeReason: "HTTP 422 with private-token in the body",
+          ...(details ? { details } : {}),
+        })),
+      });
+      return writer;
+    };
+  };
+  it("persists structured provider details in both the task error and ERROR log", async () => {
+    const f = fixture();
+    rejectEverything(f, "GOOGLE_HTTP_400_INVALID_ARGUMENT", [
+      { reason: "INVALID_CURRENCY_CODE", field: "events[0].currency" },
+    ]);
+    expect(await execute(f.input)).toBe("FAILED");
+    const error = (await task()).error as string;
+    expect(error).toContain("events[0].currency: INVALID_CURRENCY_CODE");
+    const logs = await admin.query("SELECT message FROM newjitsu.task_log WHERE task_id=$1 AND level='ERROR'", [
+      f.input.taskId,
+    ]);
+    expect(logs.rows.some(row => row.message === error)).toBe(true);
+    expect(await taskLogs("task")).not.toContain("private-token");
+  });
+  it("shows the rejection code in the task error and never the provider's text", async () => {
+    const f = fixture();
+    rejectEverything(f, "http_422");
+    expect(await execute(f.input)).toBe("FAILED");
+    const error = (await task()).error as string;
+    expect(error).toContain("The destination rejected a row, so the sync stopped.");
+    expect(error).toContain("Reason code: http_422.");
+    expect(error).not.toContain("identifier mappings");
+    expect(error).not.toContain("private-token");
+    expect(await taskLogs("task")).not.toContain("private-token");
+  });
+  it("shows the rejection code when recovery of an unresolved batch finds a rejected row", async () => {
+    const f = fixture();
+    f.setFailBatch(); // the response was lost: the batch is left unresolved
+    expect(await execute(f.input)).toBe("FAILED");
+    const recovery = f.adapter.recovery!;
+    // reconciliation learns the destination's answer: the row was rejected
+    f.adapter.recovery = providerState => ({
+      ...recovery(providerState),
+      reconcileBatch: async batch => ({
+        outcomes: batch.records.map(row => ({
+          operationId: row.operationId,
+          status: "rejected" as const,
+          code: "http_422",
+          safeReason: "HTTP 422 with private-token in the body",
+        })),
+      }),
+    });
+    f.input = { ...f.input, taskId: "recovery" };
+    expect(await execute(f.input)).toBe("FAILED");
+    const error = (await task("recovery")).error as string;
+    expect(error).toContain("The destination rejected a row, so the sync stopped.");
+    expect(error).toContain("Reason code: http_422.");
+    expect(error).not.toContain("private-token");
+  });
+  it("shows the rejection code when a mirror run's recovery finds a rejected row", async () => {
+    const f = fixture();
+    f.input.config.options = { ...f.input.config.options, mode: "mirror" };
+    f.setFailBatch();
+    expect(await execute(f.input)).toBe("FAILED");
+    const recovery = f.adapter.recovery!;
+    f.adapter.recovery = providerState => ({
+      ...recovery(providerState),
+      reconcileBatch: async batch => ({
+        outcomes: batch.records.map(row => ({
+          operationId: row.operationId,
+          status: "rejected" as const,
+          code: "http_422",
+          safeReason: "HTTP 422 with private-token in the body",
+        })),
+      }),
+    });
+    f.input = { ...f.input, taskId: "recovery" };
+    expect(await execute(f.input)).toBe("FAILED");
+    const error = (await task("recovery")).error as string;
+    expect(error).toContain("The destination rejected a row, so the sync stopped.");
+    expect(error).toContain("Reason code: http_422.");
+    expect(error).not.toContain("private-token");
+  });
+  it("the run that cleans up after a rejected batch was acknowledged still shows its reason code", async () => {
+    const f = fixture();
+    f.setFailBatch(); // unresolved batch
+    expect(await execute(f.input)).toBe("FAILED");
+    const recovery = f.adapter.recovery!;
+    f.adapter.recovery = providerState => ({
+      ...recovery(providerState),
+      reconcileBatch: async batch => ({
+        outcomes: batch.records.map(row => ({
+          operationId: row.operationId,
+          status: "rejected" as const,
+          code: "http_422",
+          safeReason: "HTTP 422 with private-token in the body",
+          details: [{ reason: "INVALID_CURRENCY_CODE", field: "events[0].currency" }],
+        })),
+      }),
+    });
+    f.input = { ...f.input, taskId: "recovery-1" };
+    expect(await execute(f.input)).toBe("FAILED"); // the rejection is acknowledged durably, with its code shown
+    // The next run finds the rejection already saved: it cleans up and restarts, and must not lose the code. Raising here
+    // again would make recovery fail every time, so the code is added to the cleanup message instead.
+    f.input = { ...f.input, taskId: "recovery-2" };
+    f.calls.length = 0;
+    expect(await execute(f.input)).toBe("FAILED");
+    expect(f.calls).toContain("reconcileAbort");
+    const error = (await task("recovery-2")).error as string;
+    expect(error).toContain("Recovery completed cleanup; next run will restart extraction");
+    expect(error).toContain("Reason code: http_422.");
+    expect(error).toContain("events[0].currency: INVALID_CURRENCY_CODE");
+    expect(error).not.toContain("private-token");
+    // and the sync is not stuck: the run after that completes (the destination is healthy again)
+    const create = f.adapter.stream.createWriter;
+    f.adapter.stream.createWriter = async ctx => {
+      const writer = await create(ctx);
+      writer.upsert = async batch => accepted(batch);
+      return writer;
+    };
+    f.input = { ...f.input, taskId: "recovery-3" };
+    expect(await execute(f.input)).toBe("COMPLETE");
+  });
+  it("shows the rejection code for a mirror run too", async () => {
+    const f = fixture();
+    rejectEverything(f, "http_422");
+    f.input.config.options = { ...f.input.config.options, mode: "mirror" };
+    expect(await execute(f.input)).toBe("FAILED");
+    const error = (await task()).error as string;
+    expect(error).toContain("The destination rejected a row, so the sync stopped.");
+    expect(error).toContain("Reason code: http_422.");
+    expect(error).not.toContain("private-token");
+  });
+  it("drops a malformed code instead of showing it", async () => {
+    const f = fixture();
+    rejectEverything(f, "Bearer private-token");
+    expect(await execute(f.input)).toBe("FAILED");
+    const error = (await task()).error as string;
+    expect(error).toContain("The destination rejected a row, so the sync stopped.");
+    expect(error).not.toContain("Reason code");
+    expect(error).not.toContain("private-token");
+  });
+  it("describes delivery counts without Google-specific wording", async () => {
+    const f = fixture();
+    expect(await execute(f.input)).toBe("COMPLETE");
+    const logs = await taskLogs("task");
+    expect(logs).toContain("Delivery counts describe records the destination's API accepted");
+    expect(logs).not.toContain("Google");
+  });
+});
+
+describe("webhook destination through the runner", () => {
+  let server: http.Server;
+  let received: any[];
+  let status: number;
+  beforeEach(async () => {
+    received = [];
+    status = 200;
+    server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", chunk => chunks.push(chunk));
+      req.on("end", () => {
+        received.push({ headers: req.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+        res.statusCode = status;
+        res.end();
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  });
+  afterEach(() => new Promise<void>(resolve => server.close(() => resolve())));
+
+  function webhookFixture() {
+    const f = fixture();
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/hook`;
+    f.input.config.destination = { destinationType: "webhook", url, method: "POST" };
+    f.input.config.options = {
+      ...f.input.config.options,
+      stream: "rows",
+      mode: "upsert",
+      mapping: { id: "id" },
+      streamOptions: { deliveryAttested: true, allowInsecureHttp: true },
+    };
+    f.setRows([{ id: "a" }, { id: "b" }, { id: "c" }]);
+    // The test server is on loopback, which the real guard refuses; everything else is the production delivery path.
+    const deps = {
+      ...defaultDeliveryDeps,
+      send: createGuardedRequest({ isBlocked: () => false }),
+      sleep: async () => {},
+    };
+    f.input.adapters = new Map([["webhook", cfg => createWebhookRuntime(cfg as any, undefined, deps)]]);
+    return f;
+  }
+
+  it("delivers every row once, in the documented envelope", async () => {
+    const f = webhookFixture();
+    expect(await execute(f.input)).toBe("COMPLETE");
+    const records = received.flatMap(r => r.body.records);
+    expect(records.map((r: any) => r.data.id).sort()).toEqual(["a", "b", "c"]);
+    expect(received[0].body).toMatchObject({ syncId: "sync" });
+    expect(records.every((r: any) => r.operation === "upsert" && r.idempotencyKey)).toBe(true);
+  });
+
+  it("a long URL (for example one that carries a token in its query string) does not stop the run from starting", async () => {
+    const f = webhookFixture();
+    const long = `${f.input.config.destination.url}?token=${"t".repeat(700)}`;
+    f.input.config.destination = { ...f.input.config.destination, url: long };
+    expect(await execute(f.input)).toBe("COMPLETE");
+    expect(received.flatMap(r => r.body.records).length).toBe(3);
+  });
+
+  it("stops at a rejected record with its reason code, then re-sends the same keys on the next run", async () => {
+    const f = webhookFixture();
+    status = 400;
+    expect(await execute(f.input)).toBe("FAILED");
+    expect((await task()).error).toContain("Reason code: http_400");
+    const firstKeys = received.flatMap(r => r.body.records.map((x: any) => x.idempotencyKey)).sort();
+    received.length = 0;
+    status = 200;
+    f.input = { ...f.input, taskId: "task-2" };
+    expect(await execute(f.input)).toBe("COMPLETE");
+    const secondKeys = received.flatMap(r => r.body.records.map((x: any) => x.idempotencyKey)).sort();
+    expect([...new Set(secondKeys)]).toEqual([...new Set(firstKeys)]);
+  });
+
+  it("an unreachable endpoint fails the run with a readable code and no thrown crash", async () => {
+    const f = webhookFixture();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    server = http.createServer();
+    expect(await execute(f.input)).toBe("FAILED");
+    expect((await task()).error).toMatch(/Reason code: (unconfirmed|connection_error)/);
+  });
+  describe("Postgres column types arrive as plain JSON", () => {
+    // [name, column type, value expression, expected JSON value as received by the endpoint]
+    // Expectations were reviewed one by one against the plan's type table (H11): types that fail a run without
+    // conversion (float NaN/Infinity, interval, bytea) must be converted. The warehouse reader also
+    // preserves exact numeric arrays; JSON payloads intentionally use native JS values.
+    const cases: Array<[string, string, string, unknown]> = [
+      ["int4", "int4", "42", 42],
+      ["int8", "int8", "123456789012345678", "123456789012345678"],
+      ["numeric", "numeric", "1.50", "1.50"],
+      ["float8", "float8", "1.25", 1.25],
+      ["float4", "float4", "1.5", 1.5],
+      ["float8 NaN", "float8", "'NaN'", "NaN"],
+      ["float8 Infinity", "float8", "'Infinity'", "Infinity"],
+      ["float8 -Infinity", "float8", "'-Infinity'", "-Infinity"],
+      ["float4 NaN", "float4", "'NaN'", "NaN"],
+      ["numeric NaN", "numeric", "'NaN'", "NaN"],
+      ["bool", "bool", "true", true],
+      ["text", "text", "'héllo'", "héllo"],
+      ["char(3)", "char(3)", "'a'", "a  "],
+      ["null", "text", "NULL", null],
+      ["date", "date", "'2026-01-01'", "2026-01-01"],
+      ["timestamp", "timestamp", "'2026-01-01 12:00:00.123456'", "2026-01-01 12:00:00.123456"],
+      ["timestamptz", "timestamptz", "'2026-01-01 12:00:00+00'", "2026-01-01 12:00:00+00"],
+      ["timestamptz infinity", "timestamptz", "'infinity'", "infinity"],
+      ["time", "time", "'12:34:56'", "12:34:56"],
+      ["interval", "interval", "'1 day 02:03:04'", "P0Y0M1DT2H3M4S"],
+      ["uuid", "uuid", "'11111111-2222-3333-4444-555555555555'", "11111111-2222-3333-4444-555555555555"],
+      ["json", "json", `'{"a":[1,2]}'`, { a: [1, 2] }],
+      ["jsonb", "jsonb", `'{"a":[1,2]}'`, { a: [1, 2] }],
+      ["json JS number", "json", `'{"id":9007199254740993}'`, { id: 9007199254740992 }],
+      ["jsonb JS number", "jsonb", `'{"id":9007199254740993}'`, { id: 9007199254740992 }],
+      ["int[]", "int[]", "ARRAY[1,2,3]", [1, 2, 3]],
+      ["text[]", "text[]", "ARRAY['a','b']", ["a", "b"]],
+      ["int8[]", "int8[]", "ARRAY[9007199254740993]", ["9007199254740993"]],
+      ["numeric[]", "numeric[]", "ARRAY[1.5,2.5]", ["1.5", "2.5"]],
+      ["bytea", "bytea", "'\\xdeadbeef'", "3q2+7w=="],
+      ["bytea[]", "bytea[]", "ARRAY['\\xde'::bytea]", ["3g=="]],
+      ["interval[]", "interval[]", "ARRAY['1 day'::interval]", ["P0Y0M1DT0H0M0S"]],
+      ["float8[] with NaN", "float8[]", "ARRAY['NaN'::float8, 1]", ["NaN", 1]],
+      ["jsonb[]", "jsonb[]", `ARRAY['{"a":1}'::jsonb]`, [{ a: 1 }]],
+      [
+        "2-D int[]",
+        "int[]",
+        "ARRAY[[1,2],[3,4]]",
+        [
+          [1, 2],
+          [3, 4],
+        ],
+      ],
+      ["inet", "inet", "'10.0.0.1'", "10.0.0.1"],
+      ["cidr", "cidr", "'10.0.0.0/8'", "10.0.0.0/8"],
+      ["macaddr", "macaddr", "'08:00:2b:01:02:03'", "08:00:2b:01:02:03"],
+      ["money", "money", "'$1.50'", "$1.50"],
+      ["bit(3)", "bit(3)", "B'101'", "101"],
+      ["xml", "xml", "'<a/>'", "<a/>"],
+      ["tsvector", "tsvector", "'a:1 b:2'", "'a':1 'b':2"],
+      ["int4range", "int4range", "'[1,5)'", "[1,5)"],
+      ["point", "point", "'(1,2)'", { x: 1, y: 2 }],
+      ["box", "box", "'((1,1),(2,2))'", "(2,2),(1,1)"],
+    ];
+    let n = 0;
+    it.each(cases)("%s", async (name, type, expr, expected) => {
+      const table = `webhook_type_${++n}`;
+      await admin.query(
+        `CREATE TABLE ${table} (id int PRIMARY KEY, v ${type}); INSERT INTO ${table} VALUES (1, ${expr})`
+      );
+      const f = webhookFixture();
+      f.input.config.warehouse = {
+        destinationType: "postgres",
+        host: container.getHost(),
+        port: container.getMappedPort(5432),
+        database: "runner_test",
+        username: "postgres",
+        password: "test",
+        sslMode: "disable",
+      };
+      f.input.reader = createWarehouseReader as any;
+      f.input.config.model = { ...f.input.config.model, query: `SELECT id, v FROM ${table}`, primaryKey: ["id"] };
+      f.input.config.options = { ...f.input.config.options, mapping: { id: "id", v: "v" } };
+      expect(await execute(f.input)).toBe("COMPLETE");
+      const record = received.flatMap(r => r.body.records)[0];
+      expect(record.data.id).toBe(1);
+      // Whatever arrives must survive a JSON round trip unchanged, i.e. be plain JSON.
+      expect(JSON.parse(JSON.stringify(record.data))).toEqual(record.data);
+      expect(record.data.v).toEqual(expected);
+    });
+  });
+  describe("ClickHouse column types arrive as plain JSON", () => {
+    let ch: StartedTestContainer;
+    const chRun = async (query: string) => {
+      const response = await fetch(`http://${ch.getHost()}:${ch.getMappedPort(8123)}/?user=default&password=pw`, {
+        method: "POST",
+        body: query,
+      });
+      if (!response.ok) throw new Error(await response.text());
+    };
+    beforeAll(async () => {
+      ch = await new GenericContainer("clickhouse/clickhouse-server:25.4-alpine")
+        .withExposedPorts(8123)
+        .withEnvironment({ CLICKHOUSE_DB: "default", CLICKHOUSE_USER: "default", CLICKHOUSE_PASSWORD: "pw" })
+        .withWaitStrategy(Wait.forHttp("/ping", 8123).forStatusCode(200))
+        .withStartupTimeout(120_000)
+        .start();
+    }, 150_000);
+    afterAll(async () => {
+      await ch?.stop();
+    });
+    // [name, column type, value expression, expected JSON value as received by the endpoint]
+    const cases: Array<[string, string, string, unknown]> = [
+      ["Int64", "Int64", "9223372036854775807", "9223372036854775807"],
+      ["UInt64", "UInt64", "18446744073709551615", "18446744073709551615"],
+      ["Int128", "Int128", "170141183460469231731687303715884105727", "170141183460469231731687303715884105727"],
+      [
+        "Int256",
+        "Int256",
+        "57896044618658097711785492504343953926634992332820282019728792003956564819967",
+        "57896044618658097711785492504343953926634992332820282019728792003956564819967",
+      ],
+      ["Decimal(18,4)", "Decimal(18,4)", "1.2345", "1.2345"],
+      ["Decimal256(10)", "Decimal256(10)", "123.456", "123.456"],
+      ["Float64", "Float64", "1.5", 1.5],
+      ["Float64 nan", "Float64", "nan", "nan"],
+      ["Float64 inf", "Float64", "inf", "inf"],
+      ["Date", "Date", "'2026-01-01'", "2026-01-01"],
+      ["Date32", "Date32", "'2026-01-01'", "2026-01-01"],
+      ["DateTime", "DateTime('UTC')", "'2026-01-01 12:00:00'", "2026-01-01T12:00:00Z"],
+      ["DateTime64(6)", "DateTime64(6,'UTC')", "'2026-01-01 12:00:00.123456'", "2026-01-01T12:00:00.123456Z"],
+      ["String", "String", "'héllo'", "héllo"],
+      ["FixedString(3)", "FixedString(3)", "'abc'", "abc"],
+      ["UUID", "UUID", "'11111111-2222-3333-4444-555555555555'", "11111111-2222-3333-4444-555555555555"],
+      ["Bool", "Bool", "true", true],
+      ["Enum8", "Enum8('a'=1,'b'=2)", "'a'", "a"],
+      ["Enum16", "Enum16('x'=1000,'y'=2)", "'x'", "x"],
+      ["LowCardinality(String)", "LowCardinality(String)", "'lc'", "lc"],
+      ["Nullable(String) NULL", "Nullable(String)", "NULL", null],
+      ["Array(Int64)", "Array(Int64)", "[1,2,9223372036854775807]", ["1", "2", "9223372036854775807"]],
+      ["Array(String)", "Array(String)", "['x']", ["x"]],
+      ["Array(Nullable(Int64))", "Array(Nullable(Int64))", "[1,NULL]", ["1", null]],
+      ["Tuple(Int64,String)", "Tuple(Int64, String)", "(7,'t')", ["7", "t"]],
+      ["named Tuple", "Tuple(a Int64, b String)", "(1,'t')", { a: "1", b: "t" }],
+      ["Map(String,Int64)", "Map(String, Int64)", "map('k', 5)", { k: "5" }],
+      ["IPv4", "IPv4", "'10.0.0.1'", "10.0.0.1"],
+      ["IPv6", "IPv6", "'::1'", "::1"],
+      ["Variant", "Variant(Int64, String)", "5", "5"],
+    ];
+    let n = 0;
+    it.each(cases)("%s", async (name, type, expr, expected) => {
+      const table = `webhook_type_${++n}`;
+      await chRun(`CREATE TABLE ${table} (id UInt32, v ${type}) ENGINE = MergeTree ORDER BY id`);
+      await chRun(`INSERT INTO ${table} VALUES (1, ${expr})`);
+      const f = webhookFixture();
+      f.input.config.warehouse = {
+        destinationType: "clickhouse",
+        protocol: "http",
+        hosts: [`${ch.getHost()}:${ch.getMappedPort(8123)}`],
+        database: "default",
+        username: "default",
+        password: "pw",
+      };
+      f.input.reader = createWarehouseReader as any;
+      f.input.config.model = { ...f.input.config.model, query: `SELECT id, v FROM ${table}`, primaryKey: ["id"] };
+      f.input.config.options = { ...f.input.config.options, mapping: { id: "id", v: "v" } };
+      expect(await execute(f.input)).toBe("COMPLETE");
+      const record = received.flatMap(r => r.body.records)[0];
+      expect(JSON.parse(JSON.stringify(record.data))).toEqual(record.data);
+      expect(record.data.v).toEqual(expected);
+    });
+    it("Nested columns arrive as arrays when aliased in the model SQL", async () => {
+      await chRun(
+        `CREATE TABLE webhook_nested (id UInt32, n Nested(a Int64, b String)) ENGINE = MergeTree ORDER BY id`
+      );
+      await chRun("INSERT INTO webhook_nested (id, `n.a`, `n.b`) VALUES (1, [1,2], ['p','q'])");
+      const f = webhookFixture();
+      f.input.config.warehouse = {
+        destinationType: "clickhouse",
+        protocol: "http",
+        hosts: [`${ch.getHost()}:${ch.getMappedPort(8123)}`],
+        database: "default",
+        username: "default",
+        password: "pw",
+      };
+      f.input.reader = createWarehouseReader as any;
+      f.input.config.model = {
+        ...f.input.config.model,
+        query: "SELECT id, `n.a` AS n_a, `n.b` AS n_b FROM webhook_nested",
+        primaryKey: ["id"],
+      };
+      f.input.config.options = { ...f.input.config.options, mapping: { id: "id", n_a: "n_a", n_b: "n_b" } };
+      expect(await execute(f.input)).toBe("COMPLETE");
+      expect(received.flatMap(r => r.body.records)[0].data).toEqual({ id: 1, n_a: ["1", "2"], n_b: ["p", "q"] });
+    });
+  });
+});
+
+describe("webhook delivery under faults", () => {
+  const ROWS = Number(process.env.WEBHOOK_SOAK_ROWS ?? 3000);
+  // The suite's console output is swallowed; WEBHOOK_REPORT=<file> collects the measurements instead.
+  const report = (line: string) => {
+    if (process.env.WEBHOOK_REPORT) require("node:fs").appendFileSync(process.env.WEBHOOK_REPORT, `${line}\n`);
+  };
+  const secret = "soak-secret";
+  type Action =
+    | { kind: "ok" }
+    | { kind: "status"; status: number; retryAfter?: string }
+    | { kind: "reset"; processed: boolean }
+    | { kind: "slow"; ms: number }
+    | { kind: "hang"; processed: boolean };
+  interface Info {
+    ids: number[];
+    request: number;
+  }
+  let server: http.Server;
+  let sockets: Set<import("node:net").Socket>;
+  const state = {
+    delivered: new Map<string, number>(),
+    ids: new Map<number, number>(),
+    requests: 0,
+    badSignatures: 0,
+    behaviour: (_info: Info): Action => ({ kind: "ok" }),
+    onProcessed: (_uniqueIds: number) => {},
+  };
+  const reset = () => {
+    state.delivered.clear();
+    state.ids.clear();
+    state.requests = 0;
+    state.badSignatures = 0;
+    state.behaviour = () => ({ kind: "ok" });
+    state.onProcessed = () => {};
+  };
+  // Small deterministic generator so a failing run can be reproduced.
+  const seeded = (seed: number) => () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  beforeEach(async () => {
+    reset();
+    sockets = new Set();
+    server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", chunk => chunks.push(chunk));
+      req.on("end", () => {
+        const text = Buffer.concat(chunks).toString();
+        const timestamp = String(req.headers["jitsu-signature-timestamp"]);
+        const expected = createHmac("sha256", secret).update(`${timestamp}.${text}`).digest("hex");
+        if (req.headers["jitsu-signature"] !== expected) state.badSignatures++;
+        const records = JSON.parse(text).records as { key: string; idempotencyKey: string; data: { id: number } }[];
+        const action = state.behaviour({ ids: records.map(r => r.data.id), request: ++state.requests });
+        const process = () => {
+          for (const record of records) {
+            state.delivered.set(record.idempotencyKey, (state.delivered.get(record.idempotencyKey) ?? 0) + 1);
+            state.ids.set(record.data.id, (state.ids.get(record.data.id) ?? 0) + 1);
+          }
+          state.onProcessed(state.ids.size);
+        };
+        switch (action.kind) {
+          case "ok":
+            process();
+            res.statusCode = 200;
+            res.end();
+            break;
+          case "slow":
+            process();
+            setTimeout(() => {
+              res.statusCode = 200;
+              res.end();
+            }, action.ms);
+            break;
+          case "status":
+            res.statusCode = action.status;
+            if (action.retryAfter) res.setHeader("retry-after", action.retryAfter);
+            res.end();
+            break;
+          case "reset":
+            if (action.processed) process();
+            req.socket.destroy();
+            break;
+          case "hang":
+            if (action.processed) process();
+            break;
+        }
+      });
+    });
+    server.on("connection", socket => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  });
+  afterEach(async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+
+  function soak(rows = ROWS) {
+    const f = fixture();
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/hook`;
+    f.input.config.destination = {
+      destinationType: "webhook",
+      url,
+      method: "POST",
+      signatureMethod: "hmac",
+      signatureSecret: secret,
+    };
+    f.input.config.model = {
+      ...f.input.config.model,
+      query: "SELECT id, name FROM source",
+      primaryKey: ["id"],
+      cursor: { column: "id", type: "number" },
+    } as any;
+    f.input.config.options = {
+      ...f.input.config.options,
+      stream: "rows",
+      mode: "upsert",
+      mapping: { id: "id", name: "name" },
+      checkpointEvery: 5000,
+      streamOptions: { deliveryAttested: true, allowInsecureHttp: true, recordsPerRequest: 50, concurrency: 2 },
+    };
+    const deps = {
+      ...defaultDeliveryDeps,
+      send: createGuardedRequest({ isBlocked: () => false }),
+      sleep: async () => {},
+    };
+    f.input.adapters = new Map([["webhook", cfg => createWebhookRuntime(cfg as any, undefined, deps)]]);
+    f.input.reader = () =>
+      ({
+        sql: {} as any,
+        columns: async () => [],
+        preview: async () => ({ rows: [], columns: [], truncated: false }),
+        close: async () => {},
+        stream: async function* (_model: any, after: any, signal: AbortSignal) {
+          for (let id = after ? Number(after.value) + 1 : 1; id <= rows; id++) {
+            signal.throwIfAborted();
+            yield {
+              row: { id, name: `user-${id}` },
+              deleted: false,
+              checkpoint: { value: String(id), primaryKeyValues: [String(id)] },
+            };
+          }
+        },
+      } as any);
+    let run = 0;
+    const next = () => {
+      run++;
+      f.input = { ...f.input, taskId: `soak-${run}`, controller: new AbortController() };
+      return f.input;
+    };
+    return { f, next, rows };
+  }
+  const deliveredEverything = (rows: number) => {
+    const missing: number[] = [];
+    for (let id = 1; id <= rows && missing.length < 5; id++) if (!state.ids.has(id)) missing.push(id);
+    return missing;
+  };
+  const duplicates = () => [...state.delivered.values()].reduce((sum, count) => sum + count - 1, 0);
+  // After a run is interrupted mid-request the batch is left uncertain. The next scheduled run fails once with the
+  // core's "reconcile before retrying" error and the one after it recovers (no human step). Returns each run's result
+  // and the failed runs' task errors.
+  const continueAfterInterruption = async (next: () => ExecuteOptions) => {
+    const results: string[] = [];
+    const errors: string[] = [];
+    while (results.at(-1) !== "COMPLETE" && results.length < 4) {
+      const input = next();
+      results.push(await execute(input));
+      if (results.at(-1) === "FAILED") errors.push(String((await task(input.taskId)).error));
+    }
+    return { results, errors };
+  };
+
+  it("delivers every row exactly once-or-more under 503, 429, resets and slow responses, with valid signatures", async () => {
+    const random = seeded(7);
+    state.behaviour = () => {
+      const r = random();
+      if (r < 0.015) return { kind: "status", status: 503 };
+      if (r < 0.02) return { kind: "status", status: 429, retryAfter: "0" };
+      if (r < 0.025) return { kind: "reset", processed: false };
+      if (r < 0.035) return { kind: "reset", processed: true };
+      if (r < 0.045) return { kind: "slow", ms: 30 };
+      return { kind: "ok" };
+    };
+    const { f, rows } = soak();
+    expect(await execute(f.input)).toBe("COMPLETE");
+    expect(deliveredEverything(rows)).toEqual([]);
+    expect(state.ids.size).toBe(rows);
+    expect(state.badSignatures).toBe(0);
+    // Resets after processing show up as repeats with the same idempotency key, never as different keys for one row.
+    expect(new Set([...state.delivered.keys()]).size).toBe(rows);
+    report(`SOAK rows=${rows} requests=${state.requests} duplicates=${duplicates()}`);
+  }, 600_000);
+
+  it("a poison record stops the run with its code; after the endpoint is fixed the next run delivers everything and re-sends at most one checkpoint", async () => {
+    const { f, next, rows } = soak();
+    const poison = Math.floor(rows * 0.6);
+    state.behaviour = ({ ids }) => (ids.includes(poison) ? { kind: "status", status: 400 } : { kind: "ok" });
+    expect(await execute(next())).toBe("FAILED");
+    expect((await task("soak-1")).error).toContain("Reason code: http_400");
+    expect(state.ids.has(poison)).toBe(false);
+    const deliveredBefore = state.ids.size;
+    state.behaviour = () => ({ kind: "ok" });
+    expect(await execute(next())).toBe("COMPLETE");
+    expect(deliveredEverything(rows)).toEqual([]);
+    expect(state.badSignatures).toBe(0);
+    const resent = duplicates();
+    report(`POISON rows=${rows} poison=${poison} deliveredBeforeFix=${deliveredBefore} resent=${resent}`);
+    expect(resent).toBeLessThanOrEqual(5000 + 4 * 50);
+  }, 600_000);
+
+  it("cancelling mid-run and running again delivers every row", async () => {
+    const { next, rows } = soak();
+    const run = next();
+    const cutoff = Math.floor(rows * 0.3);
+    state.onProcessed = unique => {
+      if (unique >= cutoff) run.controller.abort();
+    };
+    expect(await execute(run)).toBe("CANCELLED");
+    expect(state.ids.size).toBeLessThan(rows);
+    state.onProcessed = () => {};
+    const { results, errors } = await continueAfterInterruption(next);
+    report(`CANCEL results=${results.join(",")} errors=${JSON.stringify([...new Set(errors)])}`);
+    expect(results.at(-1)).toBe("COMPLETE");
+    expect(results.filter(result => result === "FAILED").length).toBeLessThanOrEqual(1);
+    expect(deliveredEverything(rows)).toEqual([]);
+    report(`CANCEL rows=${rows} cutoff=${cutoff} duplicates=${duplicates()}`);
+  }, 600_000);
+
+  it("an abort while a request is in flight (endpoint processed it, never answered) is replayed with the same keys and delivers every row", async () => {
+    const { next, rows } = soak();
+    const run = next();
+    const hangAt = Math.floor(rows / 2);
+    let hung = false;
+    state.behaviour = ({ ids }) => {
+      if (!hung && ids.includes(hangAt)) {
+        hung = true;
+        setTimeout(() => run.controller.abort(), 100);
+        return { kind: "hang", processed: true };
+      }
+      return { kind: "ok" };
+    };
+    expect(await execute(run)).not.toBe("COMPLETE");
+    expect(state.ids.has(hangAt)).toBe(true);
+    const { results, errors } = await continueAfterInterruption(next);
+    report(`INFLIGHT results=${results.join(",")} errors=${JSON.stringify([...new Set(errors)])}`);
+    expect(results.at(-1)).toBe("COMPLETE");
+    expect(results.filter(result => result === "FAILED").length).toBeLessThanOrEqual(1);
+    expect(deliveredEverything(rows)).toEqual([]);
+    const repeated = [...state.delivered.entries()].filter(([, count]) => count > 1);
+    expect(repeated.length).toBeGreaterThan(0);
+    report(`INFLIGHT rows=${rows} hangAt=${hangAt} duplicates=${duplicates()}`);
+  }, 600_000);
+});
+
+describe("webhook SSRF protection through the runner (real address guard, nothing bypassed)", () => {
+  let server: http.Server;
+  let hits: string[];
+  let redirectTo: string | undefined;
+  beforeEach(async () => {
+    hits = [];
+    redirectTo = undefined;
+    server = http.createServer((req, res) => {
+      hits.push(`${req.method} ${req.url}`);
+      req.resume();
+      if (redirectTo) {
+        res.statusCode = 302;
+        res.setHeader("location", redirectTo);
+      }
+      res.end();
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  });
+  afterEach(() => new Promise<void>(resolve => server.close(() => resolve())));
+
+  function syncTo(url: string, realGuard = true) {
+    const f = fixture();
+    f.input.config.destination = { destinationType: "webhook", url, method: "POST" };
+    f.input.config.options = {
+      ...f.input.config.options,
+      stream: "rows",
+      mode: "upsert",
+      mapping: { id: "id" },
+      streamOptions: { deliveryAttested: true, allowInsecureHttp: true },
+    };
+    f.setRows([{ id: "a" }]);
+    // Production deliver path with its real guard; only the wait between retries is skipped.
+    const deps = {
+      ...defaultDeliveryDeps,
+      sleep: async () => {},
+      ...(realGuard ? {} : { send: createGuardedRequest({ isBlocked: (address: string) => address !== "127.0.0.1" }) }),
+    };
+    f.input.adapters = new Map([["webhook", cfg => createWebhookRuntime(cfg as any, undefined, deps)]]);
+    return f;
+  }
+
+  const blocked = (port: number) => [
+    `http://127.0.0.1:${port}/hook`,
+    `http://localhost:${port}/hook`,
+    `http://[::1]:${port}/hook`,
+    `http://[::ffff:127.0.0.1]:${port}/hook`,
+    `http://[::ffff:7f00:1]:${port}/hook`,
+    `http://2130706433:${port}/hook`,
+    `http://0x7f.1:${port}/hook`,
+    `http://0.0.0.0:${port}/hook`,
+    `http://[::]:${port}/hook`,
+    "http://169.254.169.254/latest/meta-data/",
+    "http://[fe80::1]/",
+    "http://10.0.0.1/",
+    "http://172.16.0.1/",
+    "http://192.168.1.1/",
+    "http://100.64.0.1/",
+    "http://224.0.0.1/",
+    "http://[64:ff9b::7f00:1]/",
+    "http://[fd00::1]/",
+  ];
+
+  it("refuses loopback, link-local, private, CGNAT, multicast, mapped and NAT64 targets with a clear code and no request", async () => {
+    const port = (server.address() as AddressInfo).port;
+    for (const url of blocked(port)) {
+      const f = syncTo(url);
+      f.input.taskId = `ssrf-${Math.random().toString(36).slice(2)}`;
+      expect(await execute(f.input), url).toBe("FAILED");
+      const error = String((await task(f.input.taskId)).error);
+      expect(error, url).toContain("Reason code: blocked_address");
+      expect(error, url).not.toContain("127.0.0.1");
+      await admin.query(
+        "TRUNCATE newjitsu.reverse_sync_control,newjitsu.reverse_sync_target_owner,newjitsu.source_state,newjitsu.source_task,newjitsu.task_log"
+      );
+    }
+    expect(hits).toEqual([]);
+  }, 300_000);
+
+  it("does not follow a redirect to an internal address", async () => {
+    redirectTo = "http://169.254.169.254/latest/meta-data/";
+    const f = syncTo(`http://127.0.0.1:${(server.address() as AddressInfo).port}/hook`, false);
+    expect(await execute(f.input)).toBe("FAILED");
+    expect(String((await task()).error)).toContain("Reason code: redirect_refused");
+    expect(hits).toEqual(["POST /hook"]);
   });
 });

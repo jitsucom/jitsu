@@ -4,7 +4,12 @@ import Link from "next/link";
 import dynamic from "next/dynamic";
 import { Alert, Button, Collapse, Form, Input, InputNumber, Select, Table, Tabs, Tag, message } from "antd";
 import { randomId, rpc } from "juava";
-import { ModelDefinition, PreviewResult, supportsWarehouseReader } from "@jitsu/warehouse-query/src/schema";
+import {
+  ModelDefinition,
+  PreviewResult,
+  supportsWarehouseReader,
+  warehouseReaderSupportDescription,
+} from "@jitsu/warehouse-query/src/schema";
 import { WorkspacePageLayout } from "../../components/PageLayout/WorkspacePageLayout";
 import { useAppConfig, useWorkspace, useWorkspaceRole } from "../../lib/context";
 import { ModelConfig } from "../../lib/schema";
@@ -15,6 +20,7 @@ import { ModelIcon, ModelTitle } from "../../components/ReverseETL/ModelTitle";
 import { DestinationTitle } from "./destinations";
 import { EditorTitle } from "../../components/ConfigObjectEditor/EditorTitle";
 import { useUnsavedChanges } from "../../lib/ui";
+import { displayColumnType } from "../../lib/warehouse-column-type";
 
 const SqlEditor = dynamic(() => import("../../components/CodeEditor/CodeEditor").then(m => m.CodeEditor), {
   ssr: false,
@@ -41,7 +47,7 @@ function ModelsList() {
     listTitle: "Models",
     objectType: ModelConfig,
     fields: {},
-    explanation: "Reusable warehouse queries for Reverse ETL audiences.",
+    explanation: "Reusable warehouse queries for Reverse ETL destination streams.",
     icon: model => <ModelIcon model={model} />,
     addDisabled: !enabled || maintenance || !warehouses.length,
     deleteDisabled: maintenance,
@@ -84,7 +90,7 @@ function ModelsList() {
           className="mb-4"
           type="info"
           title="Connect a supported warehouse first"
-          description="Models currently support Postgres with password authentication and ClickHouse over HTTP or HTTPS. Use a connection with read-only warehouse permissions."
+          description={warehouseReaderSupportDescription}
         />
       )}
       <ConfigEditor {...(config as ConfigEditorProps)} />
@@ -154,9 +160,11 @@ function ModelEditor() {
               query: "SELECT id, email FROM users",
               primaryKey: [],
               pageSize: 1000,
+              nestedObjects: "leaveAsIs",
             }
         : model
     );
+    form.setFieldValue("nestedObjects", form.getFieldValue("nestedObjects") ?? "leaveAsIs");
   };
   const close = () => {
     previewVersion.current++;
@@ -168,14 +176,14 @@ function ModelEditor() {
   };
   const doPreview = async () => {
     if (!enabled || !role.editEntities || maintenance || saving) return;
-    const values = await form.validateFields(["warehouseId", "query"]);
+    const values = await form.validateFields(["warehouseId", "query", "nestedObjects"]);
     const version = ++previewVersion.current;
     setPreviewing(true);
     setError(undefined);
     try {
       const result = await rpc(`/api/${workspace.id}/models/preview`, {
         method: "POST",
-        body: { warehouseId: values.warehouseId, query: values.query },
+        body: { warehouseId: values.warehouseId, query: values.query, nestedObjects: values.nestedObjects },
       });
       if (version === previewVersion.current) {
         setPreview(PreviewResult.parse(result));
@@ -222,9 +230,13 @@ function ModelEditor() {
       setSaving(false);
     }
   };
-  const columns = preview?.columns.map(c => ({ label: `${c.name} (${c.type})`, value: c.name })) ?? [];
-  const deleteColumns =
-    preview?.columns.filter(c => c.supportsDelete).map(c => ({ label: `${c.name} (${c.type})`, value: c.name })) ?? [];
+  const sourceColumns = preview?.sourceColumns ?? preview?.columns;
+  const columnOption = (c: { name: string; type: string }) => ({
+    label: `${c.name} (${displayColumnType(c.type) || "unknown"})`,
+    value: c.name,
+  });
+  const columns = sourceColumns?.map(columnOption) ?? [];
+  const deleteColumns = sourceColumns?.filter(c => c.supportsDelete).map(columnOption) ?? [];
   return (
     <div className="w-full max-w-6xl px-4 md:px-8 py-6 mx-auto min-w-0">
       {router.query.id && !editing && <Alert type="error" title="Model not found" />}
@@ -234,9 +246,7 @@ function ModelEditor() {
             title={
               !enabled ? "View model" : editing === "new" ? "New model" : <ModelTitle model={editing} size="large" />
             }
-            subtitle={
-              <p className="text-textLight mb-6">Define the audience once. Reuse it across destination syncs.</p>
-            }
+            subtitle={<p className="text-textLight mb-6">Define the model once. Reuse it across destination syncs.</p>}
             onBack={() => void router.push(`/${workspace.slugOrId}/models`)}
           />
           {dependencies.length > 0 && (
@@ -261,7 +271,7 @@ function ModelEditor() {
             disabled={readonly || saving}
             onValuesChange={changed => {
               setDirty(true);
-              if ("query" in changed || "warehouseId" in changed) {
+              if ("query" in changed || "warehouseId" in changed || "nestedObjects" in changed) {
                 previewVersion.current++;
                 setPreview(undefined);
                 setPreviewing(false);
@@ -293,6 +303,19 @@ function ModelEditor() {
                   />
                 </Form.Item>
               </div>
+            </Form.Item>
+            <Form.Item
+              name="nestedObjects"
+              label="Nested objects"
+              extra="Leave as is keeps objects and arrays. Flatten expands objects into underscore-separated fields (profile_email); arrays stay intact. Stringify converts objects and arrays to JSON strings. Flattened mapping fields are sampled from up to 100 rows. Keys and cursors must be SQL result columns."
+            >
+              <Select
+                options={[
+                  { value: "leaveAsIs", label: "Leave as is" },
+                  { value: "flatten", label: "Flatten" },
+                  { value: "stringify", label: "Stringify" },
+                ]}
+              />
             </Form.Item>
             <Button
               loading={previewing}
@@ -329,6 +352,7 @@ function ModelEditor() {
                                     <span
                                       className="inline-block max-w-[400px] overflow-x-auto whitespace-nowrap align-bottom"
                                       tabIndex={0}
+                                      title={displayColumnType(c.type) || "unknown"}
                                     >
                                       {c.name}
                                     </span>
@@ -367,7 +391,11 @@ function ModelEditor() {
                                 dataSource={preview.columns}
                                 columns={[
                                   { title: "Column", dataIndex: "name" },
-                                  { title: "Type", dataIndex: "type" },
+                                  {
+                                    title: "Type",
+                                    dataIndex: "type",
+                                    render: type => displayColumnType(type) || "unknown",
+                                  },
                                 ]}
                               />
                             ),

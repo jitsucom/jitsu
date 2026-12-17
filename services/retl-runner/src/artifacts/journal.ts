@@ -23,6 +23,26 @@ import type { ArtifactHead, BatchHead, BatchData, ReceiptData, StoredBatchData }
 const receiptKey = (result: BatchResult) =>
   canonicalJson({ ...result, outcomes: Object.fromEntries(result.outcomes.map(row => [row.operationId, row])) });
 const copy = <T>(value: T): T => JSON.parse(canonicalJson(value));
+/**
+ * Opening a journal reads (and, for a new run, writes) one artifact per stored page or batch. Done one at a time that costs
+ * a full object-store round trip each, so a finished full-table run (hundreds of batches) took minutes to start the next
+ * one. These calls do not depend on each other, so `work` runs for a group of items at once, then `apply` is called for the
+ * group's items in their original order: what is restored is exactly what the sequential loop restored.
+ */
+const STARTUP_GROUP = 16;
+async function inGroups<T, R>(
+  items: readonly T[],
+  work: (item: T) => Promise<R>,
+  apply: (item: T, result: R) => void,
+  /** Runs a group's applies together, so the local index commits once per group instead of once per item. */
+  within: (run: () => void) => void = run => run()
+): Promise<void> {
+  for (let i = 0; i < items.length; i += STARTUP_GROUP) {
+    const group = items.slice(i, i + STARTUP_GROUP);
+    const results = await Promise.all(group.map(work));
+    within(() => group.forEach((item, j) => apply(item, results[j])));
+  }
+}
 class TransitionConflict extends PersistenceError {}
 type Changes = Partial<
   Pick<
@@ -67,7 +87,7 @@ export class ObjectJournal implements DeliveryJournal {
   }
   static async open(db: Database, scope: Scope, project: Project, recovery: boolean) {
     ensure(db.objectStorage, "Object storage is required");
-    const artifacts = new Artifacts(db.objectStorage.store, scope, db.objectStorage.signal);
+    const artifacts = new Artifacts(db.objectStorage.store, scope, db.objectStorage.signal, db.objectStorage.retention);
     const control = await controlFor(db, scope).observe(value => value);
     ensure(control.artifact_head, "Artifact head is required; legacy state requires an explicit test-sync reset");
     const head = await artifacts.get<ArtifactHead>(decodeJson(control.artifact_head));
@@ -86,25 +106,39 @@ export class ObjectJournal implements DeliveryJournal {
         );
         // Pending memberships are candidates, not acknowledged baseline. Preserve
         // them for later removals and force a refresh if desired by the newer run.
-        for (const batch of head.batches.filter(batch => batch.staged > 0)) {
-          const data = await journal.data(batch);
-          const receipt = await artifacts.get<ReceiptData>(batch.receipt);
-          const pending = new Set(
-            receipt.result.outcomes.filter(row => row.status === "staged").map(row => row.operationId)
-          );
-          data.batch.records.forEach((record, i) => {
-            if (pending.has(record.operationId))
-              for (const effect of data.effects[i])
-                local.apply(effect, "upsert", record.sourceSequence, new Date(0).toISOString(), true);
-          });
-        }
+        await inGroups(
+          head.batches.filter(batch => batch.staged > 0),
+          async batch => {
+            const [data, receipt] = await Promise.all([journal.data(batch), artifacts.get<ReceiptData>(batch.receipt)]);
+            return { data, receipt };
+          },
+          (_batch, { data, receipt }) => {
+            const pending = new Set(
+              receipt.result.outcomes.filter(row => row.status === "staged").map(row => row.operationId)
+            );
+            data.batch.records.forEach((record, i) => {
+              if (pending.has(record.operationId))
+                for (const effect of data.effects[i])
+                  local.apply(effect, "upsert", record.sourceSequence, new Date(0).toISOString(), true);
+            });
+          }
+        );
         if (
           head.batches.some(batch => batch.staged > 0) ||
           (head.snapshot?.strategy === "native-replace" && head.snapshot.replacementStatus !== "accepted")
         )
           local.sql.exec("UPDATE members SET uncertain=1");
         const baseline: ArtifactRef[] = [];
-        for (const page of local.memberPages()) baseline.push(await artifacts.put(page));
+        let pages: Member[][] = [];
+        const flush = async () => baseline.push(...(await Promise.all(pages.map(page => artifacts.put(page)))));
+        for (const page of local.memberPages()) {
+          pages.push(page);
+          if (pages.length >= STARTUP_GROUP) {
+            await flush();
+            pages = [];
+          }
+        }
+        if (pages.length) await flush();
         journal.head = { version: 1, runId: scope.logicalRunId, baseline, batches: [] };
         local.sql.exec(
           "DELETE FROM desired; DELETE FROM operations; DELETE FROM touched; DELETE FROM members WHERE value IS NULL; UPDATE members SET sequence=0;"
@@ -119,14 +153,29 @@ export class ObjectJournal implements DeliveryJournal {
     }
   }
   private async restore() {
-    for (const ref of this.head.baseline) this.local.restoreMembers(await this.artifacts.get<Member[]>(ref));
+    await inGroups(
+      this.head.baseline,
+      ref => this.artifacts.get<Member[]>(ref),
+      (_ref, members) => this.local.restoreMembers(members)
+    );
     if (this.head.snapshot?.sealed)
-      for (const ref of this.head.snapshot.parts) this.local.restoreDesired(await this.artifacts.get<Effect[]>(ref));
-    for (const batch of [...this.head.batches].sort((a, b) => a.first - b.first)) {
-      const data = await this.data(batch);
-      const receipt = batch.receipt ? await this.artifacts.get<ReceiptData>(batch.receipt) : undefined;
-      this.index(batch, data, receipt);
-    }
+      await inGroups(
+        this.head.snapshot.parts,
+        ref => this.artifacts.get<Effect[]>(ref),
+        (_ref, desired) => this.local.restoreDesired(desired)
+      );
+    await inGroups(
+      [...this.head.batches].sort((a, b) => a.first - b.first),
+      async batch => {
+        const [data, receipt] = await Promise.all([
+          this.data(batch),
+          batch.receipt ? this.artifacts.get<ReceiptData>(batch.receipt) : Promise.resolve(undefined),
+        ]);
+        return { data, receipt };
+      },
+      (batch, { data, receipt }) => this.index(batch, data, receipt),
+      run => this.local.transaction(run)
+    );
     if (this.head.snapshot?.strategy === "native-replace" && this.head.snapshot.replacementStatus === "accepted")
       this.local.applyReplacement();
   }
@@ -233,7 +282,7 @@ export class ObjectJournal implements DeliveryJournal {
     ensure(value, "Prepared batch not found");
     return value;
   }
-  private async data(head: BatchHead) {
+  private async data(head: BatchHead, withRows = false) {
     const stored = await this.artifacts.get<StoredBatchData>(head.data);
     ensure(stored.effects !== null || this.scope.mode === "mirror", "Missing projected effects");
     const data: BatchData = {
@@ -248,6 +297,18 @@ export class ObjectJournal implements DeliveryJournal {
         data.effects.length === data.batch.records.length,
       "Invalid batch artifact binding"
     );
+    if (withRows && stored.rows) {
+      // Replaying an unresolved batch needs its rows. They are in the retention bucket and may have expired, in which
+      // case this fails closed ("recovery artifact is missing"); anything else is verified against the manifest.
+      const { rows } = await this.artifacts.get<{ rows: unknown[] }>(stored.rows);
+      ensure(
+        Array.isArray(rows) &&
+          rows.length === data.batch.records.length &&
+          contentHash(rows) === data.batch.payloadHash,
+        "Invalid batch artifact binding"
+      );
+      data.batch = { ...data.batch, records: data.batch.records.map((record, i) => ({ ...record, row: rows[i] })) };
+    }
     return data;
   }
   private index(head: BatchHead, data: BatchData, receipt?: ReceiptData) {
@@ -348,6 +409,22 @@ export class ObjectJournal implements DeliveryJournal {
       "Outstanding or rejected operation blocks new delivery"
     );
     const projected = prepared.records.map(record => effects(this.projection(prepared.action, record.row)));
+    if (this.artifacts.retainsRows) {
+      // The rows go to the retention bucket so that they expire, but the projected effects stay in the main store with
+      // no expiry: with retention on they must hold no row data, only an empty upsert and remove and a hashed identity.
+      ensure(
+        projected.every(list =>
+          list.every(
+            effect =>
+              Object.keys(effect.upsert).length === 0 &&
+              Object.keys(effect.remove).length === 0 &&
+              typeof effect.identity === "string" &&
+              /^[0-9a-f]{64}$/.test(effect.identity)
+          )
+        ),
+        "Retention requires projections without row data"
+      );
+    }
     ensure(
       Buffer.byteLength(canonicalJson(projected)) <= this.db.limits.batchBytes,
       "Projected effects exceed byte budget"
@@ -428,7 +505,7 @@ export class ObjectJournal implements DeliveryJournal {
     const resultBudget = n * 8192 + 512 * 1024;
     ensure(
       this.head.batches.reduce(
-        (sum, b) => sum + b.data.bytes + b.effectBytes + (b.receipt?.bytes ?? b.resultBudget),
+        (sum, b) => sum + b.data.bytes + b.effectBytes + (b.rowBytes ?? 0) + (b.receipt?.bytes ?? b.resultBudget),
         0
       ) +
         Buffer.byteLength(canonicalJson({ batch: prepared, effects: projected })) +
@@ -445,13 +522,27 @@ export class ObjectJournal implements DeliveryJournal {
         ),
         "Mirror batch must contain exact effect envelopes"
       );
+    // With a retention bucket the rows are a separate artifact, so the journal budget must count their size too.
+    const rowsRef =
+      this.artifacts.retainsRows && this.scope.mode !== "mirror"
+        ? await this.artifacts.put({ rows: prepared.records.map(record => record.row) }, "rows")
+        : undefined;
     const head: BatchHead = {
       id: prepared.batchId,
       action: prepared.action,
       first: sequence - n + 1,
       last: sequence,
-      data: await this.artifacts.put({ batch: prepared, effects: projectionRef } satisfies StoredBatchData),
+      data: await this.artifacts.put(
+        (rowsRef
+          ? {
+              batch: { ...prepared, records: prepared.records.map(record => ({ ...record, row: null })) },
+              effects: projectionRef,
+              rows: rowsRef,
+            }
+          : { batch: prepared, effects: projectionRef }) satisfies StoredBatchData
+      ),
       effectBytes: projectionRef?.bytes ?? 0,
+      ...(rowsRef ? { rowBytes: rowsRef.bytes } : {}),
       status: "prepared",
       accepted: 0,
       staged: 0,
@@ -488,22 +579,25 @@ export class ObjectJournal implements DeliveryJournal {
       .map(row => ({ batchId: row.id, status: row.status }));
   }
   async recoveryBatch(id: string) {
-    const head = this.find(id),
-      data = await this.data(head);
+    const head = this.find(id);
+    let data = await this.data(head);
     const receipt = head.receipt ? await this.artifacts.get<ReceiptData>(head.receipt) : undefined;
     const outcomes = new Map(receipt?.result.outcomes.map(row => [row.operationId, row.status]));
-    return {
-      batch: data.batch,
-      result: receipt?.result,
-      operations: data.batch.records.map(row => ({
-        operationId: row.operationId,
-        status:
-          outcomes.get(row.operationId) === "staged" && head.status === "cancelled"
-            ? "cancelled"
-            : outcomes.get(row.operationId) ?? head.status,
-        acceptedAt: receipt?.acceptedAt[row.operationId] ? new Date(receipt.acceptedAt[row.operationId]) : null,
-      })),
-    };
+    const operations = data.batch.records.map(row => ({
+      operationId: row.operationId,
+      status:
+        outcomes.get(row.operationId) === "staged" && head.status === "cancelled"
+          ? "cancelled"
+          : outcomes.get(row.operationId) ?? head.status,
+      acceptedAt: receipt?.acceptedAt[row.operationId] ? new Date(receipt.acceptedAt[row.operationId]) : null,
+    }));
+    // Only a batch that may have to be sent again needs its rows. Those are in the retention bucket and may have expired
+    // (then this fails closed), but the rows of a batch that was already accepted (or rejected) are never read, so their
+    // expiry cannot block recovery of a run that stopped before reaching a terminal phase.
+    if (operations.some(row => row.status !== "accepted" && row.status !== "rejected")) {
+      data = await this.data(head, true);
+    }
+    return { batch: data.batch, result: receipt?.result, operations };
   }
   async markUnknown(id: string) {
     ensure((await this.current()).phase === "running", "Cannot mark unknown in this phase");
@@ -570,7 +664,7 @@ export class ObjectJournal implements DeliveryJournal {
       rejected: result.outcomes.filter(row => row.status === "rejected").length,
       submittedRecords: Math.max(
         old.submittedRecords ?? old.accepted + old.staged,
-        result.remoteJobIds?.length
+        result.submitted || result.remoteJobIds?.length
           ? result.outcomes.length
           : result.outcomes.filter(row => row.status !== "rejected").length
       ),

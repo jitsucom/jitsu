@@ -9,8 +9,15 @@ import type {
   WriteBatch,
 } from "@jitsu/protocols/reverse-etl";
 import { canonicalJson, contentHash } from "./identity";
-import { ReverseEtlProtocolError, validateBatchResult, validateFinishResult, validateStream } from "./meta";
+import {
+  ReverseEtlProtocolError,
+  ReverseEtlRejectionError,
+  validateBatchResult,
+  validateFinishResult,
+  validateStream,
+} from "./meta";
 import { reverseEtlFailure } from "./failure";
+import { mapReverseRow } from "./mapping";
 
 export interface ReverseSourceRecord {
   key: string;
@@ -22,6 +29,7 @@ export interface RunOptions<Credentials, Row, Options> {
   stream: ReverseEtlStream<Credentials, Row, Options>;
   context: ReverseEtlContext<Credentials, Options>;
   mapping: Record<string, string>;
+  objectMappings?: Record<string, Record<string, string>>;
   /** Code-owned adapter field populated from the model primary key, never user mapping. */
   sourceKeyField?: string;
   /** Must open lazily, only after recovery admission. Readers enforce unique keys. */
@@ -82,7 +90,7 @@ export async function runReverseEtl<C, R, O>(
     !Number.isSafeInteger(maxBatchBytes) ||
     maxBatchBytes < 1 ||
     maxBatchBytes > 10_000_000 ||
-    !Object.keys(mapping).length
+    (!Object.keys(mapping).length && !Object.values(input.objectMappings ?? {}).some(p => Object.keys(p).length))
   ) {
     throw new ReverseEtlProtocolError("Invalid batch byte limit or empty mapping");
   }
@@ -128,11 +136,11 @@ export async function runReverseEtl<C, R, O>(
     try {
       const raw = action === "upsert" ? await writer!.upsert(prepared) : await writer!.remove!(prepared);
       result = validateBatchResult(prepared, raw);
-    } catch {
+    } catch (error) {
       // A malformed response/throw can follow successful provider acceptance.
       // Keep the prepared manifest; never retry an ambiguous call blindly.
       await journal.markUnknown(prepared.batchId);
-      throw new ReverseEtlProtocolError("Batch delivery is uncertain; reconcile its journal before retrying");
+      throw new ReverseEtlProtocolError("Batch delivery is uncertain; reconcile its journal before retrying", error);
     }
     // Persist known outcomes even if cancellation arrived during the request, or
     // one row was rejected. Only the journal records durable acceptance/billing.
@@ -142,9 +150,8 @@ export async function runReverseEtl<C, R, O>(
     providerCallUnacknowledged = asynchronous && (staged || pending);
     if (asynchronous && pending && !result.remoteJobIds?.length)
       throw new ReverseEtlProtocolError("Asynchronous batches require recoverable remote job IDs");
-    if (result.outcomes.some(outcome => outcome.status === "rejected")) {
-      throw new ReverseEtlProtocolError("Destination rejected a row; the run stopped without skipping it");
-    }
+    const rejected = result.outcomes.find(outcome => outcome.status === "rejected");
+    if (rejected?.status === "rejected") throw new ReverseEtlRejectionError(rejected.code, rejected.details);
     staged ||= pending;
     batch = [];
     bytes = 0;
@@ -174,12 +181,7 @@ export async function runReverseEtl<C, R, O>(
       if (record.deleted && (!stream.capabilities.supportsExplicitRemove || !writer.remove)) {
         throw new ReverseEtlProtocolError("Stream does not support explicit remove");
       }
-      const mapped = Object.fromEntries(
-        Object.entries(mapping).map(([field, column]) => [
-          field,
-          Object.hasOwn(record.row, column) ? record.row[column] : undefined,
-        ])
-      );
+      const mapped = mapReverseRow(record.row, input);
       if (input.sourceKeyField) mapped[input.sourceKeyField] = record.key;
       const row = (record.deleted ? stream.removeRowType! : stream.rowType).safeParse(mapped);
       // Do not emit schema issues: they can contain raw identifiers/source values.

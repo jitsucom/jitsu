@@ -1,3 +1,4 @@
+import { signFunctionsRequest } from "juava/src/functions-auth";
 import { ProfileBuilder, EventsStore, bulkerDestination } from "@jitsu/destination-functions";
 import { AggregationCursor, MongoClient, Document, ReadPreference } from "mongodb";
 import { db, ProfileBuilderQueueInfo } from "./db";
@@ -19,6 +20,7 @@ import {
 } from "./profiles-functions";
 import { mongodb } from "./mongodb";
 import { Profile } from "./pb-server-runtime";
+import { describeProfileResult } from "./profile-log";
 import { undiciAgent } from "./functions-server-client";
 import { workspacesStore } from "./repositories";
 
@@ -381,10 +383,19 @@ async function processProfile(
     const fsTimeoutMs = parseNumber(serverEnv.FUNCTIONS_SERVER_TIMEOUT_MS, 30000);
 
     const { request } = await import("undici");
+    const requestBody = JSON.stringify({ profileId });
     const response = await request(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ profileId }),
+      headers: {
+        "Content-Type": "application/json",
+        ...signFunctionsRequest(
+          serverEnv.FUNCTIONS_SERVER_PRIVATE_KEY,
+          functionsServerInfo.deploymentId,
+          url,
+          requestBody
+        ),
+      },
+      body: requestBody,
       bodyTimeout: fsTimeoutMs,
       headersTimeout: fsTimeoutMs,
       dispatcher: undiciAgent,
@@ -444,7 +455,7 @@ async function processProfile(
     const result = fsResult.result;
     if (result) {
       await sendToBulker(profileBuilder, result);
-      log.atInfo().log(`User ${profileId} processed in ${ms.elapsedMs()}ms. Result: ${JSON.stringify(result)}`);
+      log.atInfo().log(`User ${profileId} processed in ${ms.elapsedMs()}ms. Result: ${describeProfileResult(result)}`);
     } else {
       log.atWarn().log(`No profile result for user ${profileId}. processed in ${ms.elapsedMs()}ms`);
     }

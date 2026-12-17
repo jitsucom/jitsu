@@ -40,7 +40,9 @@ type Config struct {
 	// Pre-provisioned runtime-only Secret: RETL_DATABASE_URL, RETL_CONSOLE_URL,
 	// RETL_CONSOLE_TOKEN, RETL_OBJECT_STORE and RETL_OBJECT_BUCKET. Never use schema-owner credentials.
 	ReverseRuntimeSecret string `mapstructure:"REVERSE_RUNTIME_SECRET"`
-	PodsServiceAccount   string `mapstructure:"PODS_SERVICE_ACCOUNT"`
+	// Optional additional trusted CA bundle (ca.crt) for runner HTTPS and sync admission.
+	ExtraCAConfigMap   string `mapstructure:"EXTRA_CA_CONFIG_MAP"`
+	PodsServiceAccount string `mapstructure:"PODS_SERVICE_ACCOUNT"`
 	// Separate identity for bucket access; falls back to PodsServiceAccount outside Helm.
 	ReverseServiceAccount string `mapstructure:"REVERSE_SERVICE_ACCOUNT"`
 	// JSON requests/limits for cpu, memory and ephemeral-storage; omitted entries use defaults.
@@ -54,6 +56,16 @@ type Config struct {
 	// code change + image rebuild — by setting/bumping
 	// SYNCCTL_CRON_TEMPLATE_REVISION. 0 (unset) keeps the compiled-in constant.
 	CronTemplateRevision int `mapstructure:"CRON_TEMPLATE_REVISION" default:"0"`
+
+	// SyncAllowedImagePrefixes, when set, restricts connector images (the sync's source package) to those starting with
+	// one of the comma-separated prefixes, e.g. "airbyte/,jitsucom/". Empty allows any image. The console UI blocks
+	// custom images, but syncctl is the component that actually starts the container, so the check lives here too.
+	SyncAllowedImagePrefixes string `mapstructure:"SYNC_ALLOWED_IMAGE_PREFIXES"`
+
+	// SyncFastShutdownIDs enables sentinel-based connector termination for these sync IDs (comma separated).
+	// Empty retains controller cleanup only; "*" enables it for all tasks, including inline checks.
+	// This never changes process isolation: containers always have separate PID namespaces.
+	SyncFastShutdownIDs string `mapstructure:"SYNC_FAST_SHUTDOWN_IDS"`
 
 	LocalIngestEndpoint  string `mapstructure:"LOCAL_INGEST_ENDPOINT"`
 	GlobalIngestEndpoint string `mapstructure:"GLOBAL_INGEST_ENDPOINT"`

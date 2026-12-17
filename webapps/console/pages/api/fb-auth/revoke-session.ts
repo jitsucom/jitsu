@@ -1,4 +1,4 @@
-import { createRoute } from "../../../lib/api";
+import { assertNotLimitedKey, createRoute } from "../../../lib/api";
 import {
   clearLegacyHostAuthCookie,
   firebaseAuthCookieName,
@@ -14,9 +14,20 @@ import { trackAuthEvent } from "../../../lib/server/telemetry";
 const log = getServerLog("firebase");
 
 export default createRoute()
-  .GET({ auth: true })
+  .GET({
+    auth: true,
+    // Signs the user out everywhere, so a link on another site must not be able to trigger it. Not `mutates`: logging
+    // out has to keep working during maintenance.
+    rejectCrossSite: true,
+  })
   .handler(async ({ req, body, res, user }) => {
-    await signOut(user.externalId);
+    // revokes every session of the account, so a key limited to a workspace or role may not call it
+    assertNotLimitedKey(user);
+    // An admin who became this user is signed in as the customer. Revoking refresh tokens is per account, so it would sign
+    // the customer out of every tab and device. Only this browser's cookie is cleared, below.
+    if (!user.impersonatedBy) {
+      await signOut(user.externalId);
+    }
     try {
       await authAuditLog(
         { internalId: user.internalId, email: user.email, name: user.name },

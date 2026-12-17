@@ -3,18 +3,31 @@ import CredentialsProvider from "next-auth/providers/credentials";
 import { NextAuthOptions, User } from "next-auth";
 import { db } from "./server/db";
 import { OIDCProvider, ParseJSONConfigFromEnv } from "./oidc";
-import { checkHash, requireDefined } from "juava";
+import { requireDefined } from "juava";
+import { checkPasswordAndUpgrade, verifyPassword } from "./server/password";
 import { ApiError } from "./shared/errors";
 import { getServerLog } from "./server/log";
 import { trackAuthEvent, withProductAnalytics } from "./server/telemetry";
 import { NextApiRequest } from "next";
 import { onUserCreated } from "./server/ee";
-import { getServerEnv } from "./server/serverEnv";
+import { ensureNextAuthUrl, getServerEnv } from "./server/serverEnv";
 import { authAuditLog } from "./server/audit-log";
+import { getPublicOrigin } from "./server/origin";
 
 const crypto = require("crypto");
 
 const log = getServerLog("auth");
+
+// next-auth's own origin detection (utils/detect-origin.js) reads
+// process.env.NEXTAUTH_URL directly and, failing that, only falls back to
+// the request's Host header when VERCEL or AUTH_TRUST_HOST is set — neither
+// is true on our GKE deployments. Left unset, every /api/auth/* response
+// (signin redirects, cookies, the providers endpoint) defaults to a literal
+// http://localhost:3000, and useSecureCookies below stays false in
+// production. Falling back to the same canonical URL the rest of the app
+// already uses for this (see getPublicOrigin) fixes both without requiring
+// a new env var anywhere self-hosted deployments aren't already setting.
+ensureNextAuthUrl(getPublicOrigin());
 
 const serverEnv = getServerEnv();
 
@@ -24,11 +37,69 @@ export const oidcLoginConfig = ParseJSONConfigFromEnv(serverEnv.AUTH_OIDC_PROVID
 export const credentialsLoginEnabled =
   serverEnv.ENABLE_CREDENTIALS_LOGIN || !!(serverEnv.SEED_USER_EMAIL && serverEnv.SEED_USER_PASSWORD);
 
+// next-auth wraps any error from the token exchange / userinfo fetch into a
+// bare OAuthCallbackError before it reaches our logger, dropping the
+// underlying openid-client OPError's `.response` (status, body, request url)
+// in the process — so a real GitHub-side failure shows up in logs as just
+// "expected 200 OK, got: 500 Internal Server Error" with no way to tell which
+// call failed or what GitHub actually said. Log it here, before next-auth
+// gets a chance to discard it.
+function logOAuthHttpError(step: "token-exchange" | "userinfo", error: any) {
+  const response = error?.response;
+  log.atError().log(`GitHub OAuth ${step} failed`, {
+    status: response?.statusCode,
+    url: response?.url,
+    body: response?.body,
+    message: error?.message,
+  });
+}
+
 const githubProvider = githubLoginEnabled
-  ? GithubProvider({
-      clientId: serverEnv.GITHUB_CLIENT_ID as string,
-      clientSecret: serverEnv.GITHUB_CLIENT_SECRET as string,
-    })
+  ? (() => {
+      const base = GithubProvider({
+        clientId: serverEnv.GITHUB_CLIENT_ID as string,
+        clientSecret: serverEnv.GITHUB_CLIENT_SECRET as string,
+      });
+      return {
+        ...base,
+        token: {
+          url: "https://github.com/login/oauth/access_token",
+          async request({ provider, params, checks, client }) {
+            try {
+              const tokens = await client.oauthCallback(provider.callbackUrl, params, checks);
+              return { tokens };
+            } catch (error) {
+              logOAuthHttpError("token-exchange", error);
+              throw error;
+            }
+          },
+        },
+        userinfo: {
+          url: "https://api.github.com/user",
+          async request({ client, tokens }) {
+            let profile;
+            try {
+              profile = await client.userinfo(tokens.access_token as string);
+            } catch (error) {
+              logOAuthHttpError("userinfo", error);
+              throw error;
+            }
+            if (!profile.email) {
+              const res = await fetch("https://api.github.com/user/emails", {
+                headers: { Authorization: `token ${tokens.access_token}` },
+              });
+              if (res.ok) {
+                const emails = await res.json();
+                profile.email = (emails.find((e: any) => e.primary) ?? emails[0])?.email;
+              } else {
+                log.atWarn().log("GitHub /user/emails fetch failed", { status: res.status });
+              }
+            }
+            return profile;
+          },
+        },
+      };
+    })()
   : undefined;
 
 const oidcProvider = oidcLoginConfig ? OIDCProvider(oidcLoginConfig) : undefined;
@@ -48,7 +119,10 @@ const credentialsProvider =
       const user = await db.prisma().userProfile.findFirst({ where: { email: username }, include: { password: true } });
       if (!user) {
         log.atDebug().log(`Attempt to login with unknown user: ${username}`);
-      } else if (user.password && checkHash(user.password.hash, credentials.password)) {
+      } else if (
+        user.password &&
+        (await checkPasswordAndUpgrade(db.prisma(), user.id, user.password.hash, credentials.password))
+      ) {
         log.atDebug().log(`User ${username} logged in successfully with password`);
         return {
           id: user.id,
@@ -56,6 +130,11 @@ const credentialsProvider =
           email: user.email,
           name: user.name,
         };
+      }
+      // An unknown user, or one without a password, is checked against a dummy hash: the answer takes as long as a real one, so
+      // the time does not tell which emails exist (argon2id is slow enough for that difference to be measured).
+      if (!user || !user.password) {
+        await verifyPassword(undefined, credentials.password);
       }
       if (!user) {
         log.atWarn().log(`Can't proceed with login, ${username} not found`);
@@ -131,11 +210,15 @@ function generateSecret(base: (string | undefined)[]) {
   const hash = crypto.createHash("sha256");
   hash.update(base.map(s => s || "empty").join(":"));
   const secretKey = hash.digest("hex");
-  log.atInfo().log("Using autogenerated JWT key", secretKey);
+  // the key signs every session and state token: it must never be written to a log
+  log.atInfo().log("Using an autogenerated JWT key. Set JWT_SECRET to use your own");
   return secretKey;
 }
 
 const authCookieDomain = serverEnv.AUTH_COOKIE_DOMAIN;
+// Safe to read via serverEnv here: ensureNextAuthUrl() above invalidates the
+// memoized cache when it sets the var, so this getServerEnv() call (line 34)
+// already re-parsed with the fallback applied.
 const useSecureCookies = !!serverEnv.NEXTAUTH_URL?.startsWith("https://");
 
 const sharedCookieOptions = authCookieDomain
@@ -171,8 +254,8 @@ const sharedCookieOptions = authCookieDomain
   : {};
 
 // Computed once at module load. Must NOT live inside buildNextAuthConfig:
-// generateSecret logs the generated key, and the config is now rebuilt per
-// auth request, so computing it there would re-log the signing secret on every
+// generateSecret logs a notice that an autogenerated key is in use (never the key itself), and the config is now rebuilt per
+// auth request, so computing it there would repeat that notice on every
 // /api/auth/* hit (and re-hash needlessly). If JWT_SECRET is unset we derive a
 // stable secret from installation-unique values.
 const nextAuthSecret =

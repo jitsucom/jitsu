@@ -1,4 +1,5 @@
 import type { ZodType } from "zod";
+import { mapReverseRow } from "@jitsu/destination-functions/src/reverse-etl/mapping";
 import type {
   BatchResult,
   FinishResult,
@@ -15,6 +16,8 @@ import {
   createBufferedSyncStore,
 } from "@jitsu/destination-functions/src/reverse-etl/identity";
 import {
+  ensureNoRejection,
+  ReverseEtlRejectionError,
   validateBatchResult,
   validateFinishResult,
   validateStream,
@@ -23,6 +26,7 @@ import { Database, openPersistence, type Effect, type Identity, type RunInput } 
 import { effects } from "./persistence/effects";
 import { ensure, PersistenceError } from "./persistence/types";
 import { reverseEtlFailure } from "@jitsu/destination-functions/src/reverse-etl/failure";
+import { rejectionDetailsMessage } from "@jitsu/destination-functions/src/reverse-etl/rejection-details";
 
 /** Pure, deterministic normalization, invoked once per source row, never during delivery/recovery. */
 export interface MirrorProjection<Row> {
@@ -72,6 +76,7 @@ export interface MirrorSourceRecord {
 }
 export interface NewMirrorOptions<C, Row, O> extends MirrorOptions<C, Row, O> {
   mapping: Record<string, string>;
+  objectMappings?: Record<string, Record<string, string>>;
   /** A complete cursorless source. Opens only after Kubernetes admission and writer initialization. */
   source(signal: AbortSignal): AsyncIterable<MirrorSourceRecord>;
   sourcePageSize?: number;
@@ -103,10 +108,13 @@ const mirrorFailureHints = {
 /** Only stage names and core counters are exposed, never SDK errors or source values. */
 export class MirrorRunError extends PersistenceError {
   constructor(stage: keyof typeof mirrorFailureHints, readRows: number, savedRows: number, error?: unknown) {
+    // A destination's rejection code (already pattern-checked by the error) is shown, like in the run loop.
+    const code = error instanceof ReverseEtlRejectionError && error.code ? ` Reason code: ${error.code}.` : "";
+    const details = error instanceof ReverseEtlRejectionError ? rejectionDetailsMessage(error.details) : "";
     super(
       `Snapshot mirror stopped during ${stage} (read ${readRows} rows, saved ${savedRows}). ${
         reverseEtlFailure(error)?.message ?? mirrorFailureHints[stage]
-      }`
+      }${code}${details}`
     );
   }
 }
@@ -186,7 +194,7 @@ async function setup<C, Row, O>(input: MirrorOptions<C, Row, O>) {
   };
 }
 
-function validatePayloads(effect: Effect, stream: ReverseEtlStream<any, JsonObject, any>) {
+export function validatePayloads(effect: Effect, stream: ReverseEtlStream<any, JsonObject, any>) {
   for (const [schema, value] of [
     [stream.rowType, effect.upsert],
     [stream.removeRowType!, effect.remove],
@@ -206,13 +214,15 @@ function validateWriter(writer: ReverseEtlWriter<JsonObject>) {
   );
 }
 function hasPending(result: BatchResult, asynchronous: boolean) {
-  ensure(!result.outcomes.some(outcome => outcome.status === "rejected"), "Destination rejected a row; mirror stopped");
+  ensureNoRejection(result.outcomes);
   const pending = result.outcomes.some(outcome => outcome.status === "staged");
   ensure(!pending || asynchronous, "Staged mirror batches require reconciliation before planning");
   ensure(!pending || result.remoteJobIds?.length, "Asynchronous batches require recoverable remote job IDs");
   return pending;
 }
-function safeError(error?: unknown): PersistenceError {
+function safeError(error?: unknown): PersistenceError | ReverseEtlRejectionError {
+  // Already a fixed core-owned reason with a pattern-checked code: keep it, so the code reaches the user.
+  if (error instanceof ReverseEtlRejectionError) return error;
   return new PersistenceError(
     reverseEtlFailure(error)?.reason ?? "Snapshot mirror stopped; inspect durable recovery state before retrying"
   );
@@ -273,9 +283,7 @@ export async function runSnapshotMirror<C, Row, O>(input: NewMirrorOptions<C, Ro
       readRows++;
       ctx.signal.throwIfAborted();
       ensure(/^[a-f0-9]{64}$/.test(record.key), "Invalid mirror source key");
-      const mapped = Object.fromEntries(
-        Object.entries(input.mapping).map(([field, column]) => [field, record.row[column]])
-      );
+      const mapped = mapReverseRow(record.row, input);
       const parsed = input.adapter.projection.rowType.safeParse(mapped);
       ensure(parsed.success, "Source row failed mirror validation");
       const projected = effects(input.adapter.projection.project(parsed.data), { allowEmpty: true });

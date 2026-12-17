@@ -16,7 +16,13 @@ import {
   recordKey,
   runReverseEtl,
 } from "../src/reverse-etl";
-import { validateBatchResult, validateFinishResult, validateReverseEtlConfig } from "../src/reverse-etl/meta";
+import {
+  ReverseEtlProtocolError,
+  ReverseEtlRejectionError,
+  validateBatchResult,
+  validateFinishResult,
+  validateReverseEtlConfig,
+} from "../src/reverse-etl/meta";
 
 type Row = { email: string };
 const rowType = z.object({ email: z.string().email() }).strict();
@@ -129,6 +135,44 @@ function fixture(count = 3) {
 }
 
 describe("Reverse ETL lifecycle", () => {
+  it("stops before writing when a composed source column is missing and preserves the safe reason", async () => {
+    const f = fixture(1);
+    await expect(
+      runReverseEtl({
+        stream: f.stream,
+        context: f.ctx,
+        mapping: { email: "address" },
+        objectMappings: { customData: { value: "missing" } },
+        source: f.source,
+        checkpointEvery: 2,
+      })
+    ).rejects.toThrow("A mapped model column is missing from the source row");
+    expect(f.writer.upsert).not.toHaveBeenCalled();
+  });
+  it("journals and delivers composed objects with the same payload as object-column mappings", async () => {
+    const f = fixture(1);
+    const stream = {
+      ...f.stream,
+      rowType: z.object({ email: z.string(), customData: z.object({ contact: z.string() }) }).strict(),
+    };
+    await runReverseEtl({
+      stream,
+      context: f.ctx,
+      mapping: { email: "address" },
+      objectMappings: { customData: { contact: "address" } },
+      source: f.source,
+      checkpointEvery: 2,
+    });
+    expect(f.batches[0].records[0].row).toEqual({
+      email: "member0@example.com",
+      customData: { contact: "member0@example.com" },
+    });
+    expect(f.journal.prepare).toHaveBeenCalledWith(
+      expect.objectContaining({ records: f.batches[0].records }),
+      {},
+      false
+    );
+  });
   it("seals independent async extraction without finishing or checkpointing staged batches", async () => {
     const f = fixture();
     f.stream.batchDelivery = "asynchronous";
@@ -413,6 +457,78 @@ describe("Reverse ETL lifecycle", () => {
     expect(f.writer.finish).not.toHaveBeenCalled();
     expect(f.writer.abort).toHaveBeenCalledWith("error");
   });
+  it("a rejection keeps the fixed reason and exposes the first rejected record's well-formed code", async () => {
+    const f = fixture(6);
+    vi.mocked(f.writer.upsert).mockImplementation(async batch => ({
+      outcomes: batch.records.map((r, i) =>
+        i === 0
+          ? { operationId: r.operationId, status: "accepted" }
+          : {
+              operationId: r.operationId,
+              status: "rejected",
+              code: i === 1 ? "http_422" : "http_500",
+              safeReason: "x",
+              details: [{ reason: "INVALID_CURRENCY_CODE", field: "events[1].currency" }],
+            }
+      ),
+    }));
+    const error = await f.run().then(
+      () => undefined,
+      e => e
+    );
+    expect(error).toBeInstanceOf(ReverseEtlRejectionError);
+    expect(error).toBeInstanceOf(ReverseEtlProtocolError);
+    expect(error.message).toBe("Destination rejected a row; the run stopped without skipping it");
+    expect(error.code).toBe("http_422");
+    expect(error.details).toEqual([{ reason: "INVALID_CURRENCY_CODE", field: "events[1].currency" }]);
+  });
+  it.each([
+    ["spaces", "has space"],
+    ["a URL", "https://example.com/hook?token=abc"],
+    ["a secret-looking value", "Bearer abc.def"],
+    ["a line break", "bad\ncode"],
+    ["a leading separator", "-bad"],
+    ["over 64 characters", "a".repeat(65)],
+    ["an API key", "sk_live_51HxYz0AbCdEfGhIjKlMn"],
+    ["a mixed-case token", "AbC123xYz"],
+    ["an opaque lowercase identifier", "a1b2c3d4e5f6a7b8c9d0"],
+    ["a code that is not an enumeration or one of ours", "a.b:c-d_e"],
+  ])("a rejection code with %s is dropped, never shown", async (_name, code) => {
+    const f = fixture(2);
+    vi.mocked(f.writer.upsert).mockImplementation(async batch => ({
+      outcomes: batch.records.map(r => ({ operationId: r.operationId, status: "rejected", code, safeReason: "x" })),
+    }));
+    const error = await f.run().then(
+      () => undefined,
+      e => e
+    );
+    expect(error).toBeInstanceOf(ReverseEtlRejectionError);
+    expect(error.code).toBeUndefined();
+  });
+  it.each([
+    "http_422",
+    "http_503",
+    "INVALID_GCLID",
+    "GOOGLE_REQUEST_FAILED",
+    "redirect_refused",
+    "unconfirmed",
+    "timeout",
+    "connection_error",
+    "dns_error",
+    "tls_error",
+    "blocked_address",
+    "invalid_url",
+    "request_too_large",
+    "internal_error",
+  ])("a rejection code like %s is kept", code => {
+    expect(new ReverseEtlRejectionError(code).code).toBe(code);
+  });
+  it.each(["http_99", "http_600", "http_4220", "Timeout", "TIMEOUT_", "_X", "A__B", "x".repeat(64), "A".repeat(65)])(
+    "a near miss like %s is dropped",
+    code => {
+      expect(new ReverseEtlRejectionError(code).code).toBeUndefined();
+    }
+  );
   it("source validation fails before flushing an earlier buffer and hides source values", async () => {
     const f = fixture();
     f.rows[1].row.address = "private-bad-email";

@@ -15,6 +15,18 @@ function bearer(req: NextApiRequest): string | undefined {
   return scheme?.toLowerCase() === "bearer" && token ? token : undefined;
 }
 
+/**
+ * Whether the request carries a bearer in the `tokenId:secret` shape. Only then is a token looked up, so only then can anything
+ * be guessed; a request without one is answered 401 at once and costs no lookup. It mirrors the two early returns of
+ * `requireAccessToken`.
+ */
+export function carriesTokenShape(req: NextApiRequest): boolean {
+  const raw = bearer(req);
+  if (!raw) return false;
+  const [tokenId, secret] = raw.split(":");
+  return !!tokenId && !!secret;
+}
+
 // Mints a 401 response that points the client at our OAuth metadata
 // (per MCP / RFC 9728). Without this header, MCP clients won't know how
 // to start the OAuth flow.
@@ -104,6 +116,7 @@ export class AuthChecker {
         loginProvider: user.loginProvider,
         refreshTokenId: at.refreshTokenId,
         clientName: at.refreshToken.oauthClient?.name,
+        role: at.refreshToken.role,
       },
     };
   }
@@ -166,6 +179,9 @@ export class AuthChecker {
         // Attribute audit rows to the API key itself (no OAuth refresh token here).
         refreshTokenId: token.id,
         clientName: token.name ?? undefined,
+        // The key's own limits, so MCP tools enforce them like the REST API does.
+        role: token.role,
+        workspaceId: token.workspaceId,
       },
     };
   }

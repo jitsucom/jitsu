@@ -1,4 +1,4 @@
-import { createRoute } from "../../lib/api";
+import { createRoute, assertNotLimitedKey } from "../../lib/api";
 import { db } from "../../lib/server/db";
 import { requireDefined } from "juava";
 import { getServerLog } from "../../lib/server/log";
@@ -17,8 +17,13 @@ const serverEnv = getServerEnv();
 export default createRoute()
   .GET({
     auth: true,
+    // A link of another site must not run this: for a user with no profile it creates one, and for a personal-email signup that is refused it deletes the
+    // orphaned Firebase account. Only the cross-site case is refused; `mutates` would also block the route during maintenance, and it has to stay open for the
+    // users who already have a profile.
+    rejectCrossSite: true,
   })
   .handler(async ({ req, query, user }) => {
+    assertNotLimitedKey(user);
     await initTelemetry();
     const workspaceAccess = await db.prisma().workspaceAccess.findFirst({
       where: { userId: requireDefined(user.internalId, `internal id is not defined`) },

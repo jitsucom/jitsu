@@ -1,3 +1,4 @@
+import { withAuthRateLimit } from "../../../lib/server/rate-limit/auth";
 import { Api, inferUrl, nextJsApiHandler } from "../../../lib/api";
 import { z } from "zod";
 import {
@@ -8,10 +9,11 @@ import {
   getAuthCookieDomain,
   isUnverifiedPasswordAccount,
 } from "../../../lib/server/firebase-server";
-import { ApiError } from "../../../lib/shared/errors";
+import { ApiError, SESSION_REVOKED } from "../../../lib/shared/errors";
 import { SerializeOptions, serialize } from "cookie";
 import { getAppEndpoint } from "../../../lib/domains";
 import { getServerLog } from "../../../lib/server/log";
+import { impersonationCookieLifetimeMs, impersonationState } from "../../../lib/shared/impersonation";
 
 const log = getServerLog("firebase");
 
@@ -34,18 +36,49 @@ export const api: Api = {
       const secure = getAppEndpoint(req).protocol === "https";
       const csrfCookie = req.cookies["fb-csrfToken"];
       if (csrfToken !== csrfCookie) {
-        log
-          .atError()
-          .log(`CSRF cookie (${csrfCookie}) doesn't match provided token ${csrfToken}`, JSON.stringify(req.cookies));
+        // The cookie jar holds the session cookies and the tokens are credentials: log neither, only whether the cookie existed.
+        log.atError().log(`CSRF token does not match the CSRF cookie (cookie ${csrfCookie ? "present" : "missing"})`);
         throw new ApiError("CSRF error", { status: 401 });
       }
       // JITSU-018: never mint a session cookie for an unverified email+password
       // account, even if the client-side gate was bypassed.
-      const decodedIdToken = await firebase().auth().verifyIdToken(idToken);
+      // JITSU-297: a token that was revoked at sign-out, or of a disabled account, must not mint a new 5-day session. The
+      // browser gets a 401 with a code it recognizes, so that it signs out and shows the sign-in page, not an error screen.
+      // A deleted account is the same case: the revocation check looks the account up, and getFirebaseUser treats it as signed out.
+      const decodedIdToken = await firebase()
+        .auth()
+        .verifyIdToken(idToken, true)
+        .catch((e: any) => {
+          if (
+            e?.code === "auth/id-token-revoked" ||
+            e?.code === "auth/user-disabled" ||
+            e?.code === "auth/user-not-found"
+          ) {
+            throw new ApiError("The Firebase session was revoked, sign in again", {
+              status: 401,
+              responseObject: { code: SESSION_REVOKED },
+            });
+          }
+          throw e;
+        });
       if (isUnverifiedPasswordAccount(decodedIdToken)) {
         throw new ApiError("Email address is not verified", { status: 403 });
       }
-      const { cookie, expiresIn } = await createSessionCookie(idToken);
+      // auth_time survives token refreshes, so a "become" session cannot be extended past its first hour,
+      // and the cookie is cut to what is left of that hour rather than getting a fresh one
+      const imp = impersonationState(decodedIdToken);
+      if (imp.impersonated && imp.expired) {
+        throw new ApiError("Impersonation session expired", { status: 401 });
+      }
+      let cookieLifetime: number | undefined;
+      if (imp.impersonated) {
+        cookieLifetime = impersonationCookieLifetimeMs(imp.remainingMs);
+        if (cookieLifetime === undefined) {
+          // under Firebase's five-minute minimum: the cookie already issued ends by the same deadline
+          return { ok: true };
+        }
+      }
+      const { cookie, expiresIn } = await createSessionCookie(idToken, cookieLifetime);
 
       // Audit logging lives in /api/fb-auth/audit-login which the client
       // calls only at the actual sign-in moment. This endpoint is hit on
@@ -58,7 +91,8 @@ export const api: Api = {
       // Never log the cookie value itself — it's a bearer session credential.
       log.atDebug().log(`Setting firebase auth cookie (domain: ${domain ?? "host-only"}, maxAge: ${expiresIn}ms)`);
       const options: SerializeOptions = {
-        maxAge: expiresIn,
+        // `cookie` takes seconds, expiresIn is milliseconds
+        maxAge: Math.floor(expiresIn / 1000),
         httpOnly: true,
         secure,
         path: "/",
@@ -82,4 +116,4 @@ export const api: Api = {
   },
 };
 
-export default nextJsApiHandler(api);
+export default withAuthRateLimit(nextJsApiHandler(api), { bucket: "session", dbIndependent: true });

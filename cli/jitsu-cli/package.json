@@ -20,6 +20,7 @@
   "scripts": {
     "clean": "rm -rf ./dist ./compiled",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run",
     "build": "tsc && tsx build.mts",
     "cli": "tsx src/index.ts",
     "run": "pnpm build && node dist/main.js",
@@ -32,7 +33,7 @@
   },
   "dependencies": {
     "esbuild": "catalog:",
-    "figlet": "^1.6.0",
+    "figlet": "^1.11.3",
     "jest-cli": "^29.7.0",
     "tslib": "catalog:",
     "typescript": "catalog:"
@@ -64,6 +65,6 @@
     "semver": "^7.5.4",
     "tsx": "catalog:",
     "vitest": "catalog:",
-    "vite": "^6.4.3"
+    "vite": "^6.4.4"
   }
 }

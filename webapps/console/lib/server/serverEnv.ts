@@ -88,6 +88,10 @@ const ServerEnvSchema = ClientEnvSchema.extend({
   // Enable debug mode for sync operations
   DEBUG_SYNCS: z.string().default("false").transform(isTruish),
 
+  // Optional server-only Jev integration for schema-only Reverse ETL mapping suggestions.
+  TYPESAFE_API_KEY: z.string().optional(),
+  TYPESAFE_MAPPING_MODEL: z.string().default("jev-1.14.0"),
+
   // ============================================
   // Authentication & OAuth
   // ============================================
@@ -103,6 +107,7 @@ const ServerEnvSchema = ClientEnvSchema.extend({
 
   // Google Ads API developer token
   GOOGLE_ADS_DEVELOPER_TOKEN: z.string().optional(),
+  MICROSOFT_ADS_DEVELOPER_TOKEN: z.string().optional(),
 
   // JWT signing secret for NextAuth sessions (required)
   JWT_SECRET: z.string(),
@@ -130,6 +135,11 @@ const ServerEnvSchema = ClientEnvSchema.extend({
 
   // Enable dynamic OIDC provider support
   DYNAMIC_OIDC_ENABLED: z.string().default("false").transform(isTruish),
+
+  // Let MCP clients register as public clients (token_endpoint_auth_method "none", no client secret) at /oauth/register and
+  // advertise it in the discovery document. Off, such a client gets a secret like any other, so the release can be rolled back
+  // without stranding public clients. Public clients that already exist keep working either way.
+  MCP_PUBLIC_CLIENTS_ENABLED: z.string().default("false").transform(isTruish),
 
   // Enable email/password login
   ENABLE_CREDENTIALS_LOGIN: z.string().default("false").transform(isTruish),
@@ -192,6 +202,7 @@ const ServerEnvSchema = ClientEnvSchema.extend({
   ROTOR_AUTH_KEY: z.string().optional(),
 
   // Functions server URL template (use ${workspaceId} as placeholder)
+  FUNCTIONS_SERVER_PRIVATE_KEY: z.string().optional(),
   FUNCTIONS_SERVER_URL_TEMPLATE: z.string().default("http://fs-${workspaceId}:3456"),
 
   // Default functions class when workspace has no explicit setting
@@ -346,6 +357,13 @@ const ServerEnvSchema = ClientEnvSchema.extend({
 
   // Comma-separated list of allowed CNAME values for custom domains
   CUSTOM_DOMAIN_CNAMES: z.string().optional(),
+  // JITSU-304: proof of domain ownership by a TXT record. off (default) | observe (record and show, withhold nothing) | enforce.
+  // Read leniently by lib/server/domain-verification.ts: a wrong value means off, never a crash of the whole env.
+  DOMAIN_VERIFICATION: z.string().optional(),
+  // comma-separated secrets; the first issues the values, all are accepted when checking (a rotation adds a new first key)
+  DOMAIN_VERIFICATION_KEYS: z.string().optional(),
+  // comma-separated resolvers for the TXT lookups (host or host:port); default: public resolvers, not the cluster DNS
+  DOMAIN_VERIFICATION_DNS_SERVERS: z.string().optional(),
 
   // Ingestion manager service URL
   INGMGR_URL: z.string().optional(),
@@ -401,6 +419,12 @@ const ServerEnvSchema = ClientEnvSchema.extend({
 
   // Master kill switch. Set to "false" to disable rate limiting entirely.
   MINUTE_RATE_LIMIT_ENABLED: z.string().default("true").transform(isTruish),
+  AUTH_ATTEMPT_RATE_LIMIT: z.coerce.number().int().positive().default(60),
+  AUTH_SESSION_RATE_LIMIT: z.coerce.number().int().positive().default(300),
+  // The per-address limits of the authentication endpoints charge the address in X-Real-IP, which the production ingress sets.
+  // A console that callers reach directly (the stock Docker Compose setup) must set this to false, or callers pick the
+  // address they are charged to; the address of the connection is used instead.
+  AUTH_TRUST_X_REAL_IP: z.string().default("true").transform(isTruish),
 
   // Base per-minute budget. All (auth class × HTTP method) limits derive
   // from this number via fixed multipliers (see MULTIPLIERS in
@@ -420,11 +444,35 @@ const ServerEnvSchema = ClientEnvSchema.extend({
   MINUTE_RATE_LIMIT_SESSION_PUT: z.coerce.number().optional(),
   MINUTE_RATE_LIMIT_SESSION_PATCH: z.coerce.number().optional(),
   MINUTE_RATE_LIMIT_SESSION_DELETE: z.coerce.number().optional(),
+
+  // ============================================
+  // Outbound requests to URLs that users type in
+  // ============================================
+
+  // Comma-separated hostnames that may stay on a local address when the console calls such a URL (the OTLP logs
+  // "send test" request). The same variable the rotor and Bulker guards read.
+  FETCH_LOCAL_WHITELIST: z.string().optional(),
 });
 
 export type ServerEnv = z.infer<typeof ServerEnvSchema>;
 
 let serverEnvCache: ServerEnv | undefined;
+
+/**
+ * Sets NEXTAUTH_URL if it isn't already, and invalidates the cache so the
+ * next getServerEnv() picks it up. next-auth's own origin detection
+ * (utils/detect-origin.js) reads process.env.NEXTAUTH_URL directly — there's
+ * no NextAuthOptions-level override — so this has to be a real env mutation,
+ * not just a value threaded through our own config. Centralized here (the
+ * only module allowed to touch process.env directly) rather than in
+ * nextauth.config.ts itself.
+ */
+export function ensureNextAuthUrl(fallback: string): void {
+  if (!process.env.NEXTAUTH_URL) {
+    process.env.NEXTAUTH_URL = fallback;
+    serverEnvCache = undefined;
+  }
+}
 
 /**
  * Gets validated server environment variables.

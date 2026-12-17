@@ -1,12 +1,12 @@
 import { NextApiRequest, NextApiResponse } from "next";
-import { getUser } from "../../lib/api";
-import { requireDefined } from "juava";
+import { getUser, hasAdminProfile, isPlatformAdmin, keyWorkspaceScope } from "../../lib/api";
 import { getRequestHost, getTopLevelDomain } from "../../lib/server/origin";
 import { db } from "../../lib/server/db";
 import { getServerLog } from "../../lib/server/log";
 import { getUserPreferenceService } from "../../lib/server/user-preferences";
 import { SessionUser } from "../../lib/schema";
 import { getServerEnv } from "../../lib/server/serverEnv";
+import { FirebaseLookupError } from "../../lib/server/firebase-server";
 
 const log = getServerLog("me");
 
@@ -57,12 +57,26 @@ function handleCors(requestDomain: string, origin: string | undefined, res: Next
   }
 }
 
-async function getWorkspaces(internalUserId: string) {
-  const userModel = requireDefined(
-    await db.prisma().userProfile.findUnique({ where: { id: internalUserId } }),
-    `User ${internalUserId} does not exist`
-  );
-  if (userModel.admin) {
+async function getWorkspaces(user: SessionUser) {
+  const internalUserId = user.internalId;
+  // A key limited to one workspace lists that one only. A member gets it through the membership, in the query that fetches
+  // it, so a member removed meanwhile gets nothing; a platform admin who has not joined it gets it by the admin flag.
+  const scope = keyWorkspaceScope(user);
+  if (scope) {
+    // one statement on Workspace carries both predicates; an `include` through the membership would load the row in a second one
+    const member = await db.prisma().workspace.findFirst({
+      where: { id: scope, deleted: false, workspaceAccess: { some: { userId: internalUserId } } },
+    });
+    if (member) {
+      return [member];
+    }
+    const workspace = (await hasAdminProfile(user))
+      ? await db.prisma().workspace.findFirst({ where: { id: scope, deleted: false } })
+      : null;
+    return workspace ? [workspace] : [];
+  }
+  // a key limited to a role is not a platform admin here
+  if (await isPlatformAdmin(user)) {
     return await db.prisma().workspace.findMany({ where: { deleted: false } });
   }
   return (
@@ -74,7 +88,9 @@ async function getWorkspaces(internalUserId: string) {
 
 async function getLastWorkspace(user: SessionUser) {
   const pref = await getUserPreferenceService(db.prisma()).getPreferences({ userId: user.internalId });
-  if (pref?.lastUsedWorkspaceId) {
+  // a key limited to one workspace is not shown another one, such as the one the user last opened in the browser
+  const scope = keyWorkspaceScope(user);
+  if (pref?.lastUsedWorkspaceId && (!scope || pref.lastUsedWorkspaceId === scope)) {
     return {
       id: pref.lastUsedWorkspaceId,
       slug:
@@ -88,14 +104,23 @@ async function getLastWorkspace(user: SessionUser) {
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   const [hostname] = getRequestHost(req).split(":");
   handleCors(hostname, req.headers.origin, res);
-  const user = await getUser(res, req, true);
+  // Callers are other apps that only read "signed in or not". A failed Firebase account lookup is answered the way it was before
+  // the revocation check moved out of the SDK: not signed in, instead of an unhandled 500. The failure is logged. Only that
+  // lookup gets this: an API key is resolved through the database, and an outage there stays an error.
+  const user = await getUser(res, req).catch(err => {
+    if (!(err instanceof FirebaseLookupError)) {
+      throw err;
+    }
+    log.atWarn().withCause(err).log("Could not resolve the session user, answering not signed in");
+    return undefined;
+  });
   if (!user) {
     res.send({ auth: false });
   } else {
     res.send({
       auth: true,
       user: user,
-      workspaces: req.query.workspaces === "true" ? await getWorkspaces(user.internalId) : undefined,
+      workspaces: req.query.workspaces === "true" ? await getWorkspaces(user) : undefined,
       lastUsedWorkspace: req.query.lastWorkspace === "true" ? await getLastWorkspace(user) : undefined,
     });
   }

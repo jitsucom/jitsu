@@ -2,16 +2,23 @@ import type { PrismaClient } from "@prisma/client";
 import type { NextApiRequest } from "next";
 import { deepCopy, randomId, requireDefined, rpc } from "juava";
 import { SessionUser, SyncOptionsType } from "../schema";
-import { getAllConfigObjectTypeNames, getConfigObjectType, parseObject } from "../schema/config-objects";
-import { containsMaskedSecrets, unmaskSecretsFromOriginal } from "../schema/secrets";
+import {
+  getAllConfigObjectTypeNames,
+  getConfigObjectType,
+  parseObject,
+  withSchemaDefaults,
+} from "../schema/config-objects";
+import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal } from "../schema/secrets";
 import { getCoreDestinationTypeNonStrict, MASKED_SECRET } from "../schema/destinations";
-import { verifyAccess, verifyAccessWithRole } from "../api";
-import { prepareZodObjectForDeserialization } from "../zod";
+import { hasAdminProfile, isPlatformAdmin, keyWorkspaceScope, verifyAccess, verifyAccessWithRole } from "../api";
+import { describeValidationIssues, prepareZodObjectForDeserialization, validationIssues } from "../zod";
 import { ApiError } from "../shared/errors";
+import { assertCustomDomainsAllowed, assertIdentityStitchingAllowed } from "./plan-gate";
 import { configObjectAuditLog } from "./audit-log";
 import { productTelemetryEnabled, trackTelemetryEvent, withProductAnalytics } from "./telemetry";
 import { scheduleSync, validateSyncSchedule } from "./sync";
 import { getEeServerConnection, isEEAvailable, serviceTokenHeaders } from "./ee";
+import { writeClaimingDomains } from "./custom-domains";
 import { omitDeletedList } from "./omit-deleted";
 import { getServerLog } from "./log";
 import {
@@ -24,6 +31,50 @@ import {
 import { supportsWarehouseReader } from "@jitsu/warehouse-query/src/schema";
 
 const log = getServerLog("config-objects-service");
+
+function missingOpenAiEventPixel(config: any): boolean {
+  return config?.destinationType === "openai-ads" && (typeof config.pixelId !== "string" || !config.pixelId.trim());
+}
+
+const openAiEventPixelError = () =>
+  new ApiError("OpenAI event connections require a Pixel ID on the destination", { status: 400 });
+
+function missingMetaEventPixel(config: any): boolean {
+  return (
+    config?.destinationType === "facebook-conversions" && (typeof config.pixelId !== "string" || !config.pixelId.trim())
+  );
+}
+
+const metaEventPixelError = () =>
+  new ApiError("Meta event connections require a Pixel / Dataset ID on the destination", { status: 400 });
+
+function eventDestinationError(config: any): ApiError | undefined {
+  if (getCoreDestinationTypeNonStrict(config?.destinationType)?.reverseEtlOnly)
+    return new ApiError("This destination supports Reverse ETL only, not event connections", { status: 400 });
+  if (missingMetaEventPixel(config)) return metaEventPixelError();
+  if (missingOpenAiEventPixel(config)) return openAiEventPixelError();
+  if (
+    config?.destinationType === "google-ads" &&
+    !config.conversionActionId?.trim() &&
+    !config.conversionActions?.some((value: unknown) => {
+      if (typeof value !== "string") return false;
+      const equals = value.indexOf("=");
+      return equals > 0 && !!value.slice(0, equals).trim() && /^\d+$/.test(value.slice(equals + 1).trim());
+    })
+  )
+    return new ApiError(
+      "Google Ads event connections require a default Conversion Action ID or per-event conversion actions",
+      { status: 400 }
+    );
+}
+
+function ingestionDestinationError(config: any): ApiError | undefined {
+  if (config?.destinationType === "redshift" && !config.bucket?.trim())
+    return new ApiError(
+      "Redshift ingestion connections and ordinary syncs require an S3 staging bucket. A source-only Reverse ETL warehouse does not.",
+      { status: 400 }
+    );
+}
 
 export interface ConfigObjectsServiceDeps {
   prisma: PrismaClient;
@@ -106,11 +157,25 @@ export class ConfigObjectsService {
   }> {
     const limit = Math.min(Math.max(opts.limit ?? WORKSPACES_PAGE_MAX, 1), WORKSPACES_PAGE_MAX);
     const offset = Math.max(opts.offset ?? 0, 0);
-    const userModel = requireDefined(
-      await this.prisma.userProfile.findUnique({ where: { id: user.internalId } }),
-      `User ${user.internalId} does not exist`
-    );
-    const [total, workspaces] = userModel.admin
+    // A key limited to one workspace lists that one only. A member gets it through the membership, in the query that fetches
+    // it, so a member removed meanwhile gets nothing; a platform admin who has not joined it gets it by the admin flag.
+    const scope = keyWorkspaceScope(user);
+    if (scope) {
+      const select = { id: true, name: true, slug: true };
+      // one statement on Workspace carries both predicates; an `include` through the membership would load the row in a second one
+      const member = await this.prisma.workspace.findFirst({
+        where: { id: scope, deleted: false, workspaceAccess: { some: { userId: user.internalId } } },
+        select,
+      });
+      const workspace =
+        member ??
+        ((await hasAdminProfile(user))
+          ? await this.prisma.workspace.findFirst({ where: { id: scope, deleted: false }, select })
+          : null);
+      const workspaces = workspace && offset === 0 ? [workspace] : [];
+      return { workspaces, total: workspace ? 1 : 0, limit, offset, hasMore: false };
+    }
+    const [total, workspaces] = (await isPlatformAdmin(user))
       ? await Promise.all([
           this.prisma.workspace.count({ where: { deleted: false } }),
           this.prisma.workspace.findMany({
@@ -210,14 +275,28 @@ export class ConfigObjectsService {
     if (incoming.cloneId) {
       log.atInfo().log(`Unmasking secrets for ${type} clone: ${incoming.id}`);
       if (containsMaskedSecrets(object)) {
+        // JITSU-281: the original must be a live object of the same type. Without that, a type that takes any field (a
+        // stream) could name a destination or a service and get its stored secrets restored into itself and read back.
         const clonesOriginal = await this.prisma.configurationObject.findFirst({
-          where: { id: incoming.cloneId, workspaceId },
+          where: { id: incoming.cloneId, workspaceId, type, deleted: false },
         });
-        if (clonesOriginal?.config) {
-          object = unmaskSecretsFromOriginal(object, clonesOriginal.config as any);
+        if (!clonesOriginal?.config) {
+          throw new ApiError(`${type} with id ${incoming.cloneId} does not exist`, { status: 404 });
         }
+        object = unmaskSecretsFromOriginal(
+          object,
+          clonesOriginal.config as any,
+          withSchemaDefaults(type, clonesOriginal.config),
+          await serviceTargetKindsOf(clonesOriginal.config)
+        );
       }
     }
+    // JITSU-228: *before* inputFilter, not after. The stream filter calls
+    // checkOrAddToIngress() for every submitted domain, which provisions it —
+    // so gating afterwards returns 403 to the caller while the externally
+    // visible side effect has already happened. Nothing is lost by checking
+    // first: domainsOf() trims and lowercases exactly as the filter does.
+    await assertCustomDomainsAllowed(user, workspace, type, object, undefined, opts.req);
     object = await configObjectType.inputFilter(object, "create", workspace);
     const inspectedWarehouse =
       type === "model" ? await validateModelForSave(this.prisma, workspaceId, object) : undefined;
@@ -226,10 +305,13 @@ export class ConfigObjectsService {
     delete object.workspaceId;
     delete object.cloneId;
 
-    const created = await modelMutation(this.prisma, workspaceId, type, async tx => {
+    const createRow = async (tx: Parameters<typeof recheckModelWarehouse>[0]) => {
       if (type === "model") await recheckModelWarehouse(tx, workspaceId, object.warehouseId, inspectedWarehouse);
       return tx.configurationObject.create({ data: { id, workspaceId, config: object, type } });
-    });
+    };
+    const created = await (["stream", "domain"].includes(type)
+      ? writeClaimingDomains(this.prisma, workspace, type, object, createRow)
+      : modelMutation(this.prisma, workspaceId, type, createRow));
 
     if (["destination", "service"].includes(type)) {
       const count = await this.prisma.configurationObject.count({
@@ -313,12 +395,17 @@ export class ConfigObjectsService {
     const prevVersion = deepCopy(object.config);
     const merged = await configObjectType.merge(object.config, { ...body, id, workspaceId });
     const parsed = parseObject(type, merged);
+    // JITSU-228: before inputFilter, for the same reason as in create — the
+    // filter provisions the domain in ingress before we have decided whether
+    // the caller may have it. Only a domain that is not already on the object
+    // is refused.
+    await assertCustomDomainsAllowed(user, workspace, type, parsed, prevVersion, opts.req);
     const filtered = await configObjectType.inputFilter(parsed, "update", workspace);
     const inspectedWarehouse =
       type === "model" ? await validateModelForSave(this.prisma, workspaceId, filtered) : undefined;
     delete filtered.id;
     delete filtered.workspaceId;
-    await modelMutation(this.prisma, workspaceId, type, async tx => {
+    const updateRow = async (tx: Parameters<typeof recheckModelWarehouse>[0]) => {
       await guardReverseDeliveryChanges(tx, workspaceId, id, type);
       if (type === "model") await recheckModelWarehouse(tx, workspaceId, filtered.warehouseId, inspectedWarehouse);
       if (type === "destination") {
@@ -327,6 +414,26 @@ export class ConfigObjectsService {
         const current = await tx.configurationObject.findFirstOrThrow({
           where: { id, workspaceId, type, deleted: false },
         });
+        if (
+          ingestionDestinationError(filtered) &&
+          (await tx.configurationObjectLink.count({
+            where: {
+              workspaceId,
+              toId: id,
+              deleted: false,
+              OR: [{ type: { in: ["push", "sync"] } }, { type: null }],
+            },
+          })) > 0
+        )
+          throw ingestionDestinationError(filtered)!;
+        if (
+          eventDestinationError(filtered) &&
+          (await tx.configurationObjectLink.count({
+            where: { workspaceId, toId: id, deleted: false, from: { type: "stream" } },
+          })) > 0
+        ) {
+          throw eventDestinationError(filtered)!;
+        }
         if (
           !supportsWarehouseReader(filtered) ||
           filtered.destinationType !== (current.config as any).destinationType
@@ -338,7 +445,10 @@ export class ConfigObjectsService {
         where: { id, workspaceId, type, deleted: false },
         data: { config: filtered },
       });
-    });
+    };
+    await (["stream", "domain"].includes(type)
+      ? writeClaimingDomains(this.prisma, workspace, type, filtered, updateRow)
+      : modelMutation(this.prisma, workspaceId, type, updateRow));
     await trackTelemetryEvent("config-object-update", { objectType: type });
     // Emit for HTTP and MCP callers alike; origin (ui/api/cli/mcp) is stamped by withProductAnalytics.
     await withProductAnalytics(p => p.track("update_object", objectAnalyticsProps(type, id, filtered)), {
@@ -510,12 +620,17 @@ export class ConfigObjectsService {
       });
     }
 
+    // JITSU-228: refuse switching Identity Stitching on without the entitlement.
+    await assertIdentityStitchingAllowed(user, workspaceId, data, existingLink?.data, opts.req);
+
     let createdOrUpdated: any;
     if (existingLink) {
-      createdOrUpdated = await this.prisma.configurationObjectLink.update({
-        where: { id: existingLink.id },
-        data: { data, deleted: false, workspaceId },
-      });
+      createdOrUpdated = await this.mutateEventLink(workspaceId, existingLink.toId, existingLink.type ?? "push", tx =>
+        tx.configurationObjectLink.update({
+          where: { id: existingLink.id },
+          data: { data, deleted: false, workspaceId },
+        })
+      );
       await configObjectAuditLog(
         user,
         workspaceId,
@@ -526,16 +641,20 @@ export class ConfigObjectsService {
         opts.req
       );
     } else {
-      createdOrUpdated = await this.prisma.configurationObjectLink.create({
-        data: {
-          id: `${workspaceId}-${fromId.substring(fromId.length - 4)}-${toId.substring(toId.length - 4)}-${randomId(6)}`,
-          workspaceId,
-          fromId,
-          toId,
-          data,
-          type,
-        },
-      });
+      createdOrUpdated = await this.mutateEventLink(workspaceId, toId, type, tx =>
+        tx.configurationObjectLink.create({
+          data: {
+            id: `${workspaceId}-${fromId.substring(fromId.length - 4)}-${toId.substring(toId.length - 4)}-${randomId(
+              6
+            )}`,
+            workspaceId,
+            fromId,
+            toId,
+            data,
+            type,
+          },
+        })
+      );
       await configObjectAuditLog(
         user,
         workspaceId,
@@ -600,7 +719,11 @@ export class ConfigObjectsService {
       }
     }
     await this.validateLinkData(workspaceId, type, existing.toId, data);
-    const updated = await this.prisma.configurationObjectLink.update({ where: { id: existing.id }, data: { data } });
+    // JITSU-228: a connection that already has it keeps it; only turning it on is gated.
+    await assertIdentityStitchingAllowed(user, workspaceId, data, existing.data, opts.req);
+    const updated = await this.mutateEventLink(workspaceId, existing.toId, type, tx =>
+      tx.configurationObjectLink.update({ where: { id: existing.id }, data: { data } })
+    );
     await configObjectAuditLog(
       user,
       workspaceId,
@@ -613,15 +736,39 @@ export class ConfigObjectsService {
     return { id: updated.id, updated: true };
   }
 
+  /**
+   * Check event credentials even without strict/options validation. Share the destination
+   * mutation lock so creating a connection cannot race with removing its pixel ID.
+   * Audit/telemetry and network calls stay outside this short transaction.
+   */
+  private async mutateEventLink<T>(
+    workspaceId: string,
+    toId: string,
+    type: string,
+    write: (db: Pick<PrismaClient, "configurationObjectLink">) => Promise<T>
+  ): Promise<T> {
+    return modelMutation(this.prisma, workspaceId, "destination", async tx => {
+      const destination = await tx.configurationObject.findFirst({
+        where: { workspaceId, id: toId, type: "destination", deleted: false },
+      });
+      if (!destination) throw new ApiError("Destination not found", { status: 400 });
+      const error =
+        ingestionDestinationError(destination.config) ??
+        (type === "sync" ? undefined : eventDestinationError(destination.config));
+      if (error) throw error;
+      return write(tx);
+    });
+  }
+
   /** Validate connection `data` against the destination's connection options / sync schema. No-op if undefined. */
   private async validateLinkData(workspaceId: string, type: string, toId: string, data: any): Promise<void> {
     if (data === undefined) return;
     if (type === "sync") {
       const parseResult = SyncOptionsType.safeParse(data);
       if (!parseResult.success) {
-        throw new ApiError(`Invalid sync options: ${parseResult.error.message}`, {
+        throw new ApiError(`Invalid sync options: ${describeValidationIssues(parseResult.error)}`, {
           status: 400,
-          responseObject: { zodError: parseResult.error },
+          responseObject: { zodError: validationIssues(parseResult.error) },
         });
       }
       return;
@@ -635,10 +782,10 @@ export class ConfigObjectsService {
         const parseResult = destinationType.connectionOptions.safeParse(data);
         if (!parseResult.success) {
           throw new ApiError(
-            `Invalid connection options for ${(destination.config as any)?.["destinationType"]}: ${
-              parseResult.error.message
-            }`,
-            { status: 400, responseObject: { zodError: parseResult.error } }
+            `Invalid connection options for ${
+              (destination.config as any)?.["destinationType"]
+            }: ${describeValidationIssues(parseResult.error)}`,
+            { status: 400, responseObject: { zodError: validationIssues(parseResult.error) } }
           );
         }
       }

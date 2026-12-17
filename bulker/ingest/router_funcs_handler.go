@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"strings"
 
-	kafka2 "github.com/confluentinc/confluent-kafka-go/v2/kafka"
 	"github.com/gin-gonic/gin"
 	"github.com/jitsucom/bulker/eventslog"
 	"github.com/jitsucom/bulker/jitsubase/appbase"
@@ -41,7 +40,7 @@ func (r *Router) FuncsHandler(c *gin.Context) {
 			obj := map[string]any{"body": string(ingestMessageBytes), "error": rError.PublicError.Error(), "status": utils.Ternary(rError.ErrorType == ErrThrottledType, "SKIPPED", "FAILED")}
 			r.eventsLogService.PostAsync(&eventslog.ActorEvent{EventType: eventslog.EventTypeIncoming, Level: eventslog.LevelError, ActorId: metricsId, Event: obj})
 			IngestHandlerRequests(metricsId, utils.Ternary(rError.ErrorType == ErrThrottledType, "throttled", "error"), rError.ErrorType).Inc()
-			_ = r.producer.ProduceAsync(r.config.KafkaDestinationsDeadLetterTopicName, uuid.New(), utils.TruncateBytes(ingestMessageBytes, r.config.MaxIngestPayloadSize), map[string]string{"error": rError.Error.Error()}, kafka2.PartitionAny, messageId, false, 0)
+			r.sendToDeadLetter(messageId, ingestMessageBytes, rError)
 		} else {
 			obj := map[string]any{"body": string(ingestMessageBytes)}
 			obj["status"] = "SUCCESS"
@@ -129,7 +128,7 @@ func (r *Router) FuncsHandler(c *gin.Context) {
 	}
 	fsURL := strings.Replace(r.config.FunctionsServerURLTemplate, "${workspaceId}", deploymentID, 1)
 	endpointURL := fsURL + "/multi"
-	result, err := r.callFunctionsEndpoint(stream, []*ShortDestinationConfig{connection}, endpointURL, ingestMessageBytes, functionsResults, true, messageId, parseReceivedAt(ingestMessage.MessageCreated))
+	result, err := r.callFunctionsEndpoint(stream, []*ShortDestinationConfig{connection}, endpointURL, deploymentID, ingestMessageBytes, functionsResults, true, messageId, parseReceivedAt(ingestMessage.MessageCreated))
 	if err != nil {
 		if strings.Contains(err.Error(), "timeout") {
 			IngestedMessages(connection.ConnectionId, "error", "timeout").Inc()

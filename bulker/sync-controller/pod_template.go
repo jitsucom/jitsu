@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/jitsucom/bulker/jitsubase/utils"
 	v1 "k8s.io/api/core/v1"
@@ -214,6 +216,64 @@ func (c *PodCtx) startedByOrDefault() string {
 		return `{"trigger":"scheduled"}`
 	}
 	return `{"trigger":"manual"}`
+}
+
+// terminateSentinel is coordination with the sidecar, not an isolation boundary.
+const terminateSentinel = "/shared/terminate"
+
+// terminableCommand keeps a shell as PID 1. Lease loss uses USR1 to stop the
+// namespace immediately; ordinary TERM/INT is forwarded to the connector and
+// waits for it, with Kubernetes enforcing the Pod's termination grace period.
+// cmd must exec the connector so $! names its entrypoint, not an intermediate shell.
+func terminableCommand(cmd, sentinel string) string {
+	return fmt.Sprintf(`pid=
+trap 'exit 143' USR1
+trap 'trap "" TERM INT; if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null; wait "$pid"; fi; exit 143' TERM INT
+%[1]s &
+pid=$!
+( while [ ! -e %[2]s ]; do sleep 1; done; kill -USR1 $$ ) &
+watcher=$!
+wait "$pid"
+rc=$?
+kill "$watcher" 2>/dev/null
+wait "$watcher" 2>/dev/null
+exit "$rc"`, cmd, sentinel)
+}
+
+var k8sDollar = regexp.MustCompile(`\$[$(]`)
+
+// Escape shell PID/command substitution from Kubernetes command/args expansion.
+func k8sEscape(script string) string {
+	return k8sDollar.ReplaceAllStringFunc(script, func(m string) string {
+		if m == "$$" {
+			return "$$$$"
+		}
+		return "$$("
+	})
+}
+
+func (c *Config) syncFastShutdownEnabled(syncID string) bool {
+	for _, id := range strings.Split(c.SyncFastShutdownIDs, ",") {
+		id = strings.TrimSpace(id)
+		if id == "*" || (syncID != "" && id == syncID) {
+			return true
+		}
+	}
+	return false
+}
+
+// sourceImageAllowed reports whether a connector image may be started. With SYNC_ALLOWED_IMAGE_PREFIXES unset every
+// image is allowed.
+func (c *Config) sourceImageAllowed(pkg string) bool {
+	if strings.TrimSpace(c.SyncAllowedImagePrefixes) == "" {
+		return true
+	}
+	for _, prefix := range strings.Split(c.SyncAllowedImagePrefixes, ",") {
+		if prefix = strings.TrimSpace(prefix); prefix != "" && strings.HasPrefix(pkg, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // buildSyncPodTemplate is the single source of truth for the autonomous
@@ -443,6 +503,9 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 
 	taskDescriptor := pc.taskDescriptor()
 	annotations := taskDescriptor.ExtractAnnotations()
+	// Let finite connector jobs finish during autoscaled blue-green's
+	// pre-drain wait instead of being evicted by autoscaler scale-down.
+	annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"] = "false"
 
 	appLabel := manualPodAppValue
 	if pc.Cron {
@@ -450,9 +513,9 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 	}
 
 	labels := map[string]string{
-		k8sCreatorLabel:  k8sCreatorLabelValue,
-		labelManagedBy:   managedByValue,
-		labelAppName:     appLabel,
+		k8sCreatorLabel: k8sCreatorLabelValue,
+		labelManagedBy:  managedByValue,
+		labelAppName:    appLabel,
 	}
 	if syncID != "" {
 		labels[labelSyncID] = syncID
@@ -478,11 +541,19 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 	sourceVolumeMounts := []v1.VolumeMount{sharedMount, pipesMount}
 	sidecarVolumeMounts := []v1.VolumeMount{sharedMount, pipesMount}
 
+	sourceCommand := pc.sourceCommand()
+	if sourceCommand != "" && c.syncFastShutdownEnabled(syncID) {
+		// The commands are generated above, never user-supplied shell scripts.
+		sourceCommand = strings.Replace(sourceCommand, `eval "`, `eval "exec `, 1)
+		sourceCommand = k8sEscape(terminableCommand(sourceCommand, terminateSentinel))
+		sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "TERMINATE_SENTINEL", Value: terminateSentinel})
+	}
+
 	containers := []v1.Container{
 		{
 			Name:    "source",
 			Image:   sourceImage,
-			Command: []string{"sh", "-c", pc.sourceCommand()},
+			Command: []string{"sh", "-c", sourceCommand},
 			Env: []v1.EnvVar{
 				{Name: "USE_STREAM_CAPABLE_STATE", Value: "true"},
 				{Name: "AUTO_DETECT_SCHEMA", Value: "true"},
@@ -501,6 +572,18 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		},
 	}
 
+	if c.ExtraCAConfigMap != "" && pc.needsAdmission() {
+		volumes = append(volumes, v1.Volume{Name: "extra-ca", VolumeSource: v1.VolumeSource{ConfigMap: &v1.ConfigMapVolumeSource{
+			LocalObjectReference: v1.LocalObjectReference{Name: c.ExtraCAConfigMap},
+			Items:                []v1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}},
+		}}})
+		for i := range initContainers {
+			if initContainers[i].Name == "admission" {
+				initContainers[i].VolumeMounts = append(initContainers[i].VolumeMounts, v1.VolumeMount{Name: "extra-ca", MountPath: "/etc/jitsu-ca", ReadOnly: true})
+				initContainers[i].Env = append(initContainers[i].Env, v1.EnvVar{Name: "SSL_CERT_FILE", Value: "/etc/jitsu-ca/ca.crt"})
+			}
+		}
+	}
 	return v1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
 			Labels:      labels,
@@ -508,7 +591,7 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		},
 		Spec: v1.PodSpec{
 			RestartPolicy:                 v1.RestartPolicyNever,
-			ShareProcessNamespace:         ptr.To(true),
+			ShareProcessNamespace:         ptr.To(false),
 			TerminationGracePeriodSeconds: ptr.To(int64(c.ContainerGraceShutdownSeconds)),
 			ServiceAccountName:            c.PodsServiceAccount,
 			NodeSelector:                  parseNodeSelector(c.KubernetesNodeSelector),

@@ -3,7 +3,9 @@ import { getApps, initializeApp } from "firebase/app";
 import * as auth from "firebase/auth";
 import { AppConfig, ContextApiResponse, CreateUserResult } from "./schema";
 import { getLog, randomId, requireDefined, rpc } from "juava";
+import { isSessionRevokedError } from "./shared/errors";
 import { useJitsu } from "@jitsu/jitsu-react";
+import { impersonationState } from "./shared/impersonation";
 
 type FirebaseClientSettings = Record<string, any>;
 export type FirebaseProviderInstance =
@@ -21,11 +23,30 @@ export type FirebaseProviderInstance =
  * - `personal-email-rejected` — the server refused a personal-email signup and
  *   already deleted the orphaned Firebase account (JITSU-70); the caller should
  *   surface `message` and sign the stale client session out.
+ * - `account-exists-different-credential` — the email is already linked to a
+ *   different provider (JITSU-244); Firebase refuses to link silently. The
+ *   caller should prompt the user to sign in with `existingProviders[0]` and
+ *   then pass `pendingCredential` to `linkPendingCredential`.
  */
 export type FirebaseAuthResult =
   | { status: "authenticated"; user: ContextApiResponse["user"] }
   | { status: "email-not-verified"; email: string }
-  | { status: "personal-email-rejected"; message: string };
+  | { status: "personal-email-rejected"; message: string }
+  | {
+      status: "account-exists-different-credential";
+      email: string;
+      existingProviders: string[];
+      pendingCredential: auth.AuthCredential;
+    };
+
+/**
+ * `account-exists-different-credential` can only come from an explicit
+ * `signInWith`/`linkPendingCredential` call reacting to a popup error —
+ * passive session resolution (`resolveUser`, on every page load) never
+ * produces it. Excluded here so callers of `resolveUser` don't have to
+ * handle a status that can't actually occur for them.
+ */
+export type PassiveFirebaseAuthResult = Exclude<FirebaseAuthResult, { status: "account-exists-different-credential" }>;
 
 const FirebaseContext = createContext<FirebaseProviderInstance | null>(null);
 
@@ -61,6 +82,16 @@ export interface FirebaseSession {
 
   signInWith(type: string): Promise<FirebaseAuthResult>;
 
+  /**
+   * Completes the account-linking flow started by a `signInWith` call that
+   * returned `account-exists-different-credential`. Must be called only after
+   * the caller has re-authenticated via `signInWith(existingProviders[0])` —
+   * `linkWithCredential` links to whichever user is currently signed in, so
+   * calling this without that re-auth would link the credential to the wrong
+   * account. See JITSU-244.
+   */
+  linkPendingCredential(pendingCredential: auth.AuthCredential): Promise<FirebaseAuthResult>;
+
   signOut(): Promise<void>;
 
   resetPassword(username: string): Promise<void>;
@@ -94,7 +125,7 @@ export interface FirebaseSession {
   resolveUser(
     token?: string,
     opts?: { recordLogin?: boolean }
-  ): { user: Promise<FirebaseAuthResult | null>; cleanup: () => void };
+  ): { user: Promise<PassiveFirebaseAuthResult | null>; cleanup: () => void };
 }
 
 export function getFirebaseAuth(config: FirebaseClientSettings): typeof auth {
@@ -130,7 +161,7 @@ function emailActionSettings(): auth.ActionCodeSettings | undefined {
   return undefined;
 }
 
-async function getUserFromFirebase(currentUser: auth.User): Promise<FirebaseAuthResult> {
+async function getUserFromFirebase(currentUser: auth.User): Promise<PassiveFirebaseAuthResult> {
   const email = requireDefined(currentUser.email, "email of firebase user is undefined");
   // JITSU-018: email+password sign-up issues a valid Firebase JWT before the
   // address is verified. Block such accounts here — before any internal user or
@@ -162,9 +193,10 @@ async function getUserFromFirebase(currentUser: auth.User): Promise<FirebaseAuth
     }
     const newToken = await currentUser.getIdTokenResult(true);
     internalId = newToken.claims.internalId as string;
-    log.atDebug().log(`Refreshed firebase token`, newToken);
+    // not the token result or the user object: they hold the ID token and the refresh token
+    log.atDebug().log(`Refreshed firebase token`, { expiresAt: newToken.expirationTime });
     currentUser = auth.getAuth().currentUser!;
-    log.atDebug().log(`Refreshed firebase user`, currentUser);
+    log.atDebug().log(`Refreshed firebase user`, { uid: currentUser.uid });
     shouldRefreshToken = true;
   }
   const idToken = await currentUser.getIdToken(shouldRefreshToken);
@@ -212,6 +244,18 @@ async function recordFirebaseLogin(user: auth.User | null) {
   }
 }
 
+/**
+ * Ends only this browser's Firebase sign-in. For a session the server has already revoked: /api/fb-auth/revoke-session
+ * would revoke every session of the account, including a sign-in another tab has just made.
+ */
+async function firebaseLocalSignOut() {
+  try {
+    await auth.signOut(auth.getAuth());
+  } catch (e) {
+    log.atWarn().withCause(e).log(`Can't sign out locally`);
+  }
+}
+
 export async function firebaseSignOut() {
   try {
     await auth.signOut(auth.getAuth());
@@ -248,6 +292,9 @@ export function useFirebaseSession(): FirebaseSession {
       signInWith: async () => {
         throw new Error("Firebase auth is not enabled");
       },
+      linkPendingCredential: async () => {
+        throw new Error("Firebase auth is not enabled");
+      },
       signOut: async () => {
         throw new Error("Firebase auth is not enabled");
       },
@@ -278,11 +325,48 @@ export function useFirebaseSession(): FirebaseSession {
 
   return {
     async signInWith(type: string): Promise<FirebaseAuthResult> {
+      const provider = type === "github.com" ? new auth.GithubAuthProvider() : new auth.GoogleAuthProvider();
       try {
-        if (type === "github.com") {
-          await a.signInWithPopup(a.getAuth(), new auth.GithubAuthProvider());
-        } else {
-          await a.signInWithPopup(a.getAuth(), new auth.GoogleAuthProvider());
+        try {
+          await a.signInWithPopup(a.getAuth(), provider);
+        } catch (e: any) {
+          // JITSU-244: Firebase refuses to silently link a second provider to an
+          // email that already has an account under a different one. Surface it
+          // as a result (not a thrown error) so the caller can prompt the user
+          // to re-auth with the existing provider and link, instead of just
+          // showing a dead-end error message.
+          if (e?.code === "auth/account-exists-with-different-credential") {
+            const email: string | undefined = e?.customData?.email;
+            const pendingCredential =
+              type === "github.com"
+                ? auth.GithubAuthProvider.credentialFromError(e)
+                : auth.GoogleAuthProvider.credentialFromError(e);
+            if (email && pendingCredential && pendingCredential.accessToken) {
+              // fetchSignInMethodsForEmail (client SDK) always returns [] on this
+              // project — email-enumeration protection is enabled (JITSU-019).
+              // Look it up server-side instead. The endpoint takes the access
+              // token, not the email — it independently verifies the email via
+              // the provider's own API rather than trusting client input, so
+              // this can't be turned into an email-enumeration oracle. See
+              // sign-in-methods.ts for why that distinction matters.
+              const signInMethods: { providers: string[] } = await rpc(`/api/fb-auth/sign-in-methods`, {
+                body: { provider: type, accessToken: pendingCredential.accessToken },
+              });
+              const existingProviders = signInMethods.providers;
+              // The lookup endpoint now only returns [] for a genuine
+              // auth/user-not-found (a narrow race — the error above already
+              // means Firebase just confirmed this email has an account; any
+              // other failure throws instead of returning an empty list, see
+              // sign-in-methods.ts). With no real provider to offer, don't
+              // build a prompt around an undefined one — it would default to
+              // Google regardless of the actual provider. Fall through to the
+              // original error instead.
+              if (existingProviders.length > 0) {
+                return { status: "account-exists-different-credential", email, existingProviders, pendingCredential };
+              }
+            }
+          }
+          throw e;
         }
         const result = await getUserFromFirebase(a.getAuth().currentUser!);
         if (result.status === "authenticated") {
@@ -301,18 +385,61 @@ export function useFirebaseSession(): FirebaseSession {
         throw e;
       }
     },
+    async linkPendingCredential(pendingCredential: auth.AuthCredential): Promise<FirebaseAuthResult> {
+      try {
+        const currentUser = requireDefined(
+          a.getAuth().currentUser,
+          "linkPendingCredential called without an active Firebase sign-in"
+        );
+        await auth.linkWithCredential(currentUser, pendingCredential);
+        const result = await getUserFromFirebase(a.getAuth().currentUser!);
+        if (result.status === "authenticated") {
+          await analytics.identify(result.user.internalId, { email: result.user.email, name: result.user.name });
+        }
+        return result;
+      } catch (e) {
+        log.atError().withCause(e).log(`Can't link pending credential`);
+        throw e;
+      }
+    },
     resolveUser(token?: string, opts?: { recordLogin?: boolean }) {
       log.atDebug().log("Authorizing through firebase...");
-      const userPromise: Promise<FirebaseAuthResult | null> = new Promise(async (resolve, reject) => {
+      const userPromise: Promise<PassiveFirebaseAuthResult | null> = new Promise(async (resolve, reject) => {
         if (token) {
           await auth.signInWithCustomToken(auth.getAuth(), token);
         }
         let unregister = auth.onAuthStateChanged(
           auth.getAuth(),
           async user => {
-            log.atDebug().log(`Firebase auth result`, user);
+            log.atDebug().log(`Firebase auth result`, { signedIn: !!user, uid: user?.uid });
             try {
-              const result = user ? await getUserFromFirebase(user) : null;
+              // An expired "become" session is refused by create-session; sign out so the user lands on
+              // the sign-in page instead of an error screen that reloads into the same 401.
+              const imp = user ? impersonationState((await user.getIdTokenResult(false)).claims) : undefined;
+              if (imp?.impersonated && imp.expired) {
+                await firebaseSignOut();
+                resolve(null);
+                return;
+              }
+              let result: PassiveFirebaseAuthResult | null;
+              try {
+                result = user ? await getUserFromFirebase(user) : null;
+              } catch (e) {
+                // JITSU-297: the session was revoked elsewhere (sign-out on another device, a disabled account). Sign out of
+                // this browser only, and land on the sign-in page, not on an error screen whose Logout button has no session
+                // to end. The server has revoked it already, so no revoke-session call: it would end every session of the
+                // account, also one that another tab has just started.
+                if (isSessionRevokedError(e)) {
+                  // The SDK shares its sign-in between tabs: if another tab signed in as a different account while this
+                  // request was pending, the rejection belongs to the old account and the new sign-in is left alone.
+                  if (!user || auth.getAuth().currentUser?.uid === user.uid) {
+                    await firebaseLocalSignOut();
+                  }
+                  resolve(null);
+                  return;
+                }
+                throw e;
+              }
               // Record the login only for an explicit sign-in (recordLogin) and only after
               // getUserFromFirebase has minted/linked internalId — otherwise a first-time
               // verified password user's login hits /api/fb-auth/audit-login before the

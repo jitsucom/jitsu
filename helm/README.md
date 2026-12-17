@@ -27,6 +27,35 @@ matching `env.common.KAFKA_BOOTSTRAP_SERVERS` / `DATABASE_URL` /
 `CLICKHOUSE_URL` / `MONGODB_URL` of this chart at it (see
 `values-custom.example.yaml`) — explicit env wins over the published URLs.
 
+## Mac-hosted console over local HTTPS
+
+For a portless console, use its single-prefix `https://console-<branch>.jitsu.localhost`
+origin with these settings in `env.syncctl`:
+
+- `CONSOLE_URL`: `https://console-<branch>.jitsu.localhost`
+- `REPOSITORY_BASE_URL`: `https://console-<branch>.jitsu.localhost/api/admin/export`
+- `REPOSITORY_URL`: `https://console-<branch>.jitsu.localhost/api/admin/export/streams-with-destinations`
+
+Set `RETL_CONSOLE_URL` in the existing Reverse ETL runtime Secret to the same origin
+as `CONSOLE_URL`. This avoids depending on the console's changing development port.
+
+Pods need two additional pieces of local configuration:
+
+- Add that exact hostname to Minikube CoreDNS's existing `hosts` block, using
+  the IP already assigned there to `host.minikube.internal`. This is the Mac's
+  gateway address, **not** the Minikube node IP. The mapping must be refreshed
+  if the gateway changes; it is local cluster configuration, not chart-owned.
+- Create a ConfigMap with key `ca.crt` from portless's public `ca.pem` (never
+  copy `ca-key.pem`), then set `syncctlExtraCAConfigMap` to its name. For example:
+  `kubectl --context minikube -n default create configmap jitsu-portless-ca --from-file=ca.crt=/Users/<user>/.portless/ca.pem`.
+
+The chart mounts this CA into syncctl; syncctl also mounts it into all newly
+created Reverse ETL runner pods. TLS verification remains enabled. This optional
+CA extends runner-wide trust, so use only a CA you control. Restart syncctl and
+start new runner pods after rotating the certificate. Ordinary syncs' admission
+containers also receive the CA to reach the same console; source connectors do
+not. Leave it empty in environments using publicly trusted HTTPS.
+
 ## Quick Start
 
 ```bash
@@ -125,8 +154,9 @@ Provision a Kubernetes Secret containing `RETL_DATABASE_URL`, `RETL_CONSOLE_URL`
 The bucket must already exist, with credentials or workload identity that let the
 runner read/write its artifacts. See [object-storage authentication](REVERSE_ETL.md#cloud-authentication)
 for cloud setup and the optional prefix, region, endpoint and AWS credential keys.
-For Google Ads API streams, optionally add `GOOGLE_ADS_DEVELOPER_TOKEN` to this
-runtime Secret as the fallback when a destination has no developer token. A
+For Google Ads API streams, optionally add `GOOGLE_ADS_DEVELOPER_TOKEN`; for Microsoft
+Ads, add `MICROSOFT_ADS_DEVELOPER_TOKEN` to this runtime Secret as the fallback when
+a destination has no developer token. Both keys are passed to newly created runner pods. A
 controller/console token is not automatically inherited by runner pods.
 Use the restricted database grants from
 [`services/retl-runner/README.md`](../services/retl-runner/README.md), the same
@@ -288,3 +318,44 @@ Secrets are generated automatically by `deploy`. To (re)apply them manually:
 ```bash
 ./dev-deploy.sh secrets
 ```
+
+### Functions-server request authentication
+
+Before running the signed-request functions-server release, provision an Ed25519 key pair
+(PKCS#8 PEM private key, SPKI PEM public key). Keep the private key in the existing
+`jitsu-secrets` Kubernetes Secret, not in Helm values or git:
+
+- `FUNCTIONS_SERVER_PRIVATE_KEY`: console, rotor and profiles callers.
+- `INGEST_FUNCTIONS_SERVER_PRIVATE_KEY`: ingest caller.
+- `OPERATOR_FUNCTIONS_SERVER_PUBLIC_KEY`: operator; it passes only the public key to generated functions-server pods.
+
+Upgrade callers first, then operator, then functions-server. Older functions servers ignore
+the new signature headers. Updated functions servers require a configured public key and
+reject unsigned requests with HTTP 401; health probes remain unauthenticated. Development
+setups must also provision keys. Requests bind the method, path/query, deployment ID and
+SHA-256 of the exact body to an Ed25519 signature with a 60-second clock-skew window.
+This authenticates requests; it does not provide exactly-once execution or replace network isolation.
+
+S2S ingestion requires an explicitly configured private key: a hashed `id:secret` key
+or a legacy plaintext private key. Browser collection continues to support public
+stream IDs and configured domains.
+
+The workspace feature flag `s2s-slug-auth` is an explicit compatibility exception:
+non-strict S2S ingestion may resolve an explicit source-ID slug after missing or invalid
+credentials. This allows anyone who knows that source ID to submit S2S events to that
+workspace. Enable it only for clients that need this behavior; remove it after migrating
+them to valid private keys. It does not enable domain fallback, public-key aliases as
+slugs, strict source fallback, or synchronous-function authentication bypass.
+
+| Authentication | Default behavior | With `s2s-slug-auth` |
+| --- | --- | --- |
+| Valid configured private `id:secret` key | Accepted | Accepted |
+| Explicitly configured legacy plaintext private key | Accepted | Accepted |
+| Missing/invalid key with explicit source-ID slug, non-strict S2S ingestion | Rejected | Accepted for sources in the opted-in workspace |
+| Public stream ID or browser key used only as a write key | Rejected for S2S | Rejected without an eligible explicit slug |
+| Domain-only S2S fallback | Rejected | Rejected |
+| Strict source or synchronous-function call without a valid private key | Rejected | Rejected |
+| Browser collection | Unchanged | Unchanged |
+
+Deploy the console exporter before ingest so opted-in workspaces receive `s2sSlugAuth`
+in their stream configuration. Keep manual deployment ordering described above.

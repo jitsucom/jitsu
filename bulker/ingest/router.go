@@ -54,7 +54,10 @@ type Router struct {
 	repository        appbase.Repository[Streams]
 	scriptRepository  appbase.Repository[Script]
 	producer          *kafkabase.Producer
+	backupProducer    *kafkabase.Producer
+	telemetryProducer *kafkabase.Producer
 	eventsLogService  eventslog.EventsLogService
+	backupShadow      *backupShadow
 	backupsLogger     *BackupLogger
 	httpClient        *http.Client
 	dataHosts         []string
@@ -71,6 +74,7 @@ const (
 
 	ConnectionIdsHeader = "connection_ids"
 
+	ErrProducerType         = "producer error"
 	ErrNoDst                = "no destinations found for stream"
 	ErrThrottledType        = "quota exceeded"
 	ErrThrottledDescription = "billing quota exceeded, event throttled"
@@ -85,6 +89,15 @@ type StreamCredentials struct {
 
 func (sc *StreamCredentials) String() string {
 	return fmt.Sprintf("[slug: %s][domain: %s][writeKey: %s][ingestType: %s]", sc.Slug, sc.Domain, sc.WriteKey, sc.IngestType)
+}
+
+// recordAuthState raises the metric when the router is closed for lack of tokens.
+func recordAuthState(base *appbase.Router) {
+	if base.ClosedWithoutTokens() {
+		ingestAuthMisconfigured.Set(1)
+	} else {
+		ingestAuthMisconfigured.Set(0)
+	}
 }
 
 func NewRouter(appContext *Context, partitionSelector kafkabase.PartitionSelector) *Router {
@@ -118,7 +131,8 @@ func NewRouter(appContext *Context, partitionSelector kafkabase.PartitionSelecto
 		"/api/v1/event",
 		"/api/v1/events",
 		"/api.:ignored",
-	})
+	}, securityHeaders)
+	recordAuthState(base)
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConnsPerHost = 500
@@ -147,7 +161,10 @@ func NewRouter(appContext *Context, partitionSelector kafkabase.PartitionSelecto
 		config:            appContext.config,
 		kafkaConfig:       appContext.kafkaConfig,
 		producer:          appContext.producer,
+		backupProducer:    appContext.backupProducer,
+		telemetryProducer: appContext.telemetryProducer,
 		eventsLogService:  appContext.eventsLogService,
+		backupShadow:      appContext.backupShadow,
 		backupsLogger:     appContext.backupsLogger,
 		repository:        appContext.repository,
 		scriptRepository:  appContext.scriptRepository,
@@ -216,6 +233,15 @@ func NewRouter(appContext *Context, partitionSelector kafkabase.PartitionSelecto
 	return router
 }
 
+// Ingest serves API responses and scripts, not HTML documents. These headers do
+// not change the embedding website's policy or the credential-less CORS rules.
+func securityHeaders(c *gin.Context) {
+	c.Header("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+	c.Header("Referrer-Policy", "strict-origin-when-cross-origin")
+	c.Header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), browsing-topics=()")
+	c.Next()
+}
+
 // CorsMiddleware serves the ingest API as an intentionally open, credential-less
 // endpoint: a constant wildcard origin and no Access-Control-Allow-Credentials.
 // Reflecting the Origin together with allow-credentials would let any site read
@@ -243,7 +269,7 @@ func (r *Router) CorsMiddleware(c *gin.Context) {
 func (r *Router) Health(c *gin.Context) {
 	if r.kafkaConfig == nil {
 		logging.Errorf("Health check: FAILED: kafka config is missing")
-		c.JSON(http.StatusServiceUnavailable, gin.H{"status": "fail", "output": "kafka config is missing"})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"status": "fail"})
 		return
 	}
 
@@ -292,11 +318,22 @@ type BatchPayload struct {
 	SentAt string `json:"sentAt"`
 }
 
+// sendToDeadLetter preserves rejected events other than Kafka producer failures.
+// Producer failures use the pipeline's existing failover policy when enabled;
+// copying them to Kafka again adds load during the same outage.
+func (r *Router) sendToDeadLetter(messageId string, payload []byte, rError *appbase.RouterError) {
+	if rError == nil || rError.ErrorType == ErrProducerType {
+		return
+	}
+	_ = r.telemetryProducer.ProduceAsync(r.config.KafkaDestinationsDeadLetterTopicName, uuid.New(), utils.TruncateBytes(payload, r.config.MaxIngestPayloadSize), map[string]string{"error": rError.Error.Error()}, kafka.PartitionAny, messageId, false, 0)
+}
+
 func (r *Router) sendToRotor(c *gin.Context, messageId string, ingestMessageBytes []byte, stream *StreamWithDestinations, sendResponse bool) (asyncDestinations []string, tagsDestinations []string, rError *appbase.RouterError) {
 	var err error
 	if stream.BackupEnabled {
+		r.backupShadow.copy(stream.Stream.WorkspaceId, ingestMessageBytes)
 		backupTopic := fmt.Sprintf("%sin.id.%s_backup.m.batch.t.backup", r.config.KafkaTopicPrefix, stream.Stream.WorkspaceId)
-		err2 := r.producer.ProduceAsync(backupTopic, uuid.New(), ingestMessageBytes, nil, kafka.PartitionAny, messageId, false, 0)
+		err2 := r.backupProducer.ProduceAsync(backupTopic, uuid.New(), ingestMessageBytes, nil, kafka.PartitionAny, messageId, false, 0)
 		if err2 != nil {
 			r.Errorf("Error producing to backup topic %s: %v", backupTopic, err2)
 		}
@@ -345,9 +382,9 @@ func (r *Router) sendToRotor(c *gin.Context, messageId string, ingestMessageByte
 		err = r.producer.ProduceAsync(topic, messageKey, ingestMessageBytes, map[string]string{ConnectionIdsHeader: strings.Join(asyncDestinations, ",")}, partition, messageId, true, 0)
 		if err != nil {
 			for _, id := range asyncDestinations {
-				IngestedMessages(id, "error", "producer error").Inc()
+				IngestedMessages(id, "error", ErrProducerType).Inc()
 			}
-			rError = r.ResponseError(c, http.StatusInternalServerError, "producer error", true, err, sendResponse, true, false)
+			rError = r.ResponseError(c, http.StatusInternalServerError, ErrProducerType, true, err, sendResponse, true, false)
 		}
 		for _, id := range asyncDestinations {
 			IngestedMessages(id, "success", "").Inc()
@@ -676,7 +713,7 @@ func (r *Router) processSyncDestination(message *IngestMessage, stream *StreamWi
 		for deploymentID, destinations := range byDeployment {
 			fsURL := strings.Replace(r.config.FunctionsServerURLTemplate, "${workspaceId}", deploymentID, 1)
 			endpointURL := fsURL + "/multi"
-			r.callFunctionsEndpoint(stream, destinations, endpointURL, messageBytes, functionsResults, false, message.MessageId, parseReceivedAt(message.MessageCreated))
+			r.callFunctionsEndpoint(stream, destinations, endpointURL, deploymentID, messageBytes, functionsResults, false, message.MessageId, parseReceivedAt(message.MessageCreated))
 		}
 	}
 
@@ -736,7 +773,7 @@ type ConnectionChainResult struct {
 
 // callFunctionsEndpoint sends a request to functions endpoint and expects new format with execLog
 // Response format: map[connectionId]{ events: [], execLog: [] }
-func (r *Router) callFunctionsEndpoint(stream *StreamWithDestinations, destinations []*ShortDestinationConfig, baseURL string, messageBytes []byte, functionsResults map[string]any, fullEvents bool, messageId string, receivedAt time.Time) (result map[string]ConnectionChainResult, err error) {
+func (r *Router) callFunctionsEndpoint(stream *StreamWithDestinations, destinations []*ShortDestinationConfig, baseURL string, deploymentID string, messageBytes []byte, functionsResults map[string]any, fullEvents bool, messageId string, receivedAt time.Time) (result map[string]ConnectionChainResult, err error) {
 	if len(destinations) == 0 {
 		return
 	}
@@ -778,8 +815,8 @@ func (r *Router) callFunctionsEndpoint(stream *StreamWithDestinations, destinati
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Request-Timeout-Ms", strconv.Itoa(int(0.9*float64(r.config.DeviceFunctionsTimeoutMs))))
-	if r.config.RotorAuthKey != "" {
-		req.Header.Set("Authorization", "Bearer "+r.config.RotorAuthKey)
+	if err = utils.SignFunctionsRequest(req, messageBytes, deploymentID, r.config.FunctionsServerPrivateKey); err != nil {
+		return nil, err
 	}
 
 	res, err := r.httpClient.Do(req)
@@ -952,14 +989,14 @@ func (r *Router) emitSyncMetrics(stream *StreamWithDestinations, destinations []
 	connMsgs, billingMsgs := buildSyncMetrics(stream.Stream.WorkspaceId, stream.Stream.Id, destinations, result, messageId, receivedAt)
 	for i := range connMsgs {
 		if cm, err := jsoniter.Marshal(&connMsgs[i]); err == nil {
-			if perr := r.producer.ProduceAsync(metricsTopic, uuid.New(), cm, nil, kafka.PartitionAny, messageId, false, 0); perr != nil {
+			if perr := r.telemetryProducer.ProduceAsync(metricsTopic, uuid.New(), cm, nil, kafka.PartitionAny, messageId, false, 0); perr != nil {
 				r.Errorf("Error producing connection metrics to %s: %v", metricsTopic, perr)
 			}
 		}
 	}
 	for i := range billingMsgs {
 		if bm, err := jsoniter.Marshal(&billingMsgs[i]); err == nil {
-			if perr := r.producer.ProduceAsync(billingTopic, billingMsgs[i].MessageId, bm, nil, kafka.PartitionAny, messageId, false, 0); perr != nil {
+			if perr := r.telemetryProducer.ProduceAsync(billingTopic, billingMsgs[i].MessageId, bm, nil, kafka.PartitionAny, messageId, false, 0); perr != nil {
 				r.Errorf("Error producing billing metrics to %s: %v", billingTopic, perr)
 			}
 		}
@@ -1111,7 +1148,7 @@ func (r *Router) checkHash(hash string, secret string) bool {
 	salt := pk[0]
 	hashPart := pk[1]
 	for _, globalSecret := range r.config.GlobalHashSecrets {
-		if hashPart == hashApiKey(secret, salt, globalSecret) {
+		if appbase.SecureEqual(hashPart, hashApiKey(secret, salt, globalSecret)) {
 			return true
 		}
 	}
@@ -1145,10 +1182,10 @@ func (r *Router) getStream(loc *StreamCredentials, strict, s2sEndpoint bool) *St
 	var locators []StreamLocator
 	if strict {
 		locators = []StreamLocator{r.WriteKeyStreamLocator}
+	} else if s2sEndpoint || loc.IngestType == IngestTypeS2S {
+		locators = []StreamLocator{r.WriteKeyStreamLocator, r.S2SSlugStreamLocator}
 	} else if loc.IngestType == IngestTypeWriteKeyDefined {
 		locators = []StreamLocator{r.WriteKeyStreamLocator, r.SlugStreamLocator, r.AmbiguousDomainStreamLocator, r.SoleStreamLocator}
-	} else if loc.IngestType == IngestTypeS2S {
-		locators = []StreamLocator{r.WriteKeyStreamLocator, r.SlugStreamLocator, r.AmbiguousDomainStreamLocator}
 	} else {
 		locators = []StreamLocator{r.SlugStreamLocator, r.DomainStreamLocator, r.WriteKeyStreamLocator, r.SoleStreamLocator}
 	}
@@ -1186,15 +1223,21 @@ func (r *Router) WriteKeyStreamLocator(loc *StreamCredentials, s2sEndpoint bool)
 	if loc.WriteKey != "" {
 		parts := strings.Split(loc.WriteKey, ":")
 		if len(parts) == 1 {
-			loc.IngestType = utils.Ternary(s2sEndpoint, IngestTypeS2S, IngestTypeBrowser)
-			if s2sEndpoint {
-				return r.repository.GetData().GetS2SStreamByPlainKeyOrId(loc.WriteKey)
+			if s2sEndpoint || loc.IngestType == IngestTypeS2S {
+				stream := r.repository.GetData().GetStreamByPrivatePlainKey(loc.WriteKey)
+				if stream != nil {
+					loc.IngestType = IngestTypeS2S
+				}
+				return stream
 			} else {
+				loc.IngestType = IngestTypeBrowser
 				return r.repository.GetData().GetStreamByPlainKeyOrId(loc.WriteKey)
 			}
-		} else {
+		} else if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
 			binding := r.repository.GetData().getStreamByKeyId(parts[0])
 			if binding != nil {
+				// Key-defined handlers accept either key type, including on S2S URLs.
+				// The validated key determines the event's ingest type.
 				if loc.IngestType != IngestTypeWriteKeyDefined && binding.KeyType != string(loc.IngestType) {
 					r.Debugf("[stream: %s]%s invalid key type found %s", binding.StreamId, loc.String(), binding.KeyType)
 				} else if !r.checkHash(binding.Hash, parts[1]) {
@@ -1208,6 +1251,20 @@ func (r *Router) WriteKeyStreamLocator(loc *StreamCredentials, s2sEndpoint bool)
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// S2SSlugStreamLocator is a workspace-controlled compatibility exception. It
+// accepts only an explicit source ID, never a public-key alias or a domain.
+func (r *Router) S2SSlugStreamLocator(loc *StreamCredentials, _ bool) *StreamWithDestinations {
+	if loc.Slug == "" {
+		return nil
+	}
+	stream := r.repository.GetData().GetStreamByPlainKeyOrId(loc.Slug)
+	if stream != nil && stream.Stream.Id == loc.Slug && stream.S2SSlugAuth && !stream.Stream.Strict {
+		loc.IngestType = IngestTypeS2S
+		return stream
 	}
 	return nil
 }

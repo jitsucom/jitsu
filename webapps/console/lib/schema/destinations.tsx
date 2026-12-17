@@ -8,6 +8,8 @@ import ClickhouseIcon from "./icons/clickhouse";
 import devnullIcon from "./icons/devnull";
 import facebookIcon from "./icons/facebook";
 import googleAdsIcon from "./icons/google-ads";
+import microsoftAdsIcon from "./icons/microsoft-ads";
+import openAiAdsIcon from "./icons/openai-ads";
 import gcsIcon from "./icons/gcs";
 import hubspotIcon from "./icons/hubspot";
 import juneIcon from "./icons/june";
@@ -19,6 +21,14 @@ import sendgridIcon from "./icons/sendgrid";
 import statsigIcon from "./icons/statsig";
 
 import * as meta from "@jitsu/destination-functions/src/meta";
+import {
+  MicrosoftAdsCredentials,
+  MicrosoftAdsCredentialsUi,
+} from "@jitsu/destination-functions/src/functions/microsoft-ads/meta";
+import {
+  OpenAiAdsDestinationCredentials,
+  OpenAiAdsDestinationCredentialsUi,
+} from "@jitsu/destination-functions/src/functions/openai-ads/reverse-meta";
 import { HubspotCredentials } from "@jitsu/destination-functions/src/meta";
 import { branding } from "../branding";
 import { ValidationMessages } from "./config-editor-errors";
@@ -86,6 +96,11 @@ export type PropertyUI = {
    * If string field should be treated as password
    */
   password?: boolean;
+  /**
+   * The field decides where the stored secrets are sent (a host, URL, endpoint, API base, connection parameters...).
+   * Changing it while keeping a saved secret is refused: the secret has to be entered again (see `lib/schema/secrets.ts`)
+   */
+  target?: boolean;
   /**
    * Placeholder shown in the input when the field is empty
    */
@@ -219,6 +234,8 @@ export type InternalPluginDescriptor = {
 export type DeviceOptions = AnalyticsPluginDescriptor | InternalPluginDescriptor;
 
 export type DestinationType<T = any> = {
+  /** Only model-to-destination syncs, not ordinary event connections. */
+  reverseEtlOnly?: boolean;
   id: string;
   title: string;
   isSynchronous?: boolean;
@@ -539,6 +556,10 @@ export const coreDestinations: DestinationType<any>[] = [
     credentialsUi: {
       hosts: {
         editor: "StringArrayEditor",
+        target: true,
+      },
+      parameters: {
+        target: true,
       },
       loadAsJson: {
         hidden: true,
@@ -592,6 +613,7 @@ export const coreDestinations: DestinationType<any>[] = [
       },
       instanceConnectionName: {
         hidden: obj => obj.authenticationMethod !== "google-psc",
+        target: true,
       },
       username: {
         hidden: obj => obj.authenticationMethod === "google-psc",
@@ -602,6 +624,7 @@ export const coreDestinations: DestinationType<any>[] = [
       },
       host: {
         hidden: obj => obj.authenticationMethod === "google-psc",
+        target: true,
       },
       port: {
         hidden: obj => obj.authenticationMethod === "google-psc",
@@ -657,6 +680,19 @@ export const coreDestinations: DestinationType<any>[] = [
         .string()
         .describe(
           "Dataset::BigQuery <a target='_blank' rel='noreferrer noopener' href='https://cloud.google.com/bigquery/docs/datasets-intro'>Dataset</a>"
+        ),
+      location: z
+        .string()
+        .optional()
+        .describe(
+          "Query location::Optional BigQuery region for Reverse ETL. If omitted, Jitsu reads the configured dataset's location."
+        ),
+      maximumBytesBilled: z
+        .string()
+        .regex(/^[1-9]\d*$/)
+        .optional()
+        .describe(
+          "Maximum bytes billed per query::Optional Reverse ETL query cost limit, in bytes. Without a limit, normal BigQuery query pricing applies. LIMIT in a preview does not limit bytes scanned."
         ),
       keyFile: z
         .string()
@@ -720,6 +756,13 @@ export const coreDestinations: DestinationType<any>[] = [
         hidden: obj => obj.authenticationMethod !== "key-pair",
         password: true,
       },
+      // the host name is <account>.snowflakecomputing.com
+      account: {
+        target: true,
+      },
+      parameters: {
+        target: true,
+      },
     },
     connectionOptions: BaseBulkerConnectionOptions,
     icon: snowflakeIcon,
@@ -763,11 +806,17 @@ export const coreDestinations: DestinationType<any>[] = [
         ),
       externalID: z.string().optional().describe("External ID::IAM external ID"),
       host: z.string().optional().describe("Redshift host"),
+      port: z.number().int().min(1).max(65535).default(5439).describe("Redshift port"),
       database: z.string().describe("Redshift database name"),
       defaultSchema: z.string().default("PUBLIC").describe("Schema::Redshift schema"),
       username: z.string().optional().describe("Redshift username"),
       password: z.string().optional().describe("Redshift password"),
-      bucket: z.string().describe("S3 Bucket Name::S3 Bucket Name"),
+      bucket: z
+        .string()
+        .optional()
+        .describe(
+          "S3 Bucket Name::Required for ingestion connections and ordinary syncs. Not needed when this warehouse is only a Reverse ETL model source."
+        ),
       accessKeyId: z
         .string()
         .optional()
@@ -796,6 +845,7 @@ export const coreDestinations: DestinationType<any>[] = [
       },
       host: {
         hidden: obj => obj.authenticationMethod === "iam",
+        target: true,
       },
       clusterIdentifier: {
         hidden: obj => obj.authenticationMethod !== "iam" || obj.serverless === true,
@@ -861,6 +911,12 @@ export const coreDestinations: DestinationType<any>[] = [
       password: {
         password: true,
       },
+      host: {
+        target: true,
+      },
+      parameters: {
+        target: true,
+      },
     },
     description: "MySQL is a popular open source object-relational database system.",
   },
@@ -920,6 +976,7 @@ export const coreDestinations: DestinationType<any>[] = [
       },
       endpoint: {
         hidden: obj => obj.authenticationMethod === "iam",
+        target: true,
       },
       roleARN: {
         hidden: obj => obj.authenticationMethod !== "iam",
@@ -1024,14 +1081,40 @@ export const coreDestinations: DestinationType<any>[] = [
     ),
   },
   {
+    id: "microsoft-ads",
+    icon: microsoftAdsIcon,
+    title: "Microsoft Advertising (Bing Ads)",
+    tags: "Advertising",
+    reverseEtlOnly: true,
+    // Allow authorizing and browsing accounts before entering the IDs.
+    // Runtime validation still requires both IDs before any sync can be created/run.
+    credentials: MicrosoftAdsCredentials.partial({ customerId: true, accountId: true }),
+    credentialsUi: MicrosoftAdsCredentialsUi,
+    connectionOptions: CloudDestinationsConnectionOptions,
+    description:
+      "Sync warehouse models to Customer Match audiences and offline conversion goals. Reverse ETL only; no UET browser tag is required.",
+  },
+  {
+    id: "openai-ads",
+    icon: openAiAdsIcon,
+    title: "OpenAI Ads (ChatGPT)",
+    tags: "Advertising",
+    credentials: OpenAiAdsDestinationCredentials,
+    credentialsUi: OpenAiAdsDestinationCredentialsUi,
+    connectionOptions: CloudDestinationsConnectionOptions,
+    description:
+      "Send conversion events to OpenAI Ads through the Conversions API from your site and app event streams, or sync warehouse models as conversion events and Custom Audiences with Reverse ETL. No pixel on your site is required.",
+  },
+  {
     id: "facebook-conversions",
     icon: facebookIcon,
-    title: "Facebook Conversions API",
+    title: "Meta Ads (Facebook & Instagram)",
     tags: "Product Analytics",
     connectionOptions: CloudDestinationsConnectionOptions,
     credentials: meta.FacebookConversionApiCredentials,
     credentialsUi: meta.FacebookConversionApiCredentialsUi,
-    description: "Facebook Conversion API is a tool for sending events to Facebook Ads Manager.",
+    description:
+      "Send conversions to Meta or sync warehouse models to Facebook and Instagram Custom Audiences through Reverse ETL.",
   },
   {
     id: "google-ads",
@@ -1100,7 +1183,7 @@ export const coreDestinations: DestinationType<any>[] = [
     tags: "Email",
     connectionOptions: CloudDestinationsConnectionOptions,
     credentials: meta.ResendCredentials,
-    credentialsUi: meta.ResendCredentialsUi,
+    credentialsUi: { ...meta.ResendCredentialsUi, apiBase: { ...meta.ResendCredentialsUi.apiBase, target: true } },
     description: (
       <>
         Jitsu syncs users to Resend as contacts. Each <code>.identify()</code> creates or updates a contact and adds it
@@ -1115,7 +1198,7 @@ export const coreDestinations: DestinationType<any>[] = [
     tags: "Email",
     connectionOptions: CloudDestinationsConnectionOptions,
     credentials: meta.SendgridCredentials,
-    credentialsUi: meta.SendgridCredentialsUi,
+    credentialsUi: { ...meta.SendgridCredentialsUi, apiBase: { ...meta.SendgridCredentialsUi.apiBase, target: true } },
     description: (
       <>
         Jitsu syncs users to SendGrid as marketing contacts. Each <code>.identify()</code> upserts a contact and adds it
@@ -1159,7 +1242,12 @@ export const coreDestinations: DestinationType<any>[] = [
     tags: "Datawarehouse",
     connectionOptions: CloudDestinationsConnectionOptions,
     credentials: meta.MongodbDestinationConfig,
-    credentialsUi: meta.MongodbDestinationConfigUi,
+    credentialsUi: {
+      ...meta.MongodbDestinationConfigUi,
+      url: { ...meta.MongodbDestinationConfigUi.url, target: true },
+      hosts: { ...meta.MongodbDestinationConfigUi.hosts, target: true },
+      options: { ...meta.MongodbDestinationConfigUi.options, target: true },
+    },
     description:
       "MongoDB is a cross-platform NoSQL document-oriented database. Jitsu supports both self-hosted Mongo and MongoDB Atlas.",
   },
@@ -1183,6 +1271,7 @@ export const coreDestinations: DestinationType<any>[] = [
     credentialsUi: {
       host: {
         clientValidator: validatePosthogHost,
+        target: true,
       },
     },
     description:
@@ -1285,6 +1374,7 @@ export const coreDestinations: DestinationType<any>[] = [
     credentialsUi: {
       url: {
         clientValidator: validateWebhookUrl,
+        target: true,
       },
       headers: {
         editor: "StringArrayEditor",

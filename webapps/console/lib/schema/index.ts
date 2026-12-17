@@ -20,6 +20,13 @@ export const SessionUser = z.object({
   tokenId: z.string().nullish().optional(),
   // Set only when authType === "bearer". Mirrors UserApiToken.type ("api", "cli", ...).
   tokenType: z.string().nullish().optional(),
+  // Set only when authType === "bearer" and the key is scoped: the only workspace the key may be used in.
+  tokenWorkspaceId: z.string().nullish().optional(),
+  // Set only when authType === "bearer" and the key has a role limit.
+  tokenRole: z.string().nullish().optional(),
+  // Set only when authType === "firebase" and an admin signed in as this user through "become": the admin's internal id.
+  // The session belongs to the admin's browser, the account to the customer, so ending it must not end the customer's own.
+  impersonatedBy: z.string().nullish().optional(),
 });
 export type SessionUser = z.infer<typeof SessionUser>;
 
@@ -148,6 +155,18 @@ const BillingSettingsShape = z.object({
   /** Live Events observability export (JITSU-138); comes from stripe plan
    * metadata via billing/settings, like the other per-feature flags */
   observabilityExportsEnabled: z.boolean().default(false).optional(),
+  /**
+   * Custom domains on sites (JITSU-228) — Business and Enterprise. Absent on a
+   * plan that predates the flag, so the resolver in lib/shared/plan-features.ts
+   * falls back to the plan id rather than treating absence as "denied".
+   */
+  customDomainsEnabled: z.boolean().optional(),
+  /**
+   * The Identity Stitching connection function (JITSU-228) — Enterprise only.
+   * Deliberately its own flag and not profileBuilderEnabled: profile builders
+   * are a separate product surface that happens to share the docs term.
+   */
+  identityStitchingEnabled: z.boolean().optional(),
   isLegacyPlan: z.boolean().default(false).optional(),
   /**
    * Longest event-backup window (days) a member may select in the console
@@ -215,6 +234,8 @@ export const noRestrictions: BillingSettings = {
   destinationEvensPerMonth: 100_000_000_000,
   profileBuilderEnabled: true,
   observabilityExportsEnabled: true,
+  customDomainsEnabled: true,
+  identityStitchingEnabled: true,
 };
 
 /**
@@ -230,6 +251,9 @@ export const CreateUserResult = z.discriminatedUnion("ok", [
 export type CreateUserResult = z.infer<typeof CreateUserResult>;
 
 export const AppConfig = z.object({
+  googleAdsDeveloperTokenConfigured: z.boolean().optional(),
+  microsoftAdsDeveloperTokenConfigured: z.boolean().optional(),
+  reverseMappingSuggestionsEnabled: z.boolean().optional(),
   docsUrl: z.string().optional(),
   websiteUrl: z.string().optional(),
   maintenance: z
@@ -330,6 +354,10 @@ export const ApiKey = z.object({
   type: z.string().nullish(),
   name: z.string().nullish(),
   expiresAt: z.coerce.date().nullish(),
+  // Workspace the key is limited to; empty = the key works in every workspace of its user
+  workspaceId: z.string().nullish(),
+  // Highest role the key may act with; empty = the user's own role
+  role: z.string().nullish(),
   // When set, this row is an MCP-issued refresh token. Its presence is the
   // single source of truth for "MCP-ness" (we don't set type="mcp").
   // mcpClientName carries the registered client_name for display on /user.

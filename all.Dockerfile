@@ -47,6 +47,7 @@ WORKDIR /app
 # STEP 1: Copy lockfiles and workspace config (smallest possible layer)
 # This layer only invalidates when dependency versions change
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
+COPY patches ./patches
 
 # STEP 2: Fetch dependencies into pnpm store
 # The builder image already has most packages cached at /pnpm-store
@@ -143,7 +144,9 @@ COPY --from=builder /app/webapps/console/public ./webapps/console/public
 
 # Copy management CLI script (bundled with esbuild)
 # This allows running management commands like: node /app/webapps/console/build/manage.js seed
-COPY --from=builder /app/webapps/console/build/manage.js ./webapps/console/build/
+# The whole build folder, not manage.js alone: esbuild writes the native argon2 binding (argon2.<platform>-<hash>.node, hashing the seeded
+# password) next to the bundle, and the bundle loads it by a relative path. The hash in its name changes, so it cannot be named here.
+COPY --from=builder /app/webapps/console/build/ ./webapps/console/build/
 
 # Setup cron for scheduled tasks (e.g., cleanup, analytics aggregation)
 # chmod 0644: cron requires specific permissions (owner read/write, others read)
