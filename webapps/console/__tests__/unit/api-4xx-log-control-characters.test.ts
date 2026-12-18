@@ -38,7 +38,7 @@ const KEY = "evil\nFORGED LOG LINE \u001b[31m";
 
 it("writes the control characters of a refused field name out in the log line, and keeps the name in the answer", async () => {
   const handler = createRoute()
-    .POST({ auth: false })
+    .POST({ auth: false, allowDuringMaintenance: true })
     .handler(async () => {
       const parsed = z
         .object({ a: z.string() })
