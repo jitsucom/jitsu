@@ -282,7 +282,14 @@ const namesAnAddress = (key: string): boolean =>
 
 // Names of addresses that are not made of an address word (`api_base`: a base URL, `shop`: the store's domain...). They were found
 // in production connector specs, where the whole-word rule missed them (see CONNECTION_TARGET_KEY).
-const ADDRESS_ALIASES = /api_?base|instance_?connection_?name|connection_?string|^shop$/i;
+// A compact lowercase name (`baseurl`, `apiurl`) is one word, which the whole-word rule cannot split; the loose substring rule would
+// take `security_token` for an address, so the compact names are listed by what comes before the address word.
+const COMPACT_ADDRESS =
+  "(?:^|[^a-z])(?:base|api|app|site|store|web|server|service|instance|redirect|callback|webhook|proxy|portal)_?(?:url|uri|host|hostname|endpoint|domain)s?(?:$|[^a-z])";
+const ADDRESS_ALIASES = new RegExp(
+  `api_?base|instance_?connection_?name|connection_?string|^shop$|${COMPACT_ADDRESS}`,
+  "i"
+);
 /** A name that says the field is an address, by whole words: `security_token` is not one, `security_protocol` neither */
 const isAddressName = (key: string): boolean =>
   (namesAnAddress(key) || ADDRESS_ALIASES.test(key)) && !TLS_KEY.test(key);
@@ -912,12 +919,7 @@ const specMatcher = (
           (storedSecret || kinds.get(specPath([...path, key])) === "secret") &&
           (isAddressName(key) ||
             targetBy(kinds, key, path) === true ||
-            (submittedKinds !== undefined && targetBy(submittedKinds, key, path) === true) ||
-            // no spec knows the field (the items of a list have no kinds): the loose name rule decides, as it did before
-            // the field was a stored secret (`baseurl` is no whole-word address name, and is one all the same)
-            (targetBy(kinds, key, path) === undefined &&
-              (submittedKinds === undefined || targetBy(submittedKinds, key, path) === undefined) &&
-              nameMatcher.isTarget(key, path)))
+            (submittedKinds !== undefined && targetBy(submittedKinds, key, path) === true))
       : undefined,
     // the stored version's defaults only: a field the submitted version adds with a default is a change, not a default
     isSpecDefault: (key, path, value) => {
@@ -1115,8 +1117,9 @@ function findChangedTargets(
     if (!isTarget || storedSecret) {
       // a secret address that arrives as a value was typed by the caller: the stored secrets must not go to it. Without a
       // spec every credential is a stored secret, and a blank address can mean "the connector's own host" (the spec case
-      // accepts it: a cleared secret address is a documented choice there), so a saved address cleared is a change too
-      const cleared = options.allSecret === true && isEmptyValue(value) && !isEmptyValue(get(original, currentPath));
+      // accepts it: a cleared secret address is a documented choice there), so a blank for a saved address is a change too.
+      // Only that the field is saved is looked at, never its value: the read masks an empty and a non-empty one the same way
+      const cleared = options.allSecret === true && isEmptyValue(value) && get(original, currentPath) !== undefined;
       return matcher.isSecretTarget?.(key, path, storedSecret) && (!isEmptyValue(value) || cleared)
         ? [currentPath.join(".")]
         : [];
