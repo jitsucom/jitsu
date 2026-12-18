@@ -465,7 +465,7 @@ export async function getServiceSecretPaths(
       const specs = sourceSpec.specs as any;
       const connectionSpec = specs.connectionSpecification;
       if (isPlainObject(connectionSpec?.properties)) {
-        return expandEachEntry(serviceSpecSecretPaths(connectionSpec.properties), sources);
+        return secretPathsOfSpec(connectionSpec.properties, sources);
       }
       reason = "malformed";
     }
@@ -475,6 +475,15 @@ export async function getServiceSecretPaths(
   }
   warnNoUsableSpec(packageName, version, reason);
   return credentialLeafPaths(sources);
+}
+
+/**
+ * The secret paths of a connector spec's `properties`, with the entries of the stored lists counted (`sources`). It throws
+ * when the spec cannot be read (a field schema that is not an object): {@link getServiceSecretPaths} then falls back to
+ * every credential, and a caller that needs to know the fallback happened calls this one itself.
+ */
+export function secretPathsOfSpec(properties: any, sources: any[]): SecretPath[] {
+  return expandEachEntry(serviceSpecSecretPaths(properties), sources);
 }
 
 // Stands for "every entry of the array" in a path read from a spec, until the stored arrays say how many there are
@@ -1063,14 +1072,17 @@ export function assertTargetsUnchanged(
 /**
  * For a config whose masks are already replaced and whose spec defaults were just added (`after`, from `before`): throws when
  * a default filled in a field that holds a stored secret and that is an address (by its name, or in a spec), unless the
- * stored service gets the same value (`original` has the defaults of the stored version). The caller never sent a value for
- * it, so nothing is compared with the stored secret: the stored secrets would go to an address the caller did not choose,
- * and a connector version can pick it.
+ * stored service gets the same value from its own defaults (`original` has the defaults of the stored version, `stored` is
+ * the stored service as saved). The caller never sent a value for it, so nothing is compared with the stored secret: the
+ * stored secrets would go to an address the caller did not choose, and a connector version can pick it.
+ * A field the stored service saved is not looked at, whatever it holds: the read masks it, and whether it equals the default
+ * would tell a member whether a guess is right.
  */
 export function assertNoSecretTargetsAdded(
   before: any,
   after: any,
   original: any,
+  stored: any,
   optionsOrKinds: UnmaskOptions | ServiceFieldKinds = {}
 ): void {
   const options = asUnmaskOptions(optionsOrKinds);
@@ -1092,7 +1104,8 @@ export function assertNoSecretTargetsAdded(
       // stored side does not have at all (an omitted address, a version without a spec) is
       return get(before, currentPath) === undefined &&
         !isEmptyValue(value) &&
-        !isEqual(value, get(original, currentPath)) &&
+        // both sides get the same default only when the stored service did not save the field itself
+        !(get(stored, currentPath) === undefined && isEqual(value, get(original, currentPath))) &&
         matcher.isSecretTarget?.(key, path, storedSecret)
         ? [currentPath.join(".")]
         : [];
@@ -1129,6 +1142,23 @@ function changedServiceImage(updated: any, original: any): string[] {
     updated.package.trim() !== original.package.trim()
     ? ["package"]
     : [];
+}
+
+/**
+ * Whether the stored value at the position is, or holds, a stored secret. A usable spec can mark the entries of a list secret
+ * (`hosts.items`) and not the list: the read masks every entry then, so the list is as hidden as when the spec marks it.
+ */
+function holdsStoredSecret(options: UnmaskOptions, path: (string | number)[], stored: any): boolean {
+  if (isStoredSecretAt(options, path)) {
+    return true;
+  }
+  if (Array.isArray(stored)) {
+    return stored.some((item, index) => holdsStoredSecret(options, [...path, index], item));
+  }
+  if (isPlainObject(stored)) {
+    return Object.entries(stored).some(([key, item]) => holdsStoredSecret(options, [...path, key], item));
+  }
+  return false;
 }
 
 function findChangedTargets(
@@ -1175,7 +1205,7 @@ function findChangedTargets(
       matcher.isSecretTarget &&
       Array.isArray(value) &&
       !containsMaskedSecrets(value) &&
-      isStoredSecretAt(options, currentPath) &&
+      holdsStoredSecret(options, currentPath, get(original, currentPath)) &&
       get(original, currentPath) !== undefined &&
       // with no usable spec an empty list is read as it is (there is no entry to mask), so its length is no secret: it is
       // compared as before. A usable spec can mask a whole object, and then the read hides the list altogether

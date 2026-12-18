@@ -5,7 +5,7 @@ import { getServerLog } from "../server/log";
 import {
   assertNoSecretTargetsAdded,
   assertTargetsUnchanged,
-  getServiceSecretPaths,
+  secretPathsOfSpec,
   secretPositions,
   serviceTargetKindsOf,
   UnmaskOptions,
@@ -106,10 +106,14 @@ async function secretPositionOptions(type: string, stored: any): Promise<UnmaskO
   }
   // without a usable spec nothing says which value is secret: all of them are, as the read masks them all
   try {
-    if (!(await usableSpec(stored.package, stored.version))) {
+    const spec = await usableSpec(stored.package, stored.version);
+    if (!spec) {
       return { allSecret: true };
     }
-    return { isSecretAt: secretPositions(await getServiceSecretPaths(stored.package, stored.version, stored)) };
+    // the spec is read here, and not through `getServiceSecretPaths`: that one answers a spec it cannot read with every
+    // credential as a secret, and the check would then not know that no spec says which value is secret (it would not
+    // refuse a blank address for a saved one, as it does for a service with no spec)
+    return { isSecretAt: secretPositions(secretPathsOfSpec(spec.properties, [stored])) };
   } catch {
     return { allSecret: true };
   }
@@ -138,7 +142,7 @@ export async function applyServiceSpecDefaults<T>(type: string, object: T, compa
     const checkOptions = submittedKinds ? { ...options, submittedKinds } : options;
     assertTargetsUnchanged(withDefaults, storedWithDefaults, checkOptions);
     // a default that fills in a stored secret address is a new address the caller did not choose
-    assertNoSecretTargetsAdded(object, withDefaults, storedWithDefaults, checkOptions);
+    assertNoSecretTargetsAdded(object, withDefaults, storedWithDefaults, comparedWith, checkOptions);
   }
   return withDefaults as T;
 }

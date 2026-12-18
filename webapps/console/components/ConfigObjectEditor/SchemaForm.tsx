@@ -10,7 +10,7 @@ import { getLog } from "juava";
 import { DateEditor, NumberEditor, PasswordEditor, SelectEditor, StringArray, TextEditor } from "./Editors";
 import { Htmlizer } from "../Htmlizer/Htmlizer";
 import { pickOneOfOption } from "../../lib/schema/one-of";
-import { initialValueFor, shownValueFor, validateOnCopy } from "../../lib/schema/masked-errors";
+import { initialValueFor, isInMaskedRow, shownValueFor, validateOnCopy } from "../../lib/schema/masked-errors";
 
 const log = getLog("SchemaForm");
 const ajv = new Ajv({ allErrors: false, strictSchema: false, useDefaults: true, allowUnionTypes: true });
@@ -33,7 +33,11 @@ export const SchemaForm: React.FC<{
   disabled?: boolean;
   onChange: (path: string[], v: any) => void;
   obj: any;
-}> = ({ jsonSchema, path, onChange, obj, hiddenFields, showErrors, disabled }) => {
+  /** an object above this one is a saved row of a list that holds a mask: its defaults are left to the server */
+  inMaskedRow?: boolean;
+}> = ({ jsonSchema, path, onChange, obj, hiddenFields, showErrors, disabled, inMaskedRow }) => {
+  // this object, or one above it, is a saved row that holds a mask: the nested objects of the row are in it as well
+  const maskedRow = isInMaskedRow(obj, path, inMaskedRow);
   const required = useMemo(() => (jsonSchema.required as string[]) || [], [jsonSchema.required]);
   const properties = useMemo(() => (jsonSchema.properties || {}) as Record<string, any>, [jsonSchema.properties]);
 
@@ -52,14 +56,14 @@ export const SchemaForm: React.FC<{
             fieldSchema.type = fieldSchema.type.map(t => (t === null ? "null" : t));
           }
           const validate = ajv.compile(fieldSchema);
-          if (!validateOnCopy(validate, value)) {
+          if (!validateOnCopy(validate, value, maskedRow)) {
             //show only one error message for the field
             return validate.errors?.[0].message;
           }
         }
       }
     },
-    [required]
+    [required, maskedRow]
   );
 
   // Pre init object with default values and constants
@@ -68,14 +72,14 @@ export const SchemaForm: React.FC<{
   const skipRender = useMemo(
     () =>
       Object.entries(properties).reduce((acc: boolean, [n, f]) => {
-        const initial = initialValueFor(obj, n, f, path);
+        const initial = initialValueFor(obj, n, f, path, inMaskedRow);
         if (initial) {
           onChange(path ? [...path, n] : [n], initial.value);
           return true;
         }
         return acc;
       }, false),
-    [obj, onChange, path, properties]
+    [obj, onChange, path, properties, inMaskedRow]
   );
 
   // Validate all object fields
@@ -83,14 +87,14 @@ export const SchemaForm: React.FC<{
     return skipRender
       ? {}
       : Object.entries(properties).reduce((acc: any, [n, f]) => {
-          const value = shownValueFor(obj, n, f, path);
+          const value = shownValueFor(obj, n, f, path, inMaskedRow);
           const error = validateSingle(n, f, value);
           if (error) {
             acc = set(acc, path ? [...path, n] : n, error);
           }
           return acc;
         }, {});
-  }, [obj, path, properties, skipRender, validateSingle]);
+  }, [obj, path, properties, skipRender, validateSingle, inMaskedRow]);
 
   if (skipRender) {
     return null;
@@ -108,7 +112,7 @@ export const SchemaForm: React.FC<{
           const change = (v: any) => {
             onChange(newPath, v);
           };
-          let value = shownValueFor(obj, n, f, path);
+          let value = shownValueFor(obj, n, f, path, inMaskedRow);
 
           const editorProps = { value, onChange: change, disabled };
 
@@ -145,6 +149,7 @@ export const SchemaForm: React.FC<{
                     if (f.oneOf) {
                       return (
                         <OneOf
+                          inMaskedRow={maskedRow}
                           showErrors={showErrors}
                           name={n}
                           path={newPath}
@@ -158,6 +163,7 @@ export const SchemaForm: React.FC<{
                     }
                     return (
                       <SchemaForm
+                        inMaskedRow={maskedRow}
                         hiddenFields={hiddenFields}
                         key={newPath.join(".")}
                         path={newPath}
@@ -221,6 +227,7 @@ export const SchemaForm: React.FC<{
                       if (f.items?.type === "object") {
                         return (
                           <ArrayOfObjects
+                            inMaskedRow={maskedRow}
                             name={n}
                             path={newPath}
                             fieldSchema={f}
@@ -286,8 +293,9 @@ const ArrayOfObjects: React.FC<{
   hiddenFields?: any;
   showErrors?: boolean;
   disabled?: boolean;
+  inMaskedRow?: boolean;
   onChange: (path: string[], v: any) => void;
-}> = ({ fieldSchema, value, hiddenFields, name, path, onChange, showErrors, disabled }) => {
+}> = ({ fieldSchema, value, hiddenFields, name, path, onChange, showErrors, disabled, inMaskedRow }) => {
   const items = !value
     ? []
     : value.map((v, i) => {
@@ -298,6 +306,7 @@ const ArrayOfObjects: React.FC<{
           children: (
             <div className={"border-b border-l border-r rounded-b-lg pb-4"}>
               <SchemaForm
+                inMaskedRow={inMaskedRow}
                 hiddenFields={hiddenFields}
                 showErrors={showErrors}
                 disabled={disabled}
@@ -329,8 +338,9 @@ const OneOf: React.FC<{
   hiddenFields?: any;
   showErrors?: boolean;
   disabled?: boolean;
+  inMaskedRow?: boolean;
   onChange: (path: string[], v: any) => void;
-}> = ({ fieldSchema, value, hiddenFields, name, path, onChange, showErrors, disabled }) => {
+}> = ({ fieldSchema, value, hiddenFields, name, path, onChange, showErrors, disabled, inMaskedRow }) => {
   const options = (fieldSchema.oneOf as any[]).map((o, i) => ({
     label: o.title,
     value: i,
@@ -381,6 +391,7 @@ const OneOf: React.FC<{
       />
       {selected && (
         <SchemaForm
+          inMaskedRow={inMaskedRow}
           hiddenFields={hiddenFields}
           key={selectedIdx + "." + path.join(".")}
           showErrors={showErrors}

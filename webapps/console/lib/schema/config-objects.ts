@@ -30,7 +30,7 @@ import {
   removeMaskedCredentials,
   removeMaskedValues,
 } from "./secrets";
-import { withServiceSpecDefaults } from "./service-defaults";
+import { applyServiceSpecDefaults } from "./service-defaults";
 import { db } from "../server/db";
 import { ConfigApiDeleteOptions } from "../useApi";
 import pick from "lodash/pick";
@@ -392,8 +392,10 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       const kinds = await getServiceTargetKinds(original.package, original.version);
       assertSecretsStayWithTarget(withSchemaDefaults("service", before), patch, merged, secretPaths, kinds);
       // The editor checks credentials that hold a mask as a copy, so the spec's defaults are added here, once the
-      // stored values are back (a conditional schema then takes the branch of the real value)
-      return containsMaskedSecrets(patch) ? withServiceSpecDefaults(merged) : merged;
+      // stored values are back (a conditional schema then takes the branch of the real value). The defaults can fill in a
+      // field the patch left out (a row of a replaced list that omits its saved host), and the kept secrets go with it:
+      // the target is checked again afterwards, against the stored service as it was saved (`before`)
+      return containsMaskedSecrets(patch) ? applyServiceSpecDefaults("service", merged, before) : merged;
     },
     inputFilter: async (obj: ServiceConfig) => {
       // Remove masked values

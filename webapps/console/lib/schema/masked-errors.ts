@@ -257,8 +257,10 @@ function isMaskOnlyDuplicate(error: FieldError, credentials: any): boolean {
  * them into what it checks, and a masked list that gains a key the stored rows do not have is no longer "untouched": the
  * server refuses to keep it. The form validates the live value while it renders, so it must not be the one written to.
  */
-export function validateOnCopy(validate: (data: any) => boolean, value: any): boolean {
-  return validate(hasMask(value) ? JSON.parse(JSON.stringify(value)) : value);
+export function validateOnCopy(validate: (data: any) => boolean, value: any, inMaskedRow = false): boolean {
+  // a value inside a saved row that holds a mask is checked as a copy too, even when it holds no mask itself: the defaults
+  // Ajv adds would be written into the row ({@link inMaskedRow})
+  return validate(inMaskedRow || hasMask(value) ? JSON.parse(JSON.stringify(value)) : value);
 }
 
 /**
@@ -277,26 +279,42 @@ export function validateKeepingMasks(
 }
 
 /**
- * Whether the form leaves the default of a missing field out of an object it renders. A row of a list that holds a mask is a
- * saved row the server will restore and compare with the stored one: a key added to it makes it a different row ("the list
- * was changed"), so its defaults are left to the server and to the validation on a copy. `path` is the path of the object,
- * where a position in a list is a number. An object outside any list keeps getting its defaults, as the editor shows them.
+ * Whether the object is inside a saved row of a list that holds a mask: the row itself (a position in a list in `path`, and a
+ * mask somewhere in it), or an object nested in such a row (`enclosing`, passed down by the form: a nested object that holds
+ * no mask of its own cannot tell).
  */
-export function defaultDeferred(obj: any, name: string, field: any, path?: string[]): boolean {
+export function isInMaskedRow(obj: any, path?: string[], enclosing = false): boolean {
+  return enclosing || (path?.some(segment => /^\d+$/.test(String(segment))) === true && hasMask(obj));
+}
+
+/**
+ * Whether the form leaves the default of a missing field out of an object it renders. A row of a list that holds a mask is a
+ * saved row the server will restore and compare with the stored one: a key added to it, at any depth, makes it a different
+ * row ("the list was changed"), so its defaults are left to the server and to the validation on a copy. `path` is the path of
+ * the object, where a position in a list is a number; `enclosing` says that an object above it is such a row. An object
+ * outside any list keeps getting its defaults, as the editor shows them.
+ */
+export function defaultDeferred(obj: any, name: string, field: any, path?: string[], enclosing = false): boolean {
   if (obj?.[name] !== undefined || !field.default) {
     return false;
   }
-  return path?.some(segment => /^\d+$/.test(String(segment))) === true && hasMask(obj);
+  return isInMaskedRow(obj, path, enclosing);
 }
 
 /**
  * What the form writes into an object when it renders, for one field: a default for a missing value, or the constant of a
  * field that has one. A default that is left out of the object ({@link defaultDeferred}) is still what the field shows.
  */
-export function initialValueFor(obj: any, name: string, field: any, path?: string[]): { value: any } | undefined {
+export function initialValueFor(
+  obj: any,
+  name: string,
+  field: any,
+  path?: string[],
+  enclosing = false
+): { value: any } | undefined {
   const value = obj?.[name];
   if (value === undefined && field.default) {
-    return defaultDeferred(obj, name, field, path) ? undefined : { value: field.default };
+    return defaultDeferred(obj, name, field, path, enclosing) ? undefined : { value: field.default };
   }
   if (field.const && value !== field.const) {
     return { value: field.const };
@@ -305,6 +323,6 @@ export function initialValueFor(obj: any, name: string, field: any, path?: strin
 }
 
 /** The value a field shows: the one in the object, or the default the form left out of it ({@link defaultDeferred}) */
-export function shownValueFor(obj: any, name: string, field: any, path?: string[]): any {
-  return defaultDeferred(obj, name, field, path) ? field.default : obj?.[name];
+export function shownValueFor(obj: any, name: string, field: any, path?: string[], enclosing = false): any {
+  return defaultDeferred(obj, name, field, path, enclosing) ? field.default : obj?.[name];
 }
