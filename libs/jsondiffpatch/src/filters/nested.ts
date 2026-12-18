@@ -21,14 +21,14 @@ export const collectChildrenDiffFilter: Filter<DiffContext> = context => {
     if (typeof child.result === "undefined") {
       continue;
     }
-    if (child.childName === "__proto__") {
-      // Patch ignores this key. Replace the containing object so a removal
-      // survives serialization, without pulling in filtered sibling fields.
-      if (context.options?.propertyFilter) {
-        continue;
-      }
+    // Patch ignores __proto__ and treats _t as an array marker. Replace the
+    // containing object unless doing so could expose filtered sibling fields.
+    if ((child.childName === "__proto__" || child.childName === "_t") && !context.options?.propertyFilter) {
       context.setResult([context.left, context.right]).exit();
       return;
+    }
+    if (child.childName === "__proto__") {
+      continue;
     }
     result = result || {};
     (result as Record<string | number, Delta>)[child.childName!] = child.result;

@@ -90,6 +90,13 @@ describe("nested object keys", () => {
     expect(patch(left, delta)).toEqual(right);
   });
 
+  it("round-trips an event field named _t alongside unchanged __proto__ data", () => {
+    const left = JSON.parse('{"properties":{"__proto__":"keep","_t":1}}') as unknown;
+    const right = JSON.parse('{"properties":{"__proto__":"keep","_t":2}}') as unknown;
+    const delta = JSON.parse(JSON.stringify(diff(left, right))) as Delta;
+    expect(patch(left, delta)).toEqual(right);
+  });
+
   it("keeps filtered fields out of replacement data", () => {
     const instance = create({ propertyFilter: name => name !== "hidden" });
     const left = JSON.parse('{"__proto__":1,"hidden":"old","id":1}') as unknown;
