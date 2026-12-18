@@ -282,17 +282,22 @@ const namesAnAddress = (key: string): boolean =>
 
 // Names of addresses that are not made of an address word (`api_base`: a base URL, `shop`: the store's domain...). They were found
 // in production connector specs, where the whole-word rule missed them (see CONNECTION_TARGET_KEY).
-// A compact lowercase name (`baseurl`, `apiurl`) is one word, which the whole-word rule cannot split; the loose substring rule would
-// take `security_token` for an address, so the compact names are listed by what comes before the address word.
-const COMPACT_ADDRESS =
-  "(?:^|[^a-z])(?:base|api|app|site|store|web|server|service|instance|redirect|callback|webhook|proxy|portal)_?(?:url|uri|host|hostname|endpoint|domain)s?(?:$|[^a-z])";
-const ADDRESS_ALIASES = new RegExp(
-  `api_?base|instance_?connection_?name|connection_?string|^shop$|${COMPACT_ADDRESS}`,
-  "i"
-);
+const ADDRESS_ALIASES = /api_?base|instance_?connection_?name|connection_?string|^shop$/i;
+// A compact lowercase name (`baseurl`, `dbhost`, `serveraddress`) is one word that the whole-word rule cannot split. What
+// makes it an address is how it ends: a word that ends with an address word. The loose substring rule would take
+// `security_token` for one (`uri` inside `security`), the ending does not. A few ordinary words end that way too.
+const ADDRESS_ENDINGS = /(host|hostname|url|uri|address|endpoint|server|domain)s?$/;
+const NOT_ADDRESS_WORDS = new Set(["ghost", "ghosts", "curl", "hurl", "furl", "observer", "observers"]);
+const endsWithAddressWord = (key: string): boolean =>
+  key
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .split(/[^a-zA-Z0-9]+/)
+    .map(word => word.toLowerCase())
+    .some(word => ADDRESS_ENDINGS.test(word) && !NOT_ADDRESS_WORDS.has(word));
 /** A name that says the field is an address, by whole words: `security_token` is not one, `security_protocol` neither */
 const isAddressName = (key: string): boolean =>
-  (namesAnAddress(key) || ADDRESS_ALIASES.test(key)) && !TLS_KEY.test(key);
+  (namesAnAddress(key) || endsWithAddressWord(key) || ADDRESS_ALIASES.test(key)) && !TLS_KEY.test(key);
 
 /** A field that is a closed list of values: an `enum` or a `const`, or a list of strings whose items are one. */
 function isClosedList(schema: any): boolean {
