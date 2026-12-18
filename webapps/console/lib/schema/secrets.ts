@@ -1104,8 +1104,13 @@ export function assertNoSecretTargetsAdded(
       // stored side does not have at all (an omitted address, a version without a spec) is
       return get(before, currentPath) === undefined &&
         !isEmptyValue(value) &&
-        // both sides get the same default only when the stored service did not save the field itself
-        !(get(stored, currentPath) === undefined && isEqual(value, get(original, currentPath))) &&
+        // both sides get the same default only when the stored service did not save the field itself, and the field is not
+        // inside a secret object: the read replaces that object by one mask, so whether the field is saved is as hidden as its value
+        !(
+          get(stored, currentPath) === undefined &&
+          isEqual(value, get(original, currentPath)) &&
+          !insideHiddenObject(options, currentPath, stored)
+        ) &&
         matcher.isSecretTarget?.(key, path, storedSecret)
         ? [currentPath.join(".")]
         : [];
@@ -1142,6 +1147,21 @@ function changedServiceImage(updated: any, original: any): string[] {
     updated.package.trim() !== original.package.trim()
     ? ["package"]
     : [];
+}
+
+/**
+ * Whether the position is inside an object (or a list) that the connector spec marks secret and that the stored service
+ * has: the read masks it as a whole, so which fields it holds is hidden.
+ */
+function insideHiddenObject(options: UnmaskOptions, path: (string | number)[], stored: any): boolean {
+  for (let length = 1; length < path.length; length++) {
+    const prefix = path.slice(0, length);
+    const node = get(stored, prefix);
+    if ((isPlainObject(node) || Array.isArray(node)) && options.isSecretAt?.(prefix.map(String)) === true) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -1389,7 +1409,24 @@ export function assertSecretsStayWithTarget(
   if (changed.length === 0 && breakers.fields.length === 0) {
     return;
   }
-  const keptSecrets = secretPaths.filter(path => {
+  const keptSecrets = keptSecretPaths(original, patch, merged, secretPaths);
+  if (keptSecrets.length > 0) {
+    const reason = changed.length > 0 ? `${changed.join(", ")} changed` : connectionStringReason(breakers);
+    throw new ApiError(
+      `Cannot keep the saved secrets (${keptSecrets
+        .map(labelOf)
+        .join(", ")}) because ${reason}. Enter the secret values again to continue.`,
+      { status: 400 }
+    );
+  }
+}
+
+/**
+ * The stored secrets a save keeps: a mask, or an omitted field, leaves the stored value in the merged object. A secret that is
+ * empty in the stored object has nothing to leave, and one the patch supplies is a new value.
+ */
+export function keptSecretPaths(original: any, patch: any, merged: any, secretPaths: SecretPath[]): SecretPath[] {
+  return secretPaths.filter(path => {
     // A signing key (webhook `signatureSecret`) only signs what is sent: the receiver never gets it
     if (isSigningKey(original, keysOf(path).at(-1))) {
       return false;
@@ -1408,15 +1445,6 @@ export function assertSecretsStayWithTarget(
     // A mask anywhere inside a secret object keeps the stored value there (the merge drops the mask)
     return isEmptyValue(supplied) || supplied === MASKED_SECRET || containsMaskedSecrets(supplied);
   });
-  if (keptSecrets.length > 0) {
-    const reason = changed.length > 0 ? `${changed.join(", ")} changed` : connectionStringReason(breakers);
-    throw new ApiError(
-      `Cannot keep the saved secrets (${keptSecrets
-        .map(labelOf)
-        .join(", ")}) because ${reason}. Enter the secret values again to continue.`,
-      { status: 400 }
-    );
-  }
 }
 
 /**

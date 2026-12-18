@@ -295,7 +295,8 @@ export function isInMaskedRow(obj: any, path?: string[], enclosing = false): boo
  * outside any list keeps getting its defaults, as the editor shows them.
  */
 export function defaultDeferred(obj: any, name: string, field: any, path?: string[], enclosing = false): boolean {
-  if (obj?.[name] !== undefined || !field.default) {
+  // a default of `0`, `false` or an empty text is a default too: Ajv applies it
+  if (obj?.[name] !== undefined || field.default === undefined) {
     return false;
   }
   return isInMaskedRow(obj, path, enclosing);
@@ -324,5 +325,10 @@ export function initialValueFor(
 
 /** The value a field shows: the one in the object, or the default the form left out of it ({@link defaultDeferred}) */
 export function shownValueFor(obj: any, name: string, field: any, path?: string[], enclosing = false): any {
-  return defaultDeferred(obj, name, field, path, enclosing) ? field.default : obj?.[name];
+  if (!defaultDeferred(obj, name, field, path, enclosing)) {
+    return obj?.[name];
+  }
+  // an object the saved row does not have gets no defaults from Ajv for its fields: nothing is shown for them, and typing a
+  // value creates the object. (An object that has a default of its own is shown with it, and so its fields with theirs)
+  return obj === undefined || obj === null ? undefined : field.default;
 }

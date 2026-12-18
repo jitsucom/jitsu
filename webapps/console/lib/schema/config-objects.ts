@@ -22,6 +22,7 @@ import { getWildcardDomains } from "../../pages/api/[workspaceId]/domain-check";
 import { isSlackWebhookUrl } from "../shared/slack-webhook";
 import {
   assertSecretsStayWithTarget,
+  keptSecretPaths,
   containsMaskedSecrets,
   getDestinationSecretPaths,
   getServiceSecretPaths,
@@ -30,7 +31,7 @@ import {
   removeMaskedCredentials,
   removeMaskedValues,
 } from "./secrets";
-import { applyServiceSpecDefaults } from "./service-defaults";
+import { applyServiceSpecDefaults, withServiceSpecDefaults } from "./service-defaults";
 import { db } from "../server/db";
 import { ConfigApiDeleteOptions } from "../useApi";
 import pick from "lodash/pick";
@@ -395,7 +396,14 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       // stored values are back (a conditional schema then takes the branch of the real value). The defaults can fill in a
       // field the patch left out (a row of a replaced list that omits its saved host), and the kept secrets go with it:
       // the target is checked again afterwards, against the stored service as it was saved (`before`)
-      return containsMaskedSecrets(patch) ? applyServiceSpecDefaults("service", merged, before) : merged;
+      if (!containsMaskedSecrets(patch)) {
+        return merged;
+      }
+      // the second check is about the stored secrets that stay: a save that keeps none (the optional ones are empty, the
+      // others are entered again) sends nothing to the address, whatever the defaults make of it
+      return keptSecretPaths(withSchemaDefaults("service", before), patch, merged, secretPaths).length > 0
+        ? applyServiceSpecDefaults("service", merged, before)
+        : withServiceSpecDefaults(merged);
     },
     inputFilter: async (obj: ServiceConfig) => {
       // Remove masked values
