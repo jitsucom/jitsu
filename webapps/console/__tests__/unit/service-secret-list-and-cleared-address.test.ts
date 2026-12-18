@@ -111,9 +111,9 @@ describe("a saved address cleared on a service with no usable spec", () => {
     expect(result.credentials).toEqual({ endpoint: "https://good.example", password: "PW" });
   });
 
-  it("accepts an empty endpoint when none was saved", async () => {
+  it("accepts an empty endpoint when none was saved (the field is absent from the saved service)", async () => {
     mocks.findUnique.mockImplementation(async () => undefined);
-    const noEndpoint = service({ endpoint: "", password: "PW" });
+    const noEndpoint = service({ password: "PW" });
     const submitted = service({ endpoint: "", password: MASKED_SECRET });
     const result = await connectionCheck(submitted, noEndpoint);
     expect(result.credentials).toEqual({ endpoint: "", password: "PW" });
