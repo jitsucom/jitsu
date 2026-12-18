@@ -912,7 +912,12 @@ const specMatcher = (
           (storedSecret || kinds.get(specPath([...path, key])) === "secret") &&
           (isAddressName(key) ||
             targetBy(kinds, key, path) === true ||
-            (submittedKinds !== undefined && targetBy(submittedKinds, key, path) === true))
+            (submittedKinds !== undefined && targetBy(submittedKinds, key, path) === true) ||
+            // no spec knows the field (the items of a list have no kinds): the loose name rule decides, as it did before
+            // the field was a stored secret (`baseurl` is no whole-word address name, and is one all the same)
+            (targetBy(kinds, key, path) === undefined &&
+              (submittedKinds === undefined || targetBy(submittedKinds, key, path) === undefined) &&
+              nameMatcher.isTarget(key, path)))
       : undefined,
     // the stored version's defaults only: a field the submitted version adds with a default is a change, not a default
     isSpecDefault: (key, path, value) => {
@@ -1108,8 +1113,13 @@ function findChangedTargets(
     // (a list of targets is one value, compared as before: its masks are read by `sameExceptMasks` below)
     const storedSecret = !isPlainObject(value) && !Array.isArray(value) && isStoredSecretAt(options, currentPath);
     if (!isTarget || storedSecret) {
-      // a secret address that arrives as a value was typed by the caller: the stored secrets must not go to it
-      return matcher.isSecretTarget?.(key, path, storedSecret) && !isEmptyValue(value) ? [currentPath.join(".")] : [];
+      // a secret address that arrives as a value was typed by the caller: the stored secrets must not go to it. Without a
+      // spec every credential is a stored secret, and a blank address can mean "the connector's own host" (the spec case
+      // accepts it: a cleared secret address is a documented choice there), so a saved address cleared is a change too
+      const cleared = options.allSecret === true && isEmptyValue(value) && !isEmptyValue(get(original, currentPath));
+      return matcher.isSecretTarget?.(key, path, storedSecret) && (!isEmptyValue(value) || cleared)
+        ? [currentPath.join(".")]
+        : [];
     }
     const before = get(original, currentPath);
     // an empty optional target is the same as an omitted one (S3 `endpoint: ""` is the default AWS endpoint)
