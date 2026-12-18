@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash, randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
@@ -24,8 +25,9 @@ import exportRoute from "../../pages/api/admin/export/[name]/index";
 // reverted each guard one at a time and every test still passed. Each test below fails when its guard is reverted; the
 // guard is named in the test. The routes are called through their real handlers, with real keys and a real database.
 
-// admin/sync-logs-trim loads its query with require("....sql"), which the console's webpack config turns into the file's text. Node
-// cannot parse an .sql file as JavaScript, so the same is done here, before the routes are imported (vi.hoisted runs first).
+// admin/sync-logs-trim loads its query with require("....sql").default, which the console's webpack config turns into the file's
+// text as the default export. Node cannot parse an .sql file as JavaScript, so the same is done here, before the routes are
+// imported (vi.hoisted runs first): the module's default export is the text, as in production.
 // admin/catalog-refresh reads SYNCS_ENABLED once when it is imported and answers 200 without reaching the guard when it is off,
 // so it is turned on for this file.
 vi.hoisted(() => {
@@ -33,7 +35,7 @@ vi.hoisted(() => {
   const Module = (process as any).getBuiltinModule("node:module");
   const fs = (process as any).getBuiltinModule("node:fs");
   Module._extensions[".sql"] = (m: any, filename: string) => {
-    m.exports = fs.readFileSync(filename, "utf8");
+    m.exports = { default: fs.readFileSync(filename, "utf8") };
   };
 });
 
@@ -137,7 +139,13 @@ async function call(handler: any, method: string, key: string | undefined, body?
     write(chunk: string) {
       this.written += chunk;
     },
-    end() {},
+    // a response that is ended before the refusal was sent to the client already: the refusal that follows would not reach it
+    endedBeforeRefusal: false,
+    end() {
+      if (this.statusCode < 400) {
+        this.endedBeforeRefusal = true;
+      }
+    },
   };
   const headers: Record<string, string> = { host: "localhost", ...(key ? { authorization: `Bearer ${key}` } : {}) };
   // a remote address: events-log-init and events-log-trim let a call from the machine itself (the cron job) skip the guard
@@ -415,6 +423,7 @@ describe("a limited key of a platform admin is refused by the remaining verifyAd
       // guard keeps the bytes in `written` and would still end in this 403), and nothing it writes to was changed
       expect(res.wroteHead, `${name}: a response head was written before the refusal`).toBe(false);
       expect(res.written, `${name}: output was streamed before the refusal`).toBe("");
+      expect(res.endedBeforeRefusal, `${name}: the response was ended before the refusal`).toBe(false);
       expect(res.headers["Last-Modified"], `${name}: a header of the real answer was set`).toBeUndefined();
       expect(await protectedState(), `${name}: state changed before the refusal`).toEqual(before);
     }
@@ -575,5 +584,16 @@ describe("the role cap tells the branches apart (limitToTokenRole)", () => {
       editEntities: false,
       deleteEntities: false,
     });
+  });
+});
+
+describe("the test loader of .sql files", () => {
+  // admin/sync-logs-trim reads the query as require("....sql").default. A loader that exported the bare text would leave it
+  // undefined, and a trim that got past its guard would send no query: the refusal above would still pass, so the loader is
+  // checked on its own.
+  it("gives the text of the file as the default export, as the webpack loader of the console does", () => {
+    const loaded = createRequire(import.meta.url)("../../prisma/workspace-sync-runs.sql");
+    expect(typeof loaded.default).toBe("string");
+    expect(loaded.default.trim().length).toBeGreaterThan(0);
   });
 });
