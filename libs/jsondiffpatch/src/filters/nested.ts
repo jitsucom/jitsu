@@ -21,6 +21,15 @@ export const collectChildrenDiffFilter: Filter<DiffContext> = context => {
     if (typeof child.result === "undefined") {
       continue;
     }
+    if (child.childName === "__proto__") {
+      // Patch ignores this key. Replace the containing object so a removal
+      // survives serialization, without pulling in filtered sibling fields.
+      if (context.options?.propertyFilter) {
+        continue;
+      }
+      context.setResult([context.left, context.right]).exit();
+      return;
+    }
     result = result || {};
     (result as Record<string | number, Delta>)[child.childName!] = child.result;
   }
@@ -49,7 +58,8 @@ export const objectsDiffFilter: Filter<DiffContext> = context => {
     if (propertyFilter && !propertyFilter(name, context)) {
       continue;
     }
-    child = new DiffContext(left[name], right[name]);
+    const rightValue = Object.prototype.propertyIsEnumerable.call(right, name) ? right[name] : undefined;
+    child = new DiffContext(left[name], rightValue);
     context.push(child, name);
   }
   for (name in right) {
@@ -59,7 +69,7 @@ export const objectsDiffFilter: Filter<DiffContext> = context => {
     if (propertyFilter && !propertyFilter(name, context)) {
       continue;
     }
-    if (typeof left[name] === "undefined") {
+    if (!Object.prototype.propertyIsEnumerable.call(left, name)) {
       child = new DiffContext(undefined, right[name]);
       context.push(child, name);
     }
@@ -78,7 +88,7 @@ export const patchFilter: Filter<PatchContext> = function nestedPatchFilter(cont
     return;
   }
   const nestedDelta = context.delta as ObjectDelta | ArrayDelta;
-  if (nestedDelta._t) {
+  if (Object.prototype.hasOwnProperty.call(nestedDelta, "_t") && nestedDelta._t) {
     return;
   }
   const objectDelta = nestedDelta as ObjectDelta;
@@ -114,7 +124,7 @@ export const collectChildrenPatchFilter: Filter<PatchContext> = function collect
     return;
   }
   const deltaWithChildren = context.delta as ObjectDelta | ArrayDelta;
-  if (deltaWithChildren._t) {
+  if (Object.prototype.hasOwnProperty.call(deltaWithChildren, "_t") && deltaWithChildren._t) {
     return;
   }
   // If left is not a real object we cannot patch it — return left as-is.
@@ -131,9 +141,12 @@ export const collectChildrenPatchFilter: Filter<PatchContext> = function collect
     if (UNSAFE_KEYS.has(property)) {
       continue;
     }
-    if (Object.prototype.hasOwnProperty.call(context.left, property) && child.result === undefined) {
-      delete object[property];
-    } else if (object[property] !== child.result) {
+    const own = Object.prototype.hasOwnProperty.call(object, property);
+    if (child.result === undefined) {
+      if (own) {
+        delete object[property];
+      }
+    } else if (!own || object[property] !== child.result) {
       object[property] = child.result;
     }
   }
