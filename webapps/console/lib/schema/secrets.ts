@@ -1167,6 +1167,19 @@ function findChangedTargets(
         ? [currentPath.join(".")]
         : [];
     }
+    // a list of targets that holds no mask, at a position that holds a stored secret: the read masks every entry of it, so
+    // comparing it with the stored list would tell a member whether a guess is right. Only that a list is saved is looked
+    // at, never what it holds (a list that holds masks is read by `sameExceptMasks` below). The check after the restore
+    // has no `isSecretTarget`: by then the masks are the stored values
+    if (
+      matcher.isSecretTarget &&
+      Array.isArray(value) &&
+      !containsMaskedSecrets(value) &&
+      isStoredSecretAt(options, currentPath) &&
+      get(original, currentPath) !== undefined
+    ) {
+      return [currentPath.join(".")];
+    }
     const before = get(original, currentPath);
     // an empty optional target is the same as an omitted one (S3 `endpoint: ""` is the default AWS endpoint)
     if (isEmptyValue(value) && isEmptyValue(before)) {

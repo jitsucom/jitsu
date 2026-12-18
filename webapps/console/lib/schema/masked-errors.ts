@@ -177,16 +177,19 @@ export function withoutMaskedFieldErrors<T extends FieldError>(
   return all.filter(error => {
     const pointer = error.instancePath ?? "";
     const schemaPath = error.schemaPath ?? "";
-    const group = groups.find(
+    // every choice the error belongs to: a choice nested in an option of another one is reported first by Ajv, and it can
+    // be unsatisfied while the outer one is satisfied by another option (the visible values fit that one)
+    const enclosing = groups.filter(
       g =>
         isWithin(pointer, g.instancePath) && (schemaPath === g.schemaPath || schemaPath.startsWith(`${g.schemaPath}/`))
     );
-    if (group) {
-      // about the choice's own object ("no option matches", "option N misses a field"): nothing to fix. About a field
-      // deeper in it: the user's to fix only when no option accepts the values
-      if (pointer === group.instancePath || group.satisfied || isConditional(error)) {
-        return false;
-      }
+    // about a choice's own object ("no option matches", "option N misses a field"): nothing to fix. About a field deeper
+    // in it: the user's to fix only when no option of any enclosing choice accepts the values
+    if (
+      enclosing.some(g => pointer === g.instancePath || g.satisfied) ||
+      (enclosing.length > 0 && isConditional(error))
+    ) {
+      return false;
     }
     if (isMaskOnlyDuplicate(error, credentials)) {
       return false;
@@ -271,4 +274,23 @@ export function validateKeepingMasks(
 ): (FieldError & { message?: string })[] {
   const target = hasMask(credentials) ? JSON.parse(JSON.stringify(credentials)) : credentials;
   return validate(target) ? [] : withoutMaskedFieldErrors(validate.errors, target, validate.schema);
+}
+
+/**
+ * What the form writes into an object when it renders, for one field: a default for a missing value, or the constant of a
+ * field that has one. A row of a list that holds a mask is a saved row the server will restore and compare with the stored
+ * one: a key added to it makes it a different row ("the list was changed"), so its defaults are left to the server and to the
+ * validation on a copy. `path` is the path of the object, where a position in a list is a number. An object outside any list
+ * keeps getting its defaults, as the editor shows them.
+ */
+export function initialValueFor(obj: any, name: string, field: any, path?: string[]): { value: any } | undefined {
+  const value = obj?.[name];
+  if (value === undefined && field.default) {
+    const inList = path?.some(segment => /^\d+$/.test(String(segment))) === true;
+    return inList && hasMask(obj) ? undefined : { value: field.default };
+  }
+  if (field.const && value !== field.const) {
+    return { value: field.const };
+  }
+  return undefined;
 }
