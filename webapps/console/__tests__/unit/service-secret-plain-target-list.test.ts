@@ -58,11 +58,10 @@ describe("a plain list of targets on a service with no usable spec", () => {
     expect(wrong).toBe(right);
   });
 
-  it("answers the same for an empty list, whatever is saved", async () => {
+  it("refuses an empty list for a saved list that holds entries", async () => {
     mocks.findUnique.mockImplementation(async () => undefined);
-    const nonEmpty = await outcome(() => connectionCheck(sent([]), stored));
-    const empty = await outcome(() => connectionCheck(sent([]), service({ hosts: [], password: "PW" })));
-    expect(empty).toBe(nonEmpty);
+    const result = await outcome(() => connectionCheck(sent([]), stored));
+    expect(result).toMatch(/^rejected: .*credentials\.hosts changed/);
   });
 
   it("accepts the list sent back as it was read (every entry masked)", async () => {
