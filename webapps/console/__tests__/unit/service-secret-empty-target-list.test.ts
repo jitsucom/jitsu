@@ -67,3 +67,33 @@ describe("an empty saved list of targets on a service with no usable spec", () =
     expect(await outcome(() => connectionCheck(submitted, stored))).toMatch(/^rejected: /);
   });
 });
+
+describe("an empty list inside a secret object that a usable spec marks secret", () => {
+  // the read replaces the whole object by one mask, so it hides whether the list inside is empty
+  const specWithSecretObject = specOf({
+    password: { type: "string", airbyte_secret: true },
+    creds: {
+      type: "object",
+      airbyte_secret: true,
+      properties: { hosts: { type: "array", items: { type: "string" } } },
+    },
+  });
+  const sent = service({ creds: { hosts: [] }, password: MASKED_SECRET });
+
+  it("answers the same whether the hidden list is empty or holds entries", async () => {
+    mocks.findUnique.mockImplementation(async () => specWithSecretObject);
+    const empty = await outcome(() => connectionCheck(sent, service({ creds: { hosts: [] }, password: "PW" })));
+    const entries = await outcome(() =>
+      connectionCheck(sent, service({ creds: { hosts: ["good.example"] }, password: "PW" }))
+    );
+    expect(entries).toMatch(/^rejected: .*credentials\.creds\.hosts changed/);
+    expect(empty).toBe(entries);
+  });
+
+  it("accepts the object sent back as it was read (one mask)", async () => {
+    mocks.findUnique.mockImplementation(async () => specWithSecretObject);
+    const stored = service({ creds: { hosts: ["good.example"] }, password: "PW" });
+    const result = await connectionCheck(service({ creds: MASKED_SECRET, password: MASKED_SECRET }), stored);
+    expect(result.credentials).toEqual({ creds: { hosts: ["good.example"] }, password: "PW" });
+  });
+});

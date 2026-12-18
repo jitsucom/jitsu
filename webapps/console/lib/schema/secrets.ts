@@ -1177,8 +1177,13 @@ function findChangedTargets(
       !containsMaskedSecrets(value) &&
       isStoredSecretAt(options, currentPath) &&
       get(original, currentPath) !== undefined &&
-      // an empty list is read as it is (there is no entry to mask), so its length is no secret: it is compared as before
-      !(Array.isArray(get(original, currentPath)) && get(original, currentPath).length === 0)
+      // with no usable spec an empty list is read as it is (there is no entry to mask), so its length is no secret: it is
+      // compared as before. A usable spec can mask a whole object, and then the read hides the list altogether
+      !(
+        options.allSecret === true &&
+        Array.isArray(get(original, currentPath)) &&
+        get(original, currentPath).length === 0
+      )
     ) {
       return [currentPath.join(".")];
     }
