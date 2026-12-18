@@ -10,9 +10,12 @@ const mocks = vi.hoisted(() => ({
   findUnique: vi.fn(),
 }));
 
+// The access checks are not what is tested. `verifyAccessWithRole` is mocked as well: a service method that asks for a role (the
+// check of a service source does, once its caller needs `editEntities`) would otherwise run the real one against the faked database.
 vi.mock("../../lib/api", async importOriginal => ({
   ...(await importOriginal<any>()),
   verifyAccess: mocks.verifyAccess,
+  verifyAccessWithRole: mocks.verifyAccess,
 }));
 vi.mock("../../lib/server/db", () => ({
   db: { prisma: () => ({ source_spec: { findUnique: mocks.findUnique } }) },
