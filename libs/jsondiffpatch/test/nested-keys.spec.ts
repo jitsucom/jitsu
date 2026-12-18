@@ -26,6 +26,28 @@ describe("nested object keys", () => {
     expect(Object.keys(target)).toEqual([]);
   });
 
+  it.each(["ready", "done"])("shadows a read-only inherited default with an own %s value", status => {
+    const defaults = Object.freeze({ status: "ready" });
+    const target = Object.create(defaults) as Record<string, unknown>;
+    patch(target, diff(target, { status }));
+    expect(Object.getOwnPropertyDescriptor(target, "status")).toEqual({
+      value: status,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    expect(Object.getPrototypeOf(target)).toBe(defaults);
+  });
+
+  it("adds an own field without invoking an inherited setter", () => {
+    const setter = jest.fn();
+    const target = Object.create(Object.defineProperty({}, "status", { set: setter })) as Record<string, unknown>;
+    patch(target, { status: ["ready"] });
+    expect(setter).not.toHaveBeenCalled();
+    expect(Object.keys(target)).toEqual(["status"]);
+    expect(target.status).toBe("ready");
+  });
+
   it("applies only own delta entries", () => {
     const delta = Object.create({ _t: "a", inherited: [true] }) as Record<string, Delta>;
     delta.name = ["new"];

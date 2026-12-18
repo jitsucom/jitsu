@@ -146,7 +146,15 @@ export const collectChildrenPatchFilter: Filter<PatchContext> = function collect
       if (own) {
         delete object[property];
       }
-    } else if (!own || object[property] !== child.result) {
+    } else if (!own) {
+      // Additions must shadow inherited setters and read-only defaults.
+      Object.defineProperty(object, property, {
+        value: child.result,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else if (object[property] !== child.result) {
       object[property] = child.result;
     }
   }
