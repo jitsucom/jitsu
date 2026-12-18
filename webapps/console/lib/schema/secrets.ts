@@ -272,15 +272,54 @@ const ADDRESS_WORDS = new Set([
   "address",
   "addresses",
 ]);
+const isUpperCase = (c: string) => c >= "A" && c <= "Z";
+const isLowerCase = (c: string) => c >= "a" && c <= "z";
+const isDigit = (c: string) => c >= "0" && c <= "9";
+/**
+ * The words of a field name: split at anything that is no letter or digit, between a lowercase letter or digit and a capital
+ * (`dbHost`), and before the last capital of an initialism followed by a word (`APIUrl` is `API` and `Url`). One pass over
+ * the characters: the field names under a secret object are the caller's, and a regular expression that backtracks over a long
+ * run of capitals or digits takes time quadratic in the length of the name.
+ */
+const nameWords = (key: string): string[] => {
+  const words: string[] = [];
+  let start = -1;
+  for (let i = 0; i < key.length; i++) {
+    const c = key[i];
+    if (!isUpperCase(c) && !isLowerCase(c) && !isDigit(c)) {
+      if (start >= 0) {
+        words.push(key.slice(start, i));
+        start = -1;
+      }
+      continue;
+    }
+    if (start < 0) {
+      start = i;
+      continue;
+    }
+    const previous = key[i - 1];
+    if (
+      isUpperCase(c) &&
+      (isLowerCase(previous) || isDigit(previous) || (isUpperCase(previous) && isLowerCase(key[i + 1] ?? "")))
+    ) {
+      words.push(key.slice(start, i));
+      start = i;
+    }
+  }
+  if (start >= 0) {
+    words.push(key.slice(start));
+  }
+  return words;
+};
 // the number of a second address (`host2`, `url1`, `baseurl2`) does not change what the word is
-const withoutNumber = (word: string): string => word.toLowerCase().replace(/\d+$/, "");
-const namesAnAddress = (key: string): boolean =>
-  key
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    // an initialism before a word: `APIUrl` is `API` and `Url`
-    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
-    .split(/[^a-zA-Z0-9]+/)
-    .some(word => ADDRESS_WORDS.has(withoutNumber(word)));
+const withoutNumber = (word: string): string => {
+  let end = word.length;
+  while (end > 0 && isDigit(word[end - 1])) {
+    end--;
+  }
+  return word.slice(0, end).toLowerCase();
+};
+const namesAnAddress = (key: string): boolean => nameWords(key).some(word => ADDRESS_WORDS.has(withoutNumber(word)));
 
 // Names of addresses that are not made of an address word (`api_base`: a base URL, `shop`: the store's domain...). They were found
 // in production connector specs, where the whole-word rule missed them (see CONNECTION_TARGET_KEY).
@@ -291,10 +330,7 @@ const ADDRESS_ALIASES = /api_?base|instance_?connection_?name|connection_?string
 const ADDRESS_ENDINGS = /(host|hostname|url|uri|address|endpoint|server|domain)s?$/;
 const NOT_ADDRESS_WORDS = new Set(["ghost", "ghosts", "curl", "hurl", "furl", "observer", "observers"]);
 const endsWithAddressWord = (key: string): boolean =>
-  key
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
-    .split(/[^a-zA-Z0-9]+/)
+  nameWords(key)
     .map(withoutNumber)
     .some(word => ADDRESS_ENDINGS.test(word) && !NOT_ADDRESS_WORDS.has(word));
 /** A name that says the field is an address, by whole words: `security_token` is not one, `security_protocol` neither */
