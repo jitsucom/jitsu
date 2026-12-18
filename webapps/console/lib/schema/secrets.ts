@@ -904,12 +904,15 @@ const specMatcher = (
       // a field no spec knows falls back to the name rule; otherwise it is a target when either version says so
       return verdicts.length === 0 ? nameMatcher.isTarget(key, path) : verdicts.some(Boolean);
     },
-    // a stored secret that is an address: by its name, or because the submitted version says it is a target. The secret is
-    // the spec's (`kinds`) or a position of the stored secret paths, which also cover the entries of lists
+    // a stored secret that is an address: by its name, or because a spec says it is a target (the stored one too: a free-form
+    // field inside a secret object is a secret by its place and still says where the connection goes). The secret is the
+    // spec's (`kinds`) or a position of the stored secret paths, which also cover the entries of lists
     isSecretTarget: secretTargets
       ? (key, path, storedSecret) =>
           (storedSecret || kinds.get(specPath([...path, key])) === "secret") &&
-          (isAddressName(key) || (submittedKinds !== undefined && targetBy(submittedKinds, key, path) === true))
+          (isAddressName(key) ||
+            targetBy(kinds, key, path) === true ||
+            (submittedKinds !== undefined && targetBy(submittedKinds, key, path) === true))
       : undefined,
     // the stored version's defaults only: a field the submitted version adds with a default is a change, not a default
     isSpecDefault: (key, path, value) => {
@@ -1009,9 +1012,10 @@ export function assertTargetsUnchanged(
 
 /**
  * For a config whose masks are already replaced and whose spec defaults were just added (`after`, from `before`): throws when
- * a default filled in a field that holds a stored secret and that is an address (by its name, or in the submitted version).
- * The caller never sent a value for it, so nothing is compared with the stored secret: the stored secrets would go to an
- * address the caller did not choose, and a connector version can pick it.
+ * a default filled in a field that holds a stored secret and that is an address (by its name, or in a spec), unless the
+ * stored service gets the same value (`original` has the defaults of the stored version). The caller never sent a value for
+ * it, so nothing is compared with the stored secret: the stored secrets would go to an address the caller did not choose,
+ * and a connector version can pick it.
  */
 export function assertNoSecretTargetsAdded(
   before: any,
@@ -1034,9 +1038,11 @@ export function assertNoSecretTargetsAdded(
         return added(value, currentPath);
       }
       const storedSecret = isStoredSecretAt(options, currentPath);
+      // `original` carries the defaults of the stored version, so a default that both sides get is no new address; one the
+      // stored side does not have at all (an omitted address, a version without a spec) is
       return get(before, currentPath) === undefined &&
         !isEmptyValue(value) &&
-        !isEmptyValue(get(original, currentPath)) &&
+        !isEqual(value, get(original, currentPath)) &&
         matcher.isSecretTarget?.(key, path, storedSecret)
         ? [currentPath.join(".")]
         : [];
