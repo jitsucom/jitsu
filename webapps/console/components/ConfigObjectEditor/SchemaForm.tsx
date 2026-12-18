@@ -10,7 +10,7 @@ import { getLog } from "juava";
 import { DateEditor, NumberEditor, PasswordEditor, SelectEditor, StringArray, TextEditor } from "./Editors";
 import { Htmlizer } from "../Htmlizer/Htmlizer";
 import { pickOneOfOption } from "../../lib/schema/one-of";
-import { initialValueFor, validateOnCopy } from "../../lib/schema/masked-errors";
+import { initialValueFor, shownValueFor, validateOnCopy } from "../../lib/schema/masked-errors";
 
 const log = getLog("SchemaForm");
 const ajv = new Ajv({ allErrors: false, strictSchema: false, useDefaults: true, allowUnionTypes: true });
@@ -83,7 +83,7 @@ export const SchemaForm: React.FC<{
     return skipRender
       ? {}
       : Object.entries(properties).reduce((acc: any, [n, f]) => {
-          const value = obj?.[n];
+          const value = shownValueFor(obj, n, f, path);
           const error = validateSingle(n, f, value);
           if (error) {
             acc = set(acc, path ? [...path, n] : n, error);
@@ -108,7 +108,7 @@ export const SchemaForm: React.FC<{
           const change = (v: any) => {
             onChange(newPath, v);
           };
-          let value = obj?.[n];
+          let value = shownValueFor(obj, n, f, path);
 
           const editorProps = { value, onChange: change, disabled };
 

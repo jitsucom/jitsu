@@ -12,7 +12,7 @@ vi.mock("../../lib/server/db", () => ({
 import { applyServiceSpecDefaults, serviceUnmaskOptions } from "../../lib/schema/service-defaults";
 import { unmaskSecretsFromOriginal } from "../../lib/schema/secrets";
 import { MASKED_SECRET } from "../../lib/schema/destinations";
-import { initialValueFor } from "../../lib/schema/masked-errors";
+import { defaultDeferred, initialValueFor, shownValueFor } from "../../lib/schema/masked-errors";
 
 const flag = { type: "boolean", default: true };
 
@@ -47,6 +47,44 @@ describe("initialValueFor", () => {
     const mode = { type: "string", const: "a" };
     expect(initialValueFor({}, "mode", mode, ["stores", "0"])).toEqual({ value: "a" });
     expect(initialValueFor({ mode: "a" }, "mode", mode, [])).toBeUndefined();
+  });
+});
+
+describe("a default the form leaves out of a masked list row", () => {
+  const row = { token: MASKED_SECRET };
+
+  it("is still what the field shows", () => {
+    expect(defaultDeferred(row, "flag", flag, ["stores", "0"])).toBe(true);
+    expect(shownValueFor(row, "flag", flag, ["stores", "0"])).toBe(true);
+  });
+
+  it("shows the value the row has, a typed one included", () => {
+    expect(shownValueFor({ ...row, flag: false }, "flag", flag, ["stores", "0"])).toBe(false);
+    expect(defaultDeferred({ ...row, flag: false }, "flag", flag, ["stores", "0"])).toBe(false);
+  });
+
+  it("is not deferred where the form writes it, so the object holds what the field shows", () => {
+    expect(defaultDeferred({ token: "T" }, "flag", flag, ["stores", "0"])).toBe(false);
+    expect(defaultDeferred(row, "flag", flag, ["credentials"])).toBe(false);
+    expect(shownValueFor({}, "flag", flag, [])).toBeUndefined();
+  });
+
+  it("is deferred exactly when the form does not write it", () => {
+    const cases: [any, string[]][] = [
+      [row, ["stores", "0"]],
+      [{ token: "T" }, ["stores", "0"]],
+      [row, []],
+      [row, ["credentials"]],
+      [{}, ["stores", "3"]],
+    ];
+    for (const [obj, path] of cases) {
+      expect(defaultDeferred(obj, "flag", flag, path)).toBe(initialValueFor(obj, "flag", flag, path) === undefined);
+    }
+  });
+
+  it("is no default when the field has none", () => {
+    expect(defaultDeferred(row, "name", { type: "string" }, ["stores", "0"])).toBe(false);
+    expect(shownValueFor(row, "name", { type: "string" }, ["stores", "0"])).toBeUndefined();
   });
 });
 

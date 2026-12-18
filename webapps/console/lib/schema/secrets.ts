@@ -1176,7 +1176,9 @@ function findChangedTargets(
       Array.isArray(value) &&
       !containsMaskedSecrets(value) &&
       isStoredSecretAt(options, currentPath) &&
-      get(original, currentPath) !== undefined
+      get(original, currentPath) !== undefined &&
+      // an empty list is read as it is (there is no entry to mask), so its length is no secret: it is compared as before
+      !(Array.isArray(get(original, currentPath)) && get(original, currentPath).length === 0)
     ) {
       return [currentPath.join(".")];
     }
