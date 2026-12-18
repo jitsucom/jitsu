@@ -272,13 +272,15 @@ const ADDRESS_WORDS = new Set([
   "address",
   "addresses",
 ]);
+// the number of a second address (`host2`, `url1`, `baseurl2`) does not change what the word is
+const withoutNumber = (word: string): string => word.toLowerCase().replace(/\d+$/, "");
 const namesAnAddress = (key: string): boolean =>
   key
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     // an initialism before a word: `APIUrl` is `API` and `Url`
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
     .split(/[^a-zA-Z0-9]+/)
-    .some(word => ADDRESS_WORDS.has(word.toLowerCase()));
+    .some(word => ADDRESS_WORDS.has(withoutNumber(word)));
 
 // Names of addresses that are not made of an address word (`api_base`: a base URL, `shop`: the store's domain...). They were found
 // in production connector specs, where the whole-word rule missed them (see CONNECTION_TARGET_KEY).
@@ -293,7 +295,7 @@ const endsWithAddressWord = (key: string): boolean =>
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
     .split(/[^a-zA-Z0-9]+/)
-    .map(word => word.toLowerCase())
+    .map(withoutNumber)
     .some(word => ADDRESS_ENDINGS.test(word) && !NOT_ADDRESS_WORDS.has(word));
 /** A name that says the field is an address, by whole words: `security_token` is not one, `security_protocol` neither */
 const isAddressName = (key: string): boolean =>
