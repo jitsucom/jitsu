@@ -30,6 +30,7 @@ function StateEditor() {
     featuresEnabled: workspace.featuresEnabled,
     userProperties,
     roleResolved: role.resolved,
+    roleLookupFailed: role.lookupFailed,
   };
   const canEdit = canEditNow(editAccess);
   const lockReason = disabledControlReason(editAccess);

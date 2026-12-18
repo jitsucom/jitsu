@@ -51,6 +51,7 @@ export const ServiceEditor: React.FC<ServiceEditorProps> = props => {
     featuresEnabled: workspace.featuresEnabled,
     userProperties,
     roleResolved: role.resolved,
+    roleLookupFailed: role.lookupFailed,
   });
   const { push, query } = useRouter();
   const [obj, setObj] = useState<Partial<ServiceConfig>>({

@@ -200,6 +200,7 @@ const NotificationChannelList: React.FC<{}> = () => {
         featuresEnabled: workspace.featuresEnabled,
         userProperties,
         roleResolved: role.resolved,
+        roleLookupFailed: role.lookupFailed,
       }),
     testButtonLabel: "Send test notification",
     onTest: async obj => {

@@ -163,6 +163,7 @@ function SyncEditor({
     featuresEnabled: workspace.featuresEnabled,
     userProperties,
     roleResolved: role.resolved,
+    roleLookupFailed: role.lookupFailed,
   };
   const [dstId, setDstId] = useState(
     existingLink?.toId || (router.query.destinationId as string) || destinations[0].id

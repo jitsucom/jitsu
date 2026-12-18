@@ -35,7 +35,7 @@ import { useConfigObjectsUpdater, useLoadedWorkspace } from "../lib/store";
 import { useQuery } from "@tanstack/react-query";
 import { get } from "../lib/useApi";
 import { WorkspaceRolePermissions } from "../lib/workspace-roles";
-import { workspaceRoleOf } from "../lib/shared/role-gated-actions";
+import { roleLookupRefetchInterval, workspaceRoleOf } from "../lib/shared/role-gated-actions";
 import { RedirectToSignIn } from "../components/Redirect/Redirect";
 import { PreviousRouteContextProvider } from "../lib/previous-route";
 import { OidcAuthorizer } from "../components/OidcAuthorizer/OidcAuthorizer";
@@ -436,13 +436,16 @@ const WorkspaceLoader: React.FC<
   const workspace = useLoadedWorkspace(workspaceIdOrSlug);
 
   // Fetch user role for the workspace
-  const { data: users } = useQuery<{ role?: string }[]>({
+  const { data: users, isError: usersFailed } = useQuery<{ role?: string }[]>({
     queryKey: ["workspace-users", workspace?.id],
     queryFn: async () => {
       if (!workspace?.id) return [];
       return (await get(`/api/workspace/${workspace.id}/users`)) as { role?: string }[];
     },
     enabled: !!workspace?.id,
+    // the defaults never ask again, and this loader stays mounted while the viewer moves between pages: a failed request is
+    // asked again, or the controls that wait for the role would stay off until the page is reloaded
+    refetchInterval: (_data, query) => roleLookupRefetchInterval(query.state.status),
   });
 
   // Find current user's role. Until the answer is in it is a provisional `owner`, and `resolved` says so.
@@ -452,6 +455,7 @@ const WorkspaceLoader: React.FC<
     role,
     ...WorkspaceRolePermissions[role],
     resolved,
+    lookupFailed: !resolved && usersFailed,
   };
 
   useEffect(() => {

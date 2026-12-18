@@ -12,8 +12,8 @@ export type WorkspaceContext = z.infer<typeof WorkspaceDbModel> & {
 };
 
 const WorkspaceContext0 = createContext<WorkspaceContext | null>(null);
-/** The role of the viewer; `resolved` is false while it is only a provisional one (see `workspaceRoleOf`) */
-export type ClientWorkspaceRole = WorkspaceRoleWithPermissions & { resolved?: boolean };
+/** The role of the viewer; `resolved` is false while it is only a provisional one (see `workspaceRoleOf`), `lookupFailed` when the request for it failed */
+export type ClientWorkspaceRole = WorkspaceRoleWithPermissions & { resolved?: boolean; lookupFailed?: boolean };
 
 const WorkspaceRoleContext0 = createContext<ClientWorkspaceRole | null>(null);
 

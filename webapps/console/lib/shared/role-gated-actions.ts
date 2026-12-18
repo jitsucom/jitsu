@@ -30,7 +30,21 @@ export type ViewerAccess = {
    * the role is known. A control that needs `editEntities` stays off until then.
    */
   roleResolved?: boolean;
+  /** True when the request for the role failed (and is being tried again): the controls stay off, and the reason says so */
+  roleLookupFailed?: boolean;
 };
+
+/** How long to wait before asking again for the role of the viewer after the request failed, in milliseconds */
+export const ROLE_LOOKUP_RETRY_MS = 10_000;
+
+/**
+ * When the workspace users request is asked again. The console's queries do not retry or refetch by themselves, and the
+ * workspace loader stays mounted while the viewer moves between pages, so a request that failed once would leave the role
+ * unresolved (and the controls off) until the page is reloaded. A failed one is asked again; a working one is left alone.
+ */
+export function roleLookupRefetchInterval(status: "idle" | "loading" | "error" | "success"): number | false {
+  return status === "error" ? ROLE_LOOKUP_RETRY_MS : false;
+}
 
 /**
  * The role of the viewer in a workspace from the answer of `GET /api/workspace/<id>/users`, and whether that answer is in.
@@ -78,5 +92,10 @@ export function billingLockReason(access: ViewerAccess): string | undefined {
 
 /** Why a control that needs `editEntities` is off for now: the role is not known yet, or the workspace is locked for billing. */
 export function disabledControlReason(access: ViewerAccess): string | undefined {
-  return access.roleResolved === false ? "Checking your access to this workspace." : billingLockReason(access);
+  if (access.roleResolved === false) {
+    return access.roleLookupFailed
+      ? "Could not check your access to this workspace. Trying again."
+      : "Checking your access to this workspace.";
+  }
+  return billingLockReason(access);
 }

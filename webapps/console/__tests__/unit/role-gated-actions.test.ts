@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   billingLockReason,
   canEditNow,
@@ -6,6 +6,8 @@ import {
   disabledControlReason,
   isBillingLocked,
   notificationTestAvailable,
+  ROLE_LOOKUP_RETRY_MS,
+  roleLookupRefetchInterval,
   workspaceRoleOf,
 } from "../../lib/shared/role-gated-actions";
 
@@ -178,5 +180,107 @@ describe("a control that needs editEntities while the role is not resolved", () 
       /billing/
     );
     expect(disabledControlReason({ ...provisionalOwner, roleResolved: true })).toBeUndefined();
+  });
+});
+
+// JITSU-287: the workspace loader stays mounted while the viewer moves between pages, and the console's queries never ask
+// again by themselves. A failed request for the role left the controls that wait for it off until the page was reloaded,
+// with the reason "Checking your access" the whole time.
+describe("a failed request for the role of the viewer", () => {
+  const owner = { editEntities: true, featuresEnabled: ["syncs"], userProperties: { admin: false } };
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  // In a browser, as the console runs: the query library schedules no interval when it believes it runs on a server (it checks
+  // `window` once, when it is loaded), so it is loaded after the stub
+  async function loadQueryLibrary() {
+    vi.stubGlobal("window", globalThis);
+    vi.resetModules();
+    return await import("@tanstack/react-query");
+  }
+
+  it("says that the check failed and is tried again, not that it is going on", () => {
+    expect(disabledControlReason({ ...owner, roleResolved: false, roleLookupFailed: true })).toMatch(
+      /Could not check your access.*again/
+    );
+    expect(disabledControlReason({ ...owner, roleResolved: false })).toMatch(/Checking your access/);
+  });
+
+  it("keeps the controls off while it is failing, and lets a resolved role through", () => {
+    expect(canEditNow({ ...owner, roleResolved: false, roleLookupFailed: true })).toBe(false);
+    expect(canStartFullSync({ ...owner, roleResolved: false, roleLookupFailed: true })).toBe(false);
+    expect(disabledControlReason({ ...owner, roleResolved: true, roleLookupFailed: true })).toBeUndefined();
+  });
+
+  it("is asked again only after a failure", () => {
+    expect(roleLookupRefetchInterval("error")).toBe(ROLE_LOOKUP_RETRY_MS);
+    expect(roleLookupRefetchInterval("success")).toBe(false);
+    expect(roleLookupRefetchInterval("loading")).toBe(false);
+    expect(roleLookupRefetchInterval("idle")).toBe(false);
+  });
+
+  it("recovers with the console's query defaults once the endpoint is back, and the role resolves", async () => {
+    vi.useFakeTimers();
+    const { QueryClient, QueryObserver } = await loadQueryLibrary();
+    // the defaults of the console (pages/_app.tsx): nothing retries or refetches by itself
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, cacheTime: 0, staleTime: 0, refetchOnWindowFocus: false, refetchOnMount: false },
+      },
+    });
+    let calls = 0;
+    const observer = new QueryObserver<{ role?: string; user?: { id?: string } }[], Error>(client, {
+      queryKey: ["workspace-users", "ws1"],
+      queryFn: async () => {
+        calls++;
+        if (calls === 1) {
+          throw new Error("500");
+        }
+        return [{ role: "analyst", user: { id: "u1" } }];
+      },
+      refetchInterval: (_data, query) => roleLookupRefetchInterval(query.state.status),
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(observer.getCurrentResult().isError).toBe(true);
+    expect(workspaceRoleOf(observer.getCurrentResult().data, "u1").resolved).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(ROLE_LOOKUP_RETRY_MS + 100);
+    const answer = observer.getCurrentResult();
+    expect(answer.isSuccess).toBe(true);
+    expect(workspaceRoleOf(answer.data, "u1")).toEqual({ role: "analyst", resolved: true });
+    expect(calls).toBe(2);
+
+    // a working request is not asked again
+    await vi.advanceTimersByTimeAsync(ROLE_LOOKUP_RETRY_MS * 3);
+    expect(calls).toBe(2);
+    unsubscribe();
+  });
+
+  it("without the retry, the same failed request stays failed (the defaults do not ask again)", async () => {
+    vi.useFakeTimers();
+    const { QueryClient, QueryObserver } = await loadQueryLibrary();
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, cacheTime: 0, staleTime: 0, refetchOnWindowFocus: false, refetchOnMount: false },
+      },
+    });
+    let calls = 0;
+    const observer = new QueryObserver(client, {
+      queryKey: ["workspace-users", "ws2"],
+      queryFn: async () => {
+        calls++;
+        throw new Error("500");
+      },
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    await vi.advanceTimersByTimeAsync(ROLE_LOOKUP_RETRY_MS * 3);
+    expect(observer.getCurrentResult().isError).toBe(true);
+    expect(calls).toBe(1);
+    unsubscribe();
   });
 });
