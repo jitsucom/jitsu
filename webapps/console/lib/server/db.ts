@@ -250,11 +250,14 @@ export function createPrisma(): PrismaClient {
   // })
   prisma.$on("query", e => {
     if (serverEnv.CONSOLE_DATABASE_DEBUG) {
+      // The parameters of a statement on the password table are the password hashes (a new user, a password change, the rewrite of an old hash on login,
+      // which binds the old hash and the new one): they stay out of the log, whatever the statement is. The text of the statement is still logged.
+      const params = e.query.includes('"UserPassword"') ? "[parameters not logged: password table]" : e.params;
       log
         .atDebug()
         .log(
           `SQL executed ${queryCounter++}. Duration: ${e.duration}ms: ${e.query.replaceAll("\n", " ").trim()}${
-            e.params !== "[]" ? " " + e.params : ""
+            params !== "[]" ? " " + params : ""
           }`
         );
     }
