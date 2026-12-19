@@ -227,13 +227,34 @@ describe("backfillGrandfathered", () => {
     await stream(b.workspace.id, [fine]);
     // the backfill no longer upserts (an upsert overwrites a row that became verified in the meantime): a name with no row is
     // created with createMany, and that is the call where the unique index of another owner shows up
-    const real = prisma().domainClaim.createMany.bind(prisma().domainClaim);
-    vi.spyOn(prisma().domainClaim, "createMany").mockImplementation(((args: any) => {
-      if (args.data[0].domain === raced) {
-        return Promise.reject(Object.assign(new Error("unique violation"), { code: "P2002" }));
-      }
-      return real(args);
-    }) as any);
+    // each claim is written in its own transaction (with the record that a claim has been served), so the call is made on the client of the transaction
+    const realTransaction = prisma().$transaction.bind(prisma());
+    vi.spyOn(prisma(), "$transaction").mockImplementation(((fn: any, ...rest: any[]) =>
+      (realTransaction as any)((tx: any) => {
+        const claims = new Proxy(tx.domainClaim, {
+          get(target, key) {
+            if (key === "createMany") {
+              return (args: any) => {
+                if (args.data[0].domain === raced) {
+                  return Promise.reject(Object.assign(new Error("unique violation"), { code: "P2002" }));
+                }
+                return target.createMany(args);
+              };
+            }
+            const value = Reflect.get(target, key, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        return fn(
+          new Proxy(tx, {
+            get(target, key) {
+              if (key === "domainClaim") return claims;
+              const value = Reflect.get(target, key, target);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          })
+        );
+      }, ...rest)) as any);
     const report = await run({ dryRun: false });
     expect(mine(report.raced, [raced])).toEqual([{ domain: raced, workspaceId: a.workspace.id }]);
     expect((await claim(fine, b.workspace.id))?.status).toBe("grandfathered");

@@ -17,6 +17,13 @@ import hash from "object-hash";
 import { default as stableHash } from "stable-hash";
 import { FunctionsServerDbModel } from "../../../../../prisma/schema";
 import { getServerEnv } from "../../../../../lib/server/serverEnv";
+import {
+  enforceWouldServeNothing,
+  normalizeName,
+  servedClaims,
+  servedKey,
+  verificationEnforced,
+} from "../../../../../lib/server/domain-verification";
 import { Prisma } from "@prisma/client";
 import { isBackupEnabled } from "../../../../../lib/shared/data-retention";
 import {
@@ -290,9 +297,15 @@ function selectFunctionsServer(
 }
 
 async function getLastUpdated(): Promise<Date | undefined> {
+  // JITSU-304: under enforce, the names the streams export carries depend on the claims, so a claim that changes must make ingest fetch it
+  // again. The claim table is read ONLY then: a console that runs before the table exists must not break every export.
+  const claimsUpdated = verificationEnforced()
+    ? Prisma.sql`(select max("updatedAt") from newjitsu."DomainClaim"),`
+    : Prisma.empty;
   const rows = await db.prisma().$queryRaw<{ last_updated: Date | null }[]>`
         select
             greatest(
+                    ${claimsUpdated}
                     (select max("updatedAt") from newjitsu."ConfigurationObjectLink"),
                     (select max("updatedAt") from newjitsu."ProfileBuilder"),
                     (select max("updatedAt") from newjitsu."ConfigurationObject"),
@@ -308,6 +321,22 @@ async function getLastUpdated(): Promise<Date | undefined> {
                     (select max("updatedAt") from newjitsu."WorkspaceOptions" where namespace in ('data-retention', 'observability-exports'))
             ) as "last_updated"`;
   return rows[0]?.last_updated ?? undefined;
+}
+
+/**
+ * JITSU-304: what the streams export carries depends on DOMAIN_VERIFICATION, and changing the variable writes nothing, so the table maxima above cannot
+ * move when it changes. Worse, leaving `enforce` can make the maximum go BACK (the claim table no longer counts), and ingest, which sends the last time it
+ * saw as If-Modified-Since, would keep the export it has: a rollback during an incident would not reach it. So this export is refreshed at least every
+ * 5 minutes, as the workspaces export already is (`exportWorkspacesLastModified`), and a flip in either direction is picked up within one to two periods
+ * (a console that restarts with the new value starts from the current 5 minute slot). Only this export is touched: the others do not read the variable.
+ */
+async function getStreamsLastUpdated(): Promise<Date | undefined> {
+  const lastUpdated = await getLastUpdated();
+  const forceRefreshEveryMs = 5 * 60 * 1000;
+  if (!lastUpdated || lastUpdated.getTime() < Date.now() - forceRefreshEveryMs) {
+    return new Date(Math.floor(Date.now() / forceRefreshEveryMs) * forceRefreshEveryMs);
+  }
+  return lastUpdated;
 }
 
 // Workspaces with the Live Events observability export enabled (JITSU-138) →
@@ -866,6 +895,9 @@ async function exportFunctions(writer: Writer) {
   writer.write("]");
 }
 
+/** The longest the streams export may hold its snapshot open (only under enforce, see the end of exportStreamsWithDestinations). */
+const STREAMS_SNAPSHOT_TIMEOUT_MS = 5 * 60 * 1000;
+
 async function exportStreamsWithDestinations(writer: Writer) {
   const workspacesWithClasses = await functionsClassByWorkspace();
   const functionsClassFunc = (workspace: { id: string; featuresEnabled?: string[] | null }) =>
@@ -880,14 +912,37 @@ async function exportStreamsWithDestinations(writer: Writer) {
   const domains = await db.prisma().configurationObject.findMany({
     where: { deleted: false, type: "domain", workspace: { deleted: false } },
   });
+  // JITSU-304: under enforce only the names a workspace has proven (or that were grandfathered) are served; otherwise everything, as before
+  // An empty claim table (the backfill has not run) must not withhold every name: it behaves as observe, see enforceWouldServeNothing
+  const served =
+    verificationEnforced() && !(await enforceWouldServeNothing(db.prisma()))
+      ? await servedClaims(db.prisma())
+      : undefined;
+  const isServed = (workspaceId: string, name: string) => !served || served.has(servedKey(workspaceId, name));
+  // Ingest indexes hosts by the exact string and a request's host is lower case, while an older console stored a name in the spelling it was typed in.
+  // Under enforce the claim is kept in the canonical spelling. A served name is exported as it was stored (an exact match that works today keeps working)
+  // and the canonical spelling is added as an alias, unless another served name of the same workspace is already written exactly like that: two streams
+  // that spell one name differently must not be merged under one key, or traffic would start to land in the other one. Outside enforce the export is
+  // exactly as before.
   const domainsMap = new Map<string, string[]>();
   for (const domain of domains) {
     const name = ObjectConfig.parse(domain.config).name;
-    if (name && !name.includes("*")) {
+    if (name && !name.includes("*") && isServed(domain.workspaceId, name)) {
       const d = domainsMap.get(domain.workspaceId) || [];
       domainsMap.set(domain.workspaceId, [...d, name]);
     }
   }
+  const writtenAs = new Map<string, Set<string>>(); // workspace id -> the served names exactly as they are stored
+  // The decision about the aliases and the names that are exported must come from the SAME read of the streams: a stream edited between two reads could
+  // otherwise leave a name with no exact entry at all. So the names of a stream are taken from this read, and only a stream created after it uses its own row.
+  const streamNames = new Map<string, string[]>(); // stream id -> its served names as they were read here
+  const withAlias = (workspaceId: string, names: string[]) =>
+    !served
+      ? names
+      : names.flatMap(n => {
+          const c = normalizeName(n);
+          return c !== n && !writtenAs.get(workspaceId)?.has(c) ? [n, c] : [n];
+        });
   const classicMappings = await db.prisma().configurationObject.findMany({
     where: {
       deleted: false,
@@ -942,134 +997,182 @@ async function exportStreamsWithDestinations(writer: Writer) {
   );
   const observabilityExports = await getEnabledObservabilityExports();
 
-  writer.write("[");
-  let lastId: string | undefined = undefined;
-  let needComma = false;
-  while (true) {
-    const objects: StreamRow[] = await db.prisma().configurationObject.findMany({
-      where: { deleted: false, type: "stream", workspace: { deleted: false } },
-      include: { toLinks: { include: { to: true } }, workspace: true },
-      take: batchSize,
-      cursor: lastId ? { id: lastId } : undefined,
-      orderBy: { id: "asc" },
-    });
-    if (objects.length == 0) {
-      break;
+  // Everything above has been read. What follows is the only part that reads the streams. Under enforce it runs in one repeatable-read transaction, so the
+  // decision about the aliases and the export of the streams see the same snapshot (a stream edited or soft-deleted in between could otherwise take the exact
+  // entry of a name with it while the alias stays suppressed). NOTHING ELSE may be read while the transaction is open: it holds a connection, and a second
+  // read needs another one, which a pool of one (or a pool used up by concurrent exports) would never give. Outside enforce there is no transaction.
+  const streamPhase = async (streamsDb: Pick<Prisma.TransactionClient, "configurationObject">) => {
+    if (served) {
+      const add = (workspaceId: string, name: string) => {
+        if (!writtenAs.has(workspaceId)) writtenAs.set(workspaceId, new Set());
+        writtenAs.get(workspaceId)!.add(name);
+      };
+      for (const [workspaceId, names] of domainsMap) names.forEach(n => add(workspaceId, n));
+      const streamRows = await streamsDb.configurationObject.findMany({
+        where: { deleted: false, type: "stream", workspace: { deleted: false } },
+        select: { id: true, workspaceId: true, config: true },
+      });
+      for (const row of streamRows) {
+        const names = (StreamConfig.parse(row.config).domains ?? []).filter(d => isServed(row.workspaceId, d));
+        streamNames.set(row.id, names);
+        names.forEach(d => add(row.workspaceId, d));
+      }
     }
-    getLog().atDebug().log(`Got batch of ${objects.length} objects for streams-with-destinations export`);
-    lastId = objects[objects.length - 1].id;
-    for (const obj of objects) {
-      let payload: string | undefined;
-      try {
-        const streamConfig = StreamConfig.parse(obj.config);
-        const throttlePercent =
-          workspacesWithClasses.get(obj.workspace.id)?.status !== "active"
-            ? getNumericOption("throttle", obj.workspace)
-            : undefined;
-        const shardNumber = streamConfig.shard || getNumericOption("shard", obj.workspace);
-        const classicKeys = classicKeysMap[obj.id] || ({} as ClassicKeys);
-        payload = JSON.stringify({
-          __debug: {
-            workspace: { id: obj.workspace.id, name: obj.workspace.slug },
-          },
-          id: obj.id,
-          stream: {
-            ...omit(obj, "type", "workspaceId", "config", "toLinks", "deleted", "createdAt", "updatedAt", "workspace"),
-            ...{
-              ...omit(streamConfig, "shard"),
-              publicKeys: [classicKeys.publicKeys ?? [], streamConfig.publicKeys ?? []].flat(),
-              privateKeys: [classicKeys.privateKeys ?? [], streamConfig.privateKeys ?? []].flat(),
-              domains: [...new Set([...(domainsMap.get(obj.workspace.id) ?? []), ...(streamConfig.domains ?? [])])],
+    writer.write("[");
+    let lastId: string | undefined = undefined;
+    let needComma = false;
+    while (true) {
+      const objects: StreamRow[] = await streamsDb.configurationObject.findMany({
+        where: { deleted: false, type: "stream", workspace: { deleted: false } },
+        include: { toLinks: { include: { to: true } }, workspace: true },
+        take: batchSize,
+        cursor: lastId ? { id: lastId } : undefined,
+        orderBy: { id: "asc" },
+      });
+      if (objects.length == 0) {
+        break;
+      }
+      getLog().atDebug().log(`Got batch of ${objects.length} objects for streams-with-destinations export`);
+      lastId = objects[objects.length - 1].id;
+      for (const obj of objects) {
+        let payload: string | undefined;
+        try {
+          const streamConfig = StreamConfig.parse(obj.config);
+          const throttlePercent =
+            workspacesWithClasses.get(obj.workspace.id)?.status !== "active"
+              ? getNumericOption("throttle", obj.workspace)
+              : undefined;
+          const shardNumber = streamConfig.shard || getNumericOption("shard", obj.workspace);
+          const classicKeys = classicKeysMap[obj.id] || ({} as ClassicKeys);
+          payload = JSON.stringify({
+            __debug: {
+              workspace: { id: obj.workspace.id, name: obj.workspace.slug },
             },
-            workspaceId: obj.workspace.id,
-          },
-          backupEnabled:
-            isEEAvailable() && isBackupEnabled(obj.workspace.featuresEnabled, dataRetentionMap.get(obj.workspace.id)),
-          throttle: throttlePercent,
-          shard: shardNumber,
-          // opt-in per workspace (Settings → Capture HTTP headers): ingest stores
-          // request headers in event context.headers (AI agent / bot detection)
-          captureHeaders: (obj.workspace.featuresEnabled || []).includes("captureHeaders"),
-          // Explicit compatibility exception for clients relying on S2S slug routing.
-          s2sSlugAuth: (obj.workspace.featuresEnabled || []).includes("s2s-slug-auth"),
-          // Live Events observability export (JITSU-138): ingest fans function
-          // events out to the workspace's otlp topic when enabled
-          otlpExportEnabled: observabilityExports.has(obj.workspace.id),
-          destinations: [
-            ...obj.toLinks
-              .filter(l => !l.deleted && l.type === "push" && !l.to.deleted)
-              .flatMap(l => {
-                // per-link guard: one corrupt link must drop only itself, not
-                // the whole stream row (ingest routes events by stream — a
-                // missing stream row would reject the site's traffic)
-                try {
-                  const toConfig = ObjectConfig.parse(l.to.config);
-                  return [{ l, toConfig, data: parseLinkData(toConfig.destinationType, l.data) }];
-                } catch (e) {
-                  logExportEntityError("streams-with-destinations", l.id, e);
-                  return [];
-                }
-              })
-              .filter(({ data }) => !data.disabled)
-              .map(({ l, toConfig, data }) => ({
-                id: l.to.id,
-                connectionId: l.id,
-                destinationType: toConfig.destinationType,
-                name: toConfig.name,
-                credentials: omit(toConfig, "destinationType", "type", "name"),
-                options: {
-                  ...data,
-                  functionsServer: selectFunctionsServer(
-                    functionsServers,
-                    obj.workspace.id,
-                    l.id,
-                    functionsClassFunc(obj.workspace)
+            id: obj.id,
+            stream: {
+              ...omit(
+                obj,
+                "type",
+                "workspaceId",
+                "config",
+                "toLinks",
+                "deleted",
+                "createdAt",
+                "updatedAt",
+                "workspace"
+              ),
+              ...{
+                ...omit(streamConfig, "shard"),
+                publicKeys: [classicKeys.publicKeys ?? [], streamConfig.publicKeys ?? []].flat(),
+                privateKeys: [classicKeys.privateKeys ?? [], streamConfig.privateKeys ?? []].flat(),
+                domains: [
+                  ...new Set(
+                    withAlias(obj.workspace.id, [
+                      ...(domainsMap.get(obj.workspace.id) ?? []),
+                      ...(streamNames.get(obj.id) ??
+                        (streamConfig.domains ?? []).filter(d => isServed(obj.workspace.id, d))),
+                    ])
                   ),
-                },
-              })),
-            ...(pbMap.get(obj.workspace.id) ?? []).map(pb => {
-              const connectionOptions = PbConnectionOptions.parse(pb.connectionOptions);
-              return {
-                id: pb.id,
-                connectionId: pb.id,
-                destinationType: "profiles",
-                name: "profiles",
-                credentials: {
-                  ...asRecord(pb.intermediateStorageCredentials),
-                  profileWindowDays: connectionOptions.profileWindow,
-                  profileBuilderId: pb.id,
-                  eventsCollectionName: `profiles-raw-${obj.workspace.id}-${pb.id}`,
-                  traitsCollectionName: `profiles-traits-${obj.workspace.id}-${pb.id}`,
-                },
-                options: {
-                  functionsEnv: connectionOptions.variables,
-                  functions: connectionOptions.functions,
-                },
-              };
-            }),
-          ],
-        });
-      } catch (e) {
-        // Only entity materialization/serialization is guarded: one malformed row
-        // must not take down the whole export. Writes happen OUTSIDE the try so a
-        // failing stream aborts the export instead of silently scanning on.
-        logExportEntityError("streams-with-destinations", obj.id, e);
-        continue;
+                ],
+              },
+              workspaceId: obj.workspace.id,
+            },
+            backupEnabled:
+              isEEAvailable() && isBackupEnabled(obj.workspace.featuresEnabled, dataRetentionMap.get(obj.workspace.id)),
+            throttle: throttlePercent,
+            shard: shardNumber,
+            // opt-in per workspace (Settings → Capture HTTP headers): ingest stores
+            // request headers in event context.headers (AI agent / bot detection)
+            captureHeaders: (obj.workspace.featuresEnabled || []).includes("captureHeaders"),
+            // Explicit compatibility exception for clients relying on S2S slug routing.
+            s2sSlugAuth: (obj.workspace.featuresEnabled || []).includes("s2s-slug-auth"),
+            // Live Events observability export (JITSU-138): ingest fans function
+            // events out to the workspace's otlp topic when enabled
+            otlpExportEnabled: observabilityExports.has(obj.workspace.id),
+            destinations: [
+              ...obj.toLinks
+                .filter(l => !l.deleted && l.type === "push" && !l.to.deleted)
+                .flatMap(l => {
+                  // per-link guard: one corrupt link must drop only itself, not
+                  // the whole stream row (ingest routes events by stream — a
+                  // missing stream row would reject the site's traffic)
+                  try {
+                    const toConfig = ObjectConfig.parse(l.to.config);
+                    return [{ l, toConfig, data: parseLinkData(toConfig.destinationType, l.data) }];
+                  } catch (e) {
+                    logExportEntityError("streams-with-destinations", l.id, e);
+                    return [];
+                  }
+                })
+                .filter(({ data }) => !data.disabled)
+                .map(({ l, toConfig, data }) => ({
+                  id: l.to.id,
+                  connectionId: l.id,
+                  destinationType: toConfig.destinationType,
+                  name: toConfig.name,
+                  credentials: omit(toConfig, "destinationType", "type", "name"),
+                  options: {
+                    ...data,
+                    functionsServer: selectFunctionsServer(
+                      functionsServers,
+                      obj.workspace.id,
+                      l.id,
+                      functionsClassFunc(obj.workspace)
+                    ),
+                  },
+                })),
+              ...(pbMap.get(obj.workspace.id) ?? []).map(pb => {
+                const connectionOptions = PbConnectionOptions.parse(pb.connectionOptions);
+                return {
+                  id: pb.id,
+                  connectionId: pb.id,
+                  destinationType: "profiles",
+                  name: "profiles",
+                  credentials: {
+                    ...asRecord(pb.intermediateStorageCredentials),
+                    profileWindowDays: connectionOptions.profileWindow,
+                    profileBuilderId: pb.id,
+                    eventsCollectionName: `profiles-raw-${obj.workspace.id}-${pb.id}`,
+                    traitsCollectionName: `profiles-traits-${obj.workspace.id}-${pb.id}`,
+                  },
+                  options: {
+                    functionsEnv: connectionOptions.variables,
+                    functions: connectionOptions.functions,
+                  },
+                };
+              }),
+            ],
+          });
+        } catch (e) {
+          // Only entity materialization/serialization is guarded: one malformed row
+          // must not take down the whole export. Writes happen OUTSIDE the try so a
+          // failing stream aborts the export instead of silently scanning on.
+          logExportEntityError("streams-with-destinations", obj.id, e);
+          continue;
+        }
+        if (payload === undefined) {
+          continue;
+        }
+        if (needComma) {
+          writer.write(",");
+        }
+        writer.write(payload);
+        needComma = true;
       }
-      if (payload === undefined) {
-        continue;
+      if (objects.length < batchSize) {
+        break;
       }
-      if (needComma) {
-        writer.write(",");
-      }
-      writer.write(payload);
-      needComma = true;
     }
-    if (objects.length < batchSize) {
-      break;
-    }
+    writer.write("]");
+  };
+  if (!served) {
+    return streamPhase(db.prisma());
   }
-  writer.write("]");
+  return db.prisma().$transaction(tx => streamPhase(tx), {
+    isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+    timeout: STREAMS_SNAPSHOT_TIMEOUT_MS,
+    maxWait: 10_000,
+  });
 }
 
 async function exportWorkspacesLastModified(): Promise<Date | undefined> {
@@ -1468,7 +1571,7 @@ const exports: Export[] = [
   },
   {
     name: "streams-with-destinations",
-    lastModified: getLastUpdated,
+    lastModified: getStreamsLastUpdated,
     data: exportStreamsWithDestinations,
   },
   {

@@ -6,6 +6,7 @@ import {
   describeVerification,
   describeVerifyOutcome,
   txtInstructionRows,
+  unservableBeforeSave,
 } from "../../lib/shared/domain-verification-ui";
 import { get } from "../../lib/useApi";
 import { confirmOp, feedbackError } from "../../lib/ui";
@@ -197,6 +198,10 @@ const CustomDomain: React.FC<{
               return <StatusBadge status="warning">Configuration Required</StatusBadge>;
             } else if (data?.reason === "pending_ssl") {
               return <StatusBadge status="info">Issuing Certificate</StatusBadge>;
+            } else if (unservableBeforeSave(data)) {
+              return <StatusBadge status="info">Not Served</StatusBadge>;
+            } else if (data?.reason === "requires_verification") {
+              return <StatusBadge status="warning">Verification Required</StatusBadge>;
             } else {
               return <StatusBadge status="error">{data?.reason || "ERROR"}</StatusBadge>;
             }
@@ -434,6 +439,59 @@ export const DomainsEditor: React.FC<
   // workspace that had a domain before the gate existed.
   const entitlements = useEntitlements();
   const planTooLow = entitlements.customDomains === false;
+  const offerTakeover = (name: string, info: DomainVerificationInfo) => {
+    const rows = txtInstructionRows(info);
+    getAntdModal().confirm({
+      width: "80%",
+      style: { maxWidth: "80%" },
+      title: (
+        <h2 className="text-2xl">
+          <code>{name}</code> is verified by another workspace
+        </h2>
+      ),
+      okText: "Add",
+      cancelText: "Cancel",
+      content: (
+        <div>
+          <p>
+            If you control this domain, add the TXT record below on your DNS provider first.{" "}
+            {context === "workspace" ? (
+              <>
+                Adding the domain here is saved <b>immediately</b>: it moves to this workspace at once if the proof of
+                the other workspace is no longer in DNS; otherwise adding it is refused and the domain stays where it
+                is.
+              </>
+            ) : (
+              <>
+                Add the domain here and save. When you save, the domain moves to this workspace if the proof of the
+                other workspace is no longer in DNS; otherwise saving is refused and the domain stays where it is.
+                Nothing changes before you save.
+              </>
+            )}{" "}
+            Contact <code>support@jitsu.com</code> if you think this is a mistake.
+          </p>
+          <p className="bg-bgLight mt-2">
+            <DNSRecordTable records={rows.own} />
+          </p>
+        </div>
+      ),
+      onOk: async () => {
+        // This runs outside the Add handler's catch, and the dialog swallows a rejection without saying anything: in Workspace Domains Add saves at once, and the server
+        // refuses a takeover while the other workspace's proof is still in DNS or the new record has not spread. The user is told why the name was not added.
+        try {
+          await onChange([...(domains ?? []), name]);
+          setAddValue(undefined);
+        } catch (e) {
+          // The dialog with the DNS record is closed by now, and "Show details" is not reachable from a keyboard: the notification says why the name was not added.
+          // A long message is cut in the middle: the server starts it with the name, so for a long hostname the front is the name and the reason is at the end.
+          // The whole of it is in the details.
+          const full = typeof (e as any)?.message === "string" ? (e as any).message.trim() : "";
+          const reason = full.length > 200 ? `${full.slice(0, 60)}…${full.slice(-130)}` : full;
+          feedbackError(`Can't add domain ${name}${reason ? `: ${reason}` : ""}`, { error: e });
+        }
+      },
+    });
+  };
   const add = async () => {
     if (disabled || entitlements.customDomains !== true) return;
     setAddPending(true);
@@ -443,8 +501,23 @@ export const DomainsEditor: React.FC<
         return;
       }
       const available: DomainCheckResponse = await get(`/api/${workspace.id}/domain-check?domain=${addValue}`);
+      const unservable = unservableBeforeSave(available);
+      if (unservable) {
+        feedbackError(
+          <>
+            <code>{addValue}</code>: {unservable}
+          </>
+        );
+        return;
+      }
       if (!available.ok) {
         if (available.reason === "used_by_other_workspace") {
+          // Under enforce another workspace's VERIFIED claim can be taken over by whoever proves the name, if the old proof is gone from DNS. The
+          // takeover is made by the server when the stream is saved; here the user only sees the record and adds the name to the form.
+          if (available.transferable && available.verification?.txt) {
+            offerTakeover(addValue as string, available.verification);
+            return;
+          }
           feedbackError(
             <>
               Domain <code>{addValue}</code> is not available. It is used by other workspace. Contact{" "}

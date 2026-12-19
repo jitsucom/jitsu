@@ -15,7 +15,8 @@ import {
   WorkspaceDomain,
 } from "./index";
 import { assertDefined, createHash, deepCopy, deepMerge, requireDefined } from "juava";
-import { checkDomain, checkOrAddToIngress, isDomainAvailable } from "../server/custom-domains";
+import { checkDomain, checkOrAddToIngress, isDomainAvailableForSave } from "../server/custom-domains";
+import { enforcementInForce, isServedClaim, verificationEnforced } from "../server/domain-verification";
 import { ZodType, ZodTypeDef } from "zod";
 import { getServerLog } from "../server/log";
 import { getWildcardDomains } from "../../pages/api/[workspaceId]/domain-check";
@@ -256,15 +257,27 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       return merged;
     },
 
-    inputFilter: async (obj, _, workspace) => {
+    inputFilter: async (obj, _, workspace, existing, provisioned) => {
       const workspaceId = workspace.id;
+      // Under enforce a name that is already on the stored stream is not claimed again, as in writeClaimingDomains: after a takeover (and an administrator's grant to the
+      // new holder) the former holder's stream still lists the name, and an edit that does not touch it must save. Only the names the edit attaches are checked.
+      // While the rollout guard is on the names are published as they are stored, so the rule applies only when enforcement is in force (enforcementInForce).
+      const already = new Set<string>(
+        (await enforcementInForce(db.prisma())) && Array.isArray(existing?.domains)
+          ? existing.domains
+              .filter((d: unknown): d is string => typeof d === "string")
+              .map((d: string) => d.trim().toLowerCase())
+          : []
+      );
       outer: for (const domain of obj.domains || []) {
         const domainToCheck = domain.trim().toLowerCase();
         if (!checkDomain(domainToCheck)) {
           log.atWarn().log(`Domain '${domainToCheck}' is not a valid domain name`);
           throw new ApiError(`Domain ${domainToCheck} is not a valid domain name`);
         }
-        const domainAvailability = await isDomainAvailable(domainToCheck, workspace);
+        const domainAvailability = already.has(domainToCheck)
+          ? { available: true as const }
+          : await isDomainAvailableForSave(domainToCheck, workspace);
         if (!domainAvailability.available) {
           log
             .atWarn()
@@ -273,7 +286,9 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
             );
           throw new ApiError(`Domain ${domainToCheck} is already in use by other workspace`);
         }
-        const wildcardDomains = await getWildcardDomains(workspaceId);
+        // Under enforce a wildcard is never provisioned (it needs a DNS authorization, which enforce keeps away from the ingress manager), so it covers nothing:
+        // a name under it is provisioned as itself when it is proven, by the claim check below.
+        const wildcardDomains = verificationEnforced() ? [] : await getWildcardDomains(workspaceId);
         for (const wildcardDomain of wildcardDomains) {
           if (domainToCheck.endsWith(wildcardDomain.toLowerCase().replace("*", ""))) {
             log
@@ -284,7 +299,18 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
             continue outer;
           }
         }
+        // JITSU-304 phase 2: under enforce a name this workspace has not proven (or had grandfathered) gets no ingress entry and no certificate.
+        // A new name has no claim yet when it is saved, so it waits for its proof; the editor provisions it after Verify.
+        if (verificationEnforced() && !(await isServedClaim(db.prisma(), workspaceId, domainToCheck))) {
+          log
+            .atInfo()
+            .log(
+              `Domain ${domainToCheck} of workspace ${workspaceId} is not verified: no ingress entry is made for it`
+            );
+          continue;
+        }
         try {
+          provisioned?.add(domainToCheck);
           const ingressStatus = await checkOrAddToIngress(domainToCheck);
           log.atInfo().log(`Ingress status for ${domainToCheck}: ${JSON.stringify(ingressStatus)}`);
           if (!ingressStatus) {
@@ -403,7 +429,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
   },
   domain: {
     schema: WorkspaceDomain,
-    inputFilter: async (obj, _, workspace) => {
+    inputFilter: async (obj, _, workspace, existing) => {
       const domainToCheck = obj.name.trim().toLowerCase();
       if (!checkDomain(domainToCheck)) {
         log.atWarn().log(`Domain '${domainToCheck}' is not a valid domain name`);
@@ -411,7 +437,14 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       }
       // Same rule as for stream domains: export merges domain objects into every stream,
       // so a name claimed by another workspace would route that workspace's events here
-      const domainAvailability = await isDomainAvailable(domainToCheck, workspace);
+      // Under enforce the name the stored object already has is not claimed again (see the stream filter and writeClaimingDomains).
+      const unchanged =
+        (await enforcementInForce(db.prisma())) &&
+        typeof existing?.name === "string" &&
+        existing.name.trim().toLowerCase() === domainToCheck;
+      const domainAvailability = unchanged
+        ? { available: true as const }
+        : await isDomainAvailableForSave(domainToCheck, workspace);
       if (!domainAvailability.available) {
         log
           .atWarn()

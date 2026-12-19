@@ -3,6 +3,7 @@ import {
   describeVerification,
   describeVerifyOutcome,
   txtInstructionRows,
+  unservableBeforeSave,
 } from "../../lib/shared/domain-verification-ui";
 import { DomainCheckResponse, type DomainVerificationInfo } from "../../lib/shared/domain-check-response";
 
@@ -39,6 +40,32 @@ describe("describeVerification", () => {
   it("wildcards and an unconfigured server are information without an action", () => {
     expect(describeVerification({ status: "unsupported" })).toMatchObject({ tone: "info", canVerify: false });
     expect(describeVerification({ status: "unconfigured" })).toMatchObject({ tone: "info", canVerify: false });
+  });
+});
+
+describe("describeVerification under enforce", () => {
+  // Under enforce the export withholds an unverified name, so the text must not say that traffic is not affected.
+  it("an unverified domain says it is not served until it is verified, and never that traffic is unaffected", () => {
+    for (const status of ["none", "pending"] as const) {
+      const b = describeVerification({ status, txt, enforced: true })!;
+      expect(b).toMatchObject({ tone: "warning", canVerify: true });
+      expect(b.description).toMatch(/not served/i);
+      expect(b.description).not.toMatch(/not affected/i);
+    }
+  });
+
+  it("is the same as before when the server does not say it enforces", () => {
+    expect(describeVerification({ status: "pending", txt })!.description).toMatch(/not affected/i);
+    expect(describeVerification({ status: "pending", txt, enforced: false })!.description).toMatch(/not affected/i);
+  });
+
+  it("does not change the text of a verified or an existing domain", () => {
+    expect(describeVerification({ status: "grandfathered", txt, enforced: true })!.description).toContain(
+      "keeps working"
+    );
+    expect(
+      describeVerification({ status: "verified", txt, enforced: true, verifiedVia: "a.com" })!.description
+    ).toContain("a.com");
   });
 });
 
@@ -117,5 +144,40 @@ describe("the response schema", () => {
 
   it("refuses an unknown status", () => {
     expect(() => DomainCheckResponse.parse({ ok: true, verification: { status: "magic" } })).toThrow();
+  });
+});
+
+// Under enforce a wildcard cannot be proven, so it is never provisioned or served. domain-check answers requires_verification for it, and the editor let that
+// answer go on to the save, with a "Verification Required" badge next to a panel that says verification does not apply (review of 15 Dec 2026).
+describe("a name that enforcement can never serve", () => {
+  const wildcard = {
+    ok: false,
+    reason: "requires_verification",
+    verification: { status: "unsupported", enforced: true },
+  } as const;
+
+  it("is said before saving, for a name whose verification is unsupported while the server enforces", () => {
+    expect(unservableBeforeSave(wildcard as any)).toMatch(/would not be served/);
+  });
+
+  it("is not said for a name that only waits for its proof, for a name that is served, or outside enforce", () => {
+    expect(
+      unservableBeforeSave({
+        ok: false,
+        reason: "requires_verification",
+        verification: { status: "pending", enforced: true },
+      } as any)
+    ).toBeUndefined();
+    expect(
+      unservableBeforeSave({ ok: true, verification: { status: "verified", enforced: true } } as any)
+    ).toBeUndefined();
+    expect(
+      unservableBeforeSave({
+        ok: false,
+        reason: "requires_verification",
+        verification: { status: "unsupported" },
+      } as any)
+    ).toBeUndefined();
+    expect(unservableBeforeSave({ ok: true } as any)).toBeUndefined();
   });
 });

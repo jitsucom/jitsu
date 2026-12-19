@@ -514,7 +514,11 @@ export type NotificationChannel = z.infer<typeof NotificationChannel>;
 export type InputFilter<T = any> = (
   val: T,
   context: "create" | "update",
-  workspace: z.infer<typeof WorkspaceDbModel>
+  workspace: z.infer<typeof WorkspaceDbModel>,
+  // an update: the object as it is stored, before the patch
+  existing?: any,
+  // filled by the filter with the names it sent to the ingress manager, so the caller does not send them again
+  provisioned?: Set<string>
 ) => Promise<T>;
 export type OutputFilter<T = any> = (original: T) => T;
 

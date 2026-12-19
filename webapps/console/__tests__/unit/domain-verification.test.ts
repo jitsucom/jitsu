@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   allowVerifyAttempt,
+  verifyLimiterKeyCount,
   candidateNames,
   challengeHost,
   challengeRecords,
@@ -8,6 +9,7 @@ import {
   checkOwnership,
   normalizeName,
   verificationActive,
+  verificationEnforced,
   verificationKeys,
   verificationMode,
   type TxtResolver,
@@ -277,6 +279,27 @@ describe("challengeRecords", () => {
   });
 });
 
+describe("allowVerifyAttempt with an address", () => {
+  it("limits one address to 60 a minute across workspaces, spends nothing on a refused call, and forgets after a minute", () => {
+    const t0 = 1_000_000;
+    const ip = "203.0.113.9";
+    for (let i = 0; i < 60; i++) {
+      expect(allowVerifyAttempt(`ws-${i % 5}-${t0}`, t0, ip)).toBe(true);
+    }
+    expect(allowVerifyAttempt(`ws-fresh-${t0}`, t0, ip)).toBe(false);
+    // the refused call did not use up the workspace's own allowance
+    expect(allowVerifyAttempt(`ws-fresh-${t0}`, t0, "203.0.113.10")).toBe(true);
+    expect(allowVerifyAttempt(`ws-fresh-${t0}`, t0 + 61_000, ip)).toBe(true);
+  });
+
+  it("still limits a workspace to 20 a minute when the address is different every time, or unknown", () => {
+    const t0 = 2_000_000;
+    const w = `ws-single-${t0}`;
+    const results = Array.from({ length: 22 }, (_, i) => allowVerifyAttempt(w, t0, i % 2 ? null : `198.51.100.${i}`));
+    expect(results.filter(Boolean)).toHaveLength(20);
+  });
+});
+
 describe("settings", () => {
   it("is off by default and for any unknown value", () => {
     expect(verificationMode()).toBe("off");
@@ -285,11 +308,30 @@ describe("settings", () => {
     expect(verificationMode()).toBe("off");
   });
 
-  it("observe is on, and enforce behaves as observe until it is implemented", () => {
+  it("observe is on and withholds nothing", () => {
     vi.stubEnv("DOMAIN_VERIFICATION", " Observe ");
     expect(verificationMode()).toBe("observe");
     expect(verificationActive()).toBe(true);
+    expect(verificationEnforced()).toBe(false);
+  });
+
+  // The test above used to say that enforce behaves as observe: phase 2 implements it.
+  it("enforce is on and enforced, but only with a key to issue the values", () => {
     vi.stubEnv("DOMAIN_VERIFICATION", "enforce");
+    vi.stubEnv("DOMAIN_VERIFICATION_KEYS", "k1");
+    expect(verificationMode()).toBe("enforce");
+    expect(verificationActive()).toBe(true);
+    expect(verificationEnforced()).toBe(true);
+  });
+
+  // Without a key nobody can prove a name. Withholding everything unverified at that point would also stop every new customer, and a thrown
+  // error in the export would stop ingest from getting its configuration, so the mode degrades to observe and says so.
+  it("enforce without a key degrades to observe", () => {
+    vi.stubEnv("DOMAIN_VERIFICATION", "enforce");
+    expect(verificationMode()).toBe("observe");
+    expect(verificationEnforced()).toBe(false);
+    expect(verificationActive()).toBe(true);
+    vi.stubEnv("DOMAIN_VERIFICATION_KEYS", " , ");
     expect(verificationMode()).toBe("observe");
   });
 
@@ -344,5 +386,40 @@ describe("names whose challenge host would be too long", () => {
     const candidates = candidateNames(tooLong);
     expect(candidates).not.toContain(tooLong);
     expect(candidates.length).toBeGreaterThan(0);
+  });
+});
+
+// The counters are kept per workspace and per address. A key was pruned only when it was used again and never deleted, so a console that stays up keeps one entry
+// for every address that ever reached the limiter (review of 15 Dec 2026).
+describe("allowVerifyAttempt memory", () => {
+  it("drops the keys whose window has passed, so that memory follows the active traffic", () => {
+    const t0 = 50_000_000;
+    for (let i = 0; i < 300; i++) allowVerifyAttempt(`mem-ws-${i}`, t0, `198.51.100.${i % 250}`);
+    expect(verifyLimiterKeyCount()).toBeGreaterThanOrEqual(300);
+    // a minute and a bit later one caller arrives: everything that is older than the window is gone
+    expect(allowVerifyAttempt("mem-fresh", t0 + 61_000, "203.0.113.99")).toBe(true);
+    expect(verifyLimiterKeyCount()).toBeLessThanOrEqual(3);
+  });
+
+  // The sweep runs once a window. A sweep that removed every key would reset the quotas that are still in force: the quota below is filled between two sweeps and has
+  // to still be full when the second one has run (review of 16 Dec 2026).
+  it("keeps a full quota through the sweep that runs while the quota is still inside its window", () => {
+    const t0 = 130_000_000;
+    allowVerifyAttempt("sweep-clock-ws", t0); // starts the clock of the sweep: the next one is due at t0 + 60 000
+    for (let i = 0; i < 20; i++) expect(allowVerifyAttempt("full-quota-ws", t0 + 30_000)).toBe(true);
+    expect(allowVerifyAttempt("full-quota-ws", t0 + 30_000)).toBe(false); // full
+    // the sweep is due now; the attempts of the quota are 30 seconds old, so it is still full
+    expect(allowVerifyAttempt("full-quota-ws", t0 + 60_000)).toBe(false);
+    // and it is open again once its own window has passed
+    expect(allowVerifyAttempt("full-quota-ws", t0 + 30_000 + 60_001)).toBe(true);
+  });
+
+  it("keeps the keys that are still inside their window (control)", () => {
+    const t0 = 90_000_000;
+    allowVerifyAttempt("keep-ws", t0, "192.0.2.1");
+    allowVerifyAttempt("other-ws", t0 + 30_000, "192.0.2.2");
+    expect(allowVerifyAttempt("keep-ws", t0 + 30_000, "192.0.2.1")).toBe(true);
+    for (let i = 0; i < 18; i++) allowVerifyAttempt("keep-ws", t0 + 30_000, "192.0.2.1");
+    expect(allowVerifyAttempt("keep-ws", t0 + 30_000, "192.0.2.1")).toBe(false); // still counted: 20 in the window
   });
 });

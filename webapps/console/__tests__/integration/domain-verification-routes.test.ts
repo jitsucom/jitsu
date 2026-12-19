@@ -40,6 +40,10 @@ async function keyString(userId: string, role?: string) {
   return `${token.id}:${secret}`;
 }
 
+// every call comes from its own address: the verify route limits the checks of one address, and the tests of this file share a process
+let callNumber = 0;
+const nextAddress = () => `10.${(callNumber >> 16) & 255}.${(callNumber >> 8) & 255}.${callNumber++ & 255}`;
+
 async function call(handler: any, method: string, key: string, opts: { body?: any; query?: any } = {}) {
   const out = { status: 200, body: undefined as any };
   const res: any = {
@@ -67,6 +71,7 @@ async function call(handler: any, method: string, key: string, opts: { body?: an
       body: opts.body,
       cookies: {},
       url: "/",
+      socket: { remoteAddress: nextAddress() },
     },
     res
   );
@@ -299,6 +304,37 @@ describe("POST domain-verify", () => {
     });
     expect([403, 404]).toContain(r.status);
     expect(await deps().prisma.domainClaim.count({ where: { workspaceId: "no-such-workspace" } })).toBe(0);
+  });
+
+  // a deleted workspace keeps its access records and its objects: its editors still pass the permission check and its stream still lists the name, so the route
+  // has to answer it as an unknown workspace, and never reach a takeover (review of 15 Dec 2026)
+  it("answers 404 for a deleted workspace, whose access records are still there, and changes no claim", async () => {
+    observe();
+    const n = name();
+    const w = await workspaceWith(n);
+    await deps().prisma.workspace.update({ where: { id: w.workspace.id }, data: { deleted: true } });
+    // saving the domain object recorded a pending claim: the route must leave it exactly as it was
+    const claims = () =>
+      deps().prisma.domainClaim.findMany({
+        where: { workspaceId: w.workspace.id },
+        select: {
+          id: true,
+          domain: true,
+          status: true,
+          verifiedAt: true,
+          lastCheckedAt: true,
+          lastError: true,
+          updatedAt: true,
+        },
+        orderBy: { domain: "asc" },
+      });
+    const before = await claims();
+    const r = await call(domainVerifyRoute, "POST", w.key, {
+      query: { workspaceId: w.workspace.id },
+      body: { domain: n },
+    });
+    expect(r.status).toBe(404);
+    expect(await claims()).toEqual(before);
   });
 
   it("limits the attempts to 20 a minute per workspace", async () => {
