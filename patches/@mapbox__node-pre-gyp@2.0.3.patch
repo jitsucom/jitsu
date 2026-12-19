@@ -1,0 +1,77 @@
+diff --git a/lib/install.js b/lib/install.js
+--- a/lib/install.js
++++ b/lib/install.js
+@@ -64,14 +64,10 @@
+         log.info('install', `unpacking ${entry.path}`);
+       };
+
+-      dataStream.pipe(extract(targetDir, countExtractions))
+-        .on('error', (e) => {
+-          callback(e);
+-        })
+-        .on('close', () => {
+-          log.info('install', `extracted file count: ${extractions}`);
+-          callback();
+-        });
++      extract(dataStream, targetDir, countExtractions).then(() => {
++        log.info('install', `extracted file count: ${extractions}`);
++        callback();
++      }, callback);
+     });
+   } catch (e) {
+     if (e.code === 'MODULE_NOT_FOUND' && e.message.includes('aws-sdk')) {
+@@ -136,24 +132,13 @@
+       }
+       const dataStream = res.body;
+
+-      return new Promise((resolve, reject) => {
+-        let extractions = 0;
+-        const countExtractions = (entry) => {
+-          extractions += 1;
+-          log.info('install', `unpacking ${entry.path}`);
+-        };
+-
+-        dataStream.pipe(extract(targetDir, countExtractions))
+-          .on('error', (e) => {
+-            reject(e);
+-          });
+-        dataStream.on('end', () => {
+-          resolve(`extracted file count: ${extractions}`);
+-        });
+-        dataStream.on('error', (e) => {
+-          reject(e);
+-        });
+-      });
++      let extractions = 0;
++      const countExtractions = (entry) => {
++        extractions += 1;
++        log.info('install', `unpacking ${entry.path}`);
++      };
++      return extract(dataStream, targetDir, countExtractions)
++        .then(() => `extracted file count: ${extractions}`);
+     })
+     .then((text) => {
+       if (text && text.authenticated) {
+@@ -168,8 +153,9 @@
+     });
+ }
+
+-function extract(to, onentry) {
++function extract(input, to, onentry) {
+   return tar.extract({
++    input,
+     cwd: to,
+     strip: 1,
+     onentry
+@@ -197,9 +183,8 @@
+     callback();
+   }
+
+-  fs.createReadStream(from).pipe(extract(targetDir, countExtractions))
+-    .on('close', afterExtract)
+-    .on('error', afterExtract);
++  extract(fs.createReadStream(from), targetDir, countExtractions)
++    .then(() => afterExtract(), afterExtract);
+ }
+
+ function do_build(gyp, argv, callback) {

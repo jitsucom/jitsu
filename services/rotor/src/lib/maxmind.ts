@@ -1,6 +1,5 @@
 import { Reader, ReaderModel, City, Isp, Names } from "@maxmind/geoip2-node";
-import * as zlib from "zlib";
-import * as tar from "tar";
+import { readMaxMindArchive } from "./maxmind-archive";
 import { Geo } from "@jitsu/protocols/analytics";
 import NodeCache from "node-cache";
 import { getLog, isTruish, requireDefined } from "juava";
@@ -259,7 +258,7 @@ async function loadFromS3(client: S3Client, bucket: string, edition: Edition): P
     const command = new GetObjectCommand({ Bucket: bucket, Key: edition + ".tar.gz" });
     const response = await client.send(command);
     if (response.Body) {
-      return await untar(Buffer.from(await response.Body.transformToByteArray()));
+      return await readMaxMindArchive(Buffer.from(await response.Body.transformToByteArray()));
     } else {
       throw new Error(`no response body`);
     }
@@ -304,37 +303,13 @@ async function download(
 async function loadFromURL(url: string): Promise<Buffer> {
   const res = await fetch(url);
   if (res.ok) {
-    return await untar(Buffer.from(await res.arrayBuffer()));
+    return await readMaxMindArchive(Buffer.from(await res.arrayBuffer()));
   } else {
     if (res.status === 401 || res.status === 403) {
       throw new Error(InvalidLicenseKey);
     }
     throw new Error(`Failed to download ${url}: ${res.status} ${res.statusText} response: ${await res.text()}`);
   }
-}
-
-async function untar(b: Buffer): Promise<Buffer> {
-  return new Promise<Buffer>((resolve, reject) => {
-    const gunzip = zlib.createGunzip();
-    const tarParser = new tar.Parser();
-    tarParser.on("entry", entry => {
-      if (entry.type === "File" && entry.path.endsWith(".mmdb")) {
-        const chunks: Buffer[] = [];
-        entry.on("data", chunk => chunks.push(chunk));
-        entry.on("end", () => {
-          resolve(Buffer.concat(chunks));
-        });
-      } else {
-        entry.resume();
-      }
-    });
-    tarParser.on("error", err => {
-      reject(err);
-    });
-    gunzip.pipe(tarParser);
-    gunzip.write(b);
-    gunzip.end();
-  });
 }
 
 function freeAnalog(edition: PaidEdition): Edition {
