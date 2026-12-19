@@ -8,7 +8,8 @@ import {
   parseObject,
   withSchemaDefaults,
 } from "../schema/config-objects";
-import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal } from "../schema/secrets";
+import { containsMaskedSecrets, unmaskSecretsFromOriginal } from "../schema/secrets";
+import { applyServiceSpecDefaults, serviceUnmaskOptions } from "../schema/service-defaults";
 import { getCoreDestinationTypeNonStrict, MASKED_SECRET } from "../schema/destinations";
 import { hasAdminProfile, isPlatformAdmin, keyWorkspaceScope, verifyAccess, verifyAccessWithRole } from "../api";
 import { describeValidationIssues, prepareZodObjectForDeserialization, validationIssues } from "../zod";
@@ -283,12 +284,16 @@ export class ConfigObjectsService {
         if (!clonesOriginal?.config) {
           throw new ApiError(`${type} with id ${incoming.cloneId} does not exist`, { status: 404 });
         }
+        const comparedWith = withSchemaDefaults(type, clonesOriginal.config);
+        // the masks the caller sent: the defaults check tells a restored object from a typed one by them
+        const submitted = object;
         object = unmaskSecretsFromOriginal(
           object,
           clonesOriginal.config as any,
-          withSchemaDefaults(type, clonesOriginal.config),
-          await serviceTargetKindsOf(clonesOriginal.config)
+          comparedWith,
+          await serviceUnmaskOptions(type, clonesOriginal.config, object)
         );
+        object = await applyServiceSpecDefaults(type, object, comparedWith, submitted);
       }
     }
     // JITSU-228: *before* inputFilter, not after. The stream filter calls

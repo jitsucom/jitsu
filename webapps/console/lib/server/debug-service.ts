@@ -6,7 +6,8 @@ import { SessionUser } from "../schema";
 import { verifyAccessWithRole } from "../api";
 import { ApiError } from "../shared/errors";
 import { getConfigObjectType, parseObject, withSchemaDefaults } from "../schema/config-objects";
-import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal } from "../schema/secrets";
+import { containsMaskedSecrets, unmaskSecretsFromOriginal } from "../schema/secrets";
+import { applyServiceSpecDefaults, serviceUnmaskOptions } from "../schema/service-defaults";
 import { httpAgent, httpsAgent } from "./http-agent";
 import { getServerEnv } from "./serverEnv";
 import { getServerLog } from "./log";
@@ -112,12 +113,16 @@ export class DebugService {
       }
       if (existingEntity?.config) {
         log.atInfo().log(`Unmasking secrets for ${type} test: ${body.id}`);
+        const comparedWith = withSchemaDefaults(type, existingEntity.config);
+        // the masks the caller sent: the defaults check tells a restored object from a typed one by them
+        const submitted = object;
         object = unmaskSecretsFromOriginal(
           object,
           existingEntity.config as any,
-          withSchemaDefaults(type, existingEntity.config),
-          await serviceTargetKindsOf(existingEntity.config)
+          comparedWith,
+          await serviceUnmaskOptions(type, existingEntity.config, object)
         );
+        object = await applyServiceSpecDefaults(type, object, comparedWith, submitted);
       }
     }
     // Must run before inputFilter: a stream filter provisions submitted
