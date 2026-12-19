@@ -14,7 +14,6 @@ const externalModules = [
 
   // Large runtime dependencies
   "typescript", // TypeScript compiler (large, used at runtime)
-  "jest-cli", // Jest test runner
 ];
 
 // Bundle the CLI
