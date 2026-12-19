@@ -797,7 +797,9 @@ async function assertNotBillingLocked(
 export async function verifyAccessWithRole(
   user: SessionUser,
   workspaceId: string,
-  requiredPermission: WorkspacePermissionsType
+  requiredPermission: WorkspacePermissionsType,
+  /** `ignoreBillingLock`: keep the role and key checks but not the billing `readonly` lock (for stopping work in flight) */
+  opts: { ignoreBillingLock?: boolean } = {}
 ): Promise<WorkspaceRoleWithPermissions> {
   if (isAdminServiceAccount(user)) {
     return {
@@ -824,7 +826,9 @@ export async function verifyAccessWithRole(
     // Check if user is admin
     if ((await db.prisma().userProfile.findFirst({ where: { id: user.internalId } }))?.admin) {
       // an unrestricted admin bypasses the billing lock; a limited key of an admin does not
-      await assertNotBillingLocked(user, workspaceId, userId, "owner", requiredPermission);
+      if (!opts.ignoreBillingLock) {
+        await assertNotBillingLocked(user, workspaceId, userId, "owner", requiredPermission);
+      }
       return limitToTokenRole(user, {
         role: "owner",
         ...WorkspaceRolePermissions["owner"],
@@ -845,7 +849,10 @@ export async function verifyAccessWithRole(
     );
   }
 
-  await assertNotBillingLocked(user, workspaceId, userId, role, requiredPermission);
+  // `ignoreBillingLock` (stopping work in flight) keeps the role and key checks but not the billing `readonly` lock
+  if (!opts.ignoreBillingLock) {
+    await assertNotBillingLocked(user, workspaceId, userId, role, requiredPermission);
+  }
 
   return limitToTokenRole(user, {
     role,

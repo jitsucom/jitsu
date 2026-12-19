@@ -12,11 +12,14 @@ export type WorkspaceContext = z.infer<typeof WorkspaceDbModel> & {
 };
 
 const WorkspaceContext0 = createContext<WorkspaceContext | null>(null);
-const WorkspaceRoleContext0 = createContext<WorkspaceRoleWithPermissions | null>(null);
+/** The role of the viewer; `resolved` is false while it is only a provisional one (see `workspaceRoleOf`), `lookupFailed` when the request for it failed */
+export type ClientWorkspaceRole = WorkspaceRoleWithPermissions & { resolved?: boolean; lookupFailed?: boolean };
+
+const WorkspaceRoleContext0 = createContext<ClientWorkspaceRole | null>(null);
 
 export const WorkspaceContextProvider: React.FC<{
   workspace: WorkspaceContext;
-  userRole: WorkspaceRoleWithPermissions;
+  userRole: ClientWorkspaceRole;
   children: React.ReactNode;
 }> = ({ children, workspace, userRole }) => {
   const Context = WorkspaceContext0;
@@ -90,7 +93,7 @@ export function useUser(): ContextApiResponse["user"] {
   return props.user;
 }
 
-export function useWorkspaceRole(): WorkspaceRoleWithPermissions {
+export function useWorkspaceRole(): ClientWorkspaceRole {
   const context = useContext(WorkspaceRoleContext0);
   if (!context) {
     return {

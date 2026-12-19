@@ -302,16 +302,45 @@ describe("MCP read-only tools", () => {
   });
   const args = { workspaceId: "w1", syncId: "s1" };
 
-  it.each(["reset_sync_state", "run_sync", "cancel_sync", "check_source_credentials", "run_function"])(
-    "refuses %s to a read-only token before it reaches the service",
-    async name => {
-      const syncs = { resetSyncState: vi.fn(), runSync: vi.fn(), cancelSync: vi.fn(), triggerSourceCheck: vi.fn() };
-      const result = await registeredTools(syncs).get(name)!(args, ctx("analyst"));
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toMatch(/^Error \(403\): .*read-only/);
-      for (const fn of Object.values(syncs)) expect(fn).not.toHaveBeenCalled();
-    }
-  );
+  it.each([
+    "reset_sync_state",
+    "run_sync",
+    "cancel_sync",
+    "check_source_credentials",
+    "discover_streams",
+    "run_function",
+  ])("refuses %s to a read-only token before it reaches the service", async name => {
+    const syncs = {
+      resetSyncState: vi.fn(),
+      runSync: vi.fn(),
+      cancelSync: vi.fn(),
+      triggerSourceCheck: vi.fn(),
+      discoverStreams: vi.fn(),
+    };
+    const result = await registeredTools(syncs).get(name)!(args, ctx("analyst"));
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toMatch(/^Error \(403\): .*read-only/);
+    for (const fn of Object.values(syncs)) expect(fn).not.toHaveBeenCalled();
+  });
+
+  // The tool is annotated as a probe, not read-only, so a connection approved as read-only never reaches the service: the
+  // `noCatalog` answer exists for an analyst member whose token has no role limit. The description has to say both.
+  it("tells in the description of discover_streams that a read-only connection cannot call it", () => {
+    const configs = new Map<string, any>();
+    const sdkServer: any = { registerTool: (name: string, config: any) => configs.set(name, config) };
+    registerTools(sdkServer, {
+      syncs: {},
+      service: { resourceTypes: () => [] },
+      eventsLog: {},
+      debug: {},
+      reports: {},
+      auditLog: {},
+      req: {},
+    } as any);
+    const description: string = configs.get("discover_streams").description;
+    expect(description).toMatch(/noCatalog/);
+    expect(description).toMatch(/read-only connection[^.]*(cannot|can't|is refused|not available)/i);
+  });
 
   it("still lets a read-only token call the read tools", async () => {
     const syncs = { getSyncState: vi.fn(async () => ({ state: {} })) };

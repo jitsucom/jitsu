@@ -7,6 +7,8 @@ import { syncService } from "../../../../lib/server/route-services";
 const resultType = z.object({
   ok: z.boolean(),
   pending: z.boolean().optional(),
+  // the catalog is not cached and the caller cannot start the job to load it (analyst role, or a workspace locked for billing)
+  noCatalog: z.boolean().optional(),
   catalog: z.object({}).passthrough().optional(),
   error: z.string().optional(),
 });
@@ -22,7 +24,8 @@ export const route = createRoute()
     description:
       "Asks the connector to list available streams for the given service (source). Returns the cached catalog when available; " +
       "a first call (or `refresh=true`) triggers an async fetch and returns `{ ok: false, pending: true }` — poll until `ok: true` and `catalog` is populated. " +
-      "`force=true` bypasses the cache entirely.",
+      "`force=true` bypasses the cache entirely. A caller who cannot start the job (analyst role, or a workspace locked for billing) " +
+      "gets `{ ok: false, noCatalog: true, error }` for a catalog that is not cached, and is refused `refresh` and `force`.",
     tags: ["sync"],
     query: z.object({
       workspaceId: z.string(),

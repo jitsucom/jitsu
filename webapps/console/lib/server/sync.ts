@@ -1,5 +1,5 @@
 import { db } from "./db";
-import { ConfigurationObject, ConfigurationObjectLink } from "@prisma/client";
+import { ConfigurationObject, ConfigurationObjectLink, Prisma } from "@prisma/client";
 import { CronExpressionParser } from "cron-parser";
 import { LogFactory, randomId, requireDefined, rpc } from "juava";
 import { getServerLog } from "./log";
@@ -72,6 +72,12 @@ async function dbLog({
   });
 }
 
+/**
+ * The statuses of a task that has not ended. The console's write at launch replaces only these, as the sidecar's own updates do
+ * (they match `status = 'RUNNING'`); any other status (SUCCESS, FAILED, PARTIAL, TIME_EXCEEDED, CANCELLED, SKIPPED) is a result.
+ */
+const IN_FLIGHT_TASK_STATUSES = ["RUNNING", "PENDING", "WAITING"];
+
 async function createOrUpdateTask({
   taskId,
   syncId,
@@ -100,11 +106,32 @@ async function createOrUpdateTask({
     package: pkg,
     version: version,
   };
-  await db.prisma().source_task.upsert({
-    where: { task_id: taskId },
-    create: taskData,
-    update: omit(taskData, "task_id"),
-  });
+  // `task_id` is the primary key and the only link of a row to a workspace is its `sync_id`, so a row is never taken over by
+  // another sync: create it, and when it exists update it only if it belongs to this sync.
+  try {
+    await db.prisma().source_task.create({ data: taskData });
+  } catch (e) {
+    if (!(e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002")) {
+      throw e;
+    }
+    // The controller (or the sidecar) can record the run before the console does. A run that has already ended keeps its result;
+    // only a row that is still in flight is updated.
+    const updated = await db.prisma().source_task.updateMany({
+      where: { task_id: taskId, sync_id: syncId, status: { in: IN_FLIGHT_TASK_STATUSES } },
+      data: omit(taskData, "task_id", "sync_id"),
+    });
+    if (updated.count === 0) {
+      // The row has ended, or belongs to another sync. The sidecar inserts the row of a run that ended first without an
+      // initiator, and the controller's later write skips a row that is not RUNNING, so the console records who started it.
+      const own = await db.prisma().source_task.updateMany({
+        where: { task_id: taskId, sync_id: syncId },
+        data: { started_by: startedBy },
+      });
+      if (own.count === 0) {
+        log.atWarn().log(`task ${taskId} belongs to another sync, not updated for sync ${syncId}`);
+      }
+    }
+  }
 }
 
 export async function checkQuota(opts: {
@@ -199,7 +226,6 @@ export async function scheduleSync({
   req,
   fullSync,
   ignoreRunning,
-  taskId,
 }: {
   workspaceId: string;
   syncIdOrModel: string | SyncDatabaseModel;
@@ -208,10 +234,10 @@ export async function scheduleSync({
   req: NextApiRequest;
   fullSync?: boolean;
   ignoreRunning?: boolean;
-  taskId?: string;
 }): Promise<ScheduleSyncResult> {
   const syncAuthKey = serverEnv.SYNCCTL_AUTH_KEY ?? "";
-  taskId = taskId || randomUUID();
+  // always generated here: a task id from a caller could name another sync's task (`source_task` is keyed by it alone)
+  const taskId = randomUUID();
   const syncURL = requireDefined(
     serverEnv.SYNCCTL_URL,
     `env SYNCCTL_URL is not set. Sync Controller is required to run sources`
