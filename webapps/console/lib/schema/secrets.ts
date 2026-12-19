@@ -1154,8 +1154,8 @@ function changedServiceImage(updated: any, original: any): string[] {
 /**
  * Whether the position is inside an object (or a list) that the connector spec marks secret, that the stored service has, and
  * that the caller typed: the read masks such an object as a whole, so which fields it holds is hidden, and a typed one
- * (`{}`) tells by the answer whether the stored one holds the field. An object that came back as a mask is the stored one,
- * and what the defaults add to it they add to the stored one too. So is one the caller left out of a save (`omittedIsKept`:
+ * (`{}`) tells by the answer whether the stored one holds the field. An object that came back as a mask, or inside one that did,
+ * is the stored one, and what the defaults add to it they add to the stored one too. So is one the caller left out of a save (`omittedIsKept`:
  * the merge keeps the stored object); in a connection check nothing carries it over, and an object left out is no different
  * from a typed one that is empty.
  */
@@ -1170,8 +1170,12 @@ function insideTypedHiddenObject(
     const prefix = path.slice(0, length);
     const node = get(stored, prefix);
     if ((isPlainObject(node) || Array.isArray(node)) && options.isSecretAt?.(prefix.map(String)) === true) {
-      const sent = get(submitted, prefix);
-      return sent !== MASKED_SECRET && !(omittedIsKept && sent === undefined);
+      // a mask at the object, or at any object above it, restored it from the stored service (a spec refreshed between the
+      // read and this check can mask another level than the one the caller saw)
+      const maskedAbove = path
+        .slice(0, length)
+        .some((_key, i) => get(submitted, path.slice(0, i + 1)) === MASKED_SECRET);
+      return !maskedAbove && !(omittedIsKept && get(submitted, prefix) === undefined);
     }
   }
   return false;
@@ -1435,10 +1439,16 @@ export function assertSecretsStayWithTarget(
 }
 
 /**
+ * The keys `deepMerge` (juava) never merges, whatever the patch holds: a value supplied for one of them, an empty one
+ * included, does not replace the stored one. It has to say the same as that function (the unit test pins both).
+ */
+const MERGE_SKIPPED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/**
  * Whether merging the patch's object `supplied` over the stored object `stored` leaves one of its stored fields in place. A
- * field the patch leaves out, or a mask, keeps it. A value the patch supplies for it replaces it, an empty one included
- * (`""`, `null`: the merge overwrites with them, and the stored value is gone). A nested object merges field by field, so an
- * empty `{}` keeps all of it.
+ * field the patch leaves out, or a mask, keeps it, and so does a key the merge skips ({@link MERGE_SKIPPED_KEYS}). A value
+ * the patch supplies for it replaces it, an empty one included (`""`, `null`: the merge overwrites with them, and the
+ * stored value is gone). A nested object merges field by field, so an empty `{}` keeps all of it.
  */
 function mergeKeepsStored(stored: any, supplied: any): boolean {
   if (!isPlainObject(stored) || !isPlainObject(supplied)) {
@@ -1453,7 +1463,9 @@ function mergeKeepsStored(stored: any, supplied: any): boolean {
     }
     return isPlainObject(value) && isPlainObject(sent) && mergeKeepsStored(value, sent);
   };
-  return Object.entries(stored).some(([key, value]) => keeps(value, hasOwn(supplied, key) ? supplied[key] : undefined));
+  return Object.entries(stored).some(([key, value]) =>
+    keeps(value, hasOwn(supplied, key) && !MERGE_SKIPPED_KEYS.has(key) ? supplied[key] : undefined)
+  );
 }
 
 /**
