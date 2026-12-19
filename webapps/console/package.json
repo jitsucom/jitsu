@@ -145,7 +145,7 @@
     "tsx": "catalog:",
     "type-fest": "^3.5.7",
     "typescript": "catalog:",
-    "vite": "^6.4.4",
+    "vite": "^6.4.6",
     "vitest": "catalog:",
     "zod-prisma": "^0.5.4"
   }

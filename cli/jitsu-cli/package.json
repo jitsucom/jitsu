@@ -62,9 +62,9 @@
     "juava": "workspace:*",
     "lodash": "catalog:",
     "prismjs": "^1.30.0",
-    "semver": "^7.5.4",
+    "semver": "^7.8.6",
     "tsx": "catalog:",
     "vitest": "catalog:",
-    "vite": "^6.4.4"
+    "vite": "^6.4.6"
   }
 }

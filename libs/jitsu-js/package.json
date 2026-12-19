@@ -48,7 +48,7 @@
     "raw-loader": "^4.0.2",
     "typescript": "catalog:",
     "vitest": "catalog:",
-    "vite": "^6.4.4",
+    "vite": "^6.4.6",
     "jsondiffpatch": "workspace:*"
   },
   "peerDependencies": {
