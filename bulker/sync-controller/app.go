@@ -30,6 +30,7 @@ func (a *Context) InitContext(settings *appbase.AppSettings) error {
 	if err != nil {
 		return err
 	}
+	a.config.logSidecarFetchGuard()
 	a.dbpool, err = pg.NewPGPool(a.config.DatabaseURL)
 	if err != nil {
 		return fmt.Errorf("Unable to create postgres connection pool: %v\n", err)
