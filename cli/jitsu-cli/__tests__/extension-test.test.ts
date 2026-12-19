@@ -47,6 +47,24 @@ describe("jitsu-cli test", () => {
     }
   );
 
+  it("warns before an implicit Jest 30 runner can break legacy Jest 29 matchers", async () => {
+    writeFileSync(
+      join(dir, "package.json"),
+      JSON.stringify({
+        name: "extension",
+        devDependencies: { "jitsu-cli": "*", "ts-jest": "^29.1.1", "@types/jest": "^29.5.5" },
+      })
+    );
+    for (const name of ["ts-jest", "jest", "@types/jest"]) {
+      mkdirSync(join(dir, "node_modules", name), { recursive: true });
+    }
+    writeFileSync(join(dir, "node_modules/ts-jest/index.js"), "");
+    writeFileSync(join(dir, "node_modules/@types/jest/package.json"), JSON.stringify({ version: "29.5.14" }));
+    writeFileSync(join(dir, "node_modules/jest/index.js"), 'exports.getVersion = () => "30.5.2"');
+
+    await expect(runExtensionTests({ dir })).rejects.toThrow("npm install -D jest@29");
+  });
+
   it("explains how to install missing test dependencies", async () => {
     // Block fallback to the workspace's ts-jest via pnpm's NODE_PATH.
     mkdirSync(join(dir, "node_modules/ts-jest"), { recursive: true });

@@ -5,7 +5,10 @@
 `jitsu-cli test` runs the extension's local Jest with the `ts-jest` preset.
 Upgrading the CLI alone no longer changes the test runner. Older projects
 that only declared `ts-jest` can use its installed Jest peer. If the peer is
-missing, declare Jest in the project's devDependencies.
+missing, declare Jest in the project's devDependencies. A fresh install of
+an older project can pull in Jest 30 alongside Jest 29 types. Run
+`npm install -D jest@29` in the extension to keep the old matcher behavior,
+or migrate the project to Jest 30.
 
 New extensions use Jest 30. To migrate an existing npm project, replace
 removed aliases such as `toThrowError` and `toBeCalled` with `toThrow` and

@@ -10,10 +10,10 @@ export async function test({ dir }: { dir?: string }) {
 
   // Keep the extension's Jest version. Older templates only declared ts-jest,
   // whose Jest peer may be isolated from the project by the package manager.
+  const hasJest = packageJson.devDependencies?.jest || packageJson.dependencies?.jest;
   let runner: string;
   try {
     const preset = fromProject.resolve("ts-jest");
-    const hasJest = packageJson.devDependencies?.jest || packageJson.dependencies?.jest;
     runner = (hasJest ? fromProject : createRequire(preset)).resolve("jest");
   } catch (cause) {
     throw new Error(
@@ -22,6 +22,18 @@ export async function test({ dir }: { dir?: string }) {
     );
   }
 
+  const jest = fromProject(runner);
+  // A clean install of the old template can pair Jest 29 types with a
+  // Jest 30 peer, which has removed matchers such as toThrowError.
+  if (!hasJest && packageJson.devDependencies?.["@types/jest"]) {
+    const types = fromProject("@types/jest/package.json");
+    if (types.version.startsWith("29.") && jest.getVersion().startsWith("30.")) {
+      throw new Error(
+        "This extension uses Jest 29 types, but ts-jest resolved Jest 30. Run npm install -D jest@29 in the extension or migrate its types and matchers to Jest 30."
+      );
+    }
+  }
+
   console.log(`Running tests for ${b(packageJson.name)}`);
-  await fromProject(runner).run(["--passWithNoTests", "--projects", root, "--preset", "ts-jest"]);
+  await jest.run(["--passWithNoTests", "--projects", root, "--preset", "ts-jest"]);
 }
