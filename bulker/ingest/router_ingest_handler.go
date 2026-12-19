@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jitsucom/bulker/eventslog"
@@ -64,7 +63,7 @@ func (r *Router) IngestHandler(c *gin.Context) {
 		}
 	}()
 	c.Set(appbase.ContextLoggerName, "ingest")
-	if !strings.HasSuffix(c.ContentType(), "application/json") && !strings.HasSuffix(c.ContentType(), "text/plain") {
+	if !isAcceptedContentType(c) {
 		rError = r.ResponseError(c, http.StatusBadRequest, "invalid content type", false, fmt.Errorf("%s. Expected: application/json", c.ContentType()), true, true, false)
 		return
 	}
