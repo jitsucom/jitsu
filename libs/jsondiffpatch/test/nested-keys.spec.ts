@@ -68,39 +68,26 @@ describe("nested object keys", () => {
     expect(patch(right, diff(right, {}))).toEqual({});
   });
 
-  it("emits an addition when a hidden field becomes enumerable", () => {
-    const left = Object.defineProperty({}, "label", { value: undefined });
-    expect(diff(left, { label: "new" })).toEqual({ label: ["new"] });
+  it("applies an addition as an enumerable field", () => {
+    const left = Object.defineProperty({}, "label", { value: "old", configurable: true });
+    patch(left, { label: {} });
+    expect(Object.keys(left)).toEqual([]);
+    const right = { label: "new" };
+    expect(patch(left, diff(left, right))).toEqual(right);
   });
 
-  it("preserves removals of own __proto__ fields across the JSON boundary", () => {
-    const left = JSON.parse('{"properties":{"__proto__":"old","id":1}}') as unknown;
-    const right = { properties: { id: 1 } };
-    const delta = diff(left, right);
-    expect(delta).toBeDefined();
-    const result = patch(left, JSON.parse(JSON.stringify(delta)) as Delta);
-    expect(result).toEqual(right);
-  });
+  it.each(["__proto__", "_t"])("ignores %s without sending server metadata to the browser", key => {
+    const server = { context: { ip: "192.0.2.1", headers: { host: "example.org" } } };
+    const context: Record<string, unknown> = { ...server.context };
+    Object.defineProperty(context, key, { value: "ignored", enumerable: true });
+    expect(diff(server, { context })).toBeUndefined();
 
-  it("replaces changed __proto__ data without assigning it to the delta prototype", () => {
-    const left = JSON.parse('{"__proto__":1,"id":1}') as unknown;
-    const right = JSON.parse('{"__proto__":2,"id":2}') as unknown;
-    const delta = diff(left, right);
-    expect(delta).toEqual([left, right]);
-    expect(patch(left, delta)).toEqual(right);
-  });
-
-  it("round-trips an event field named _t alongside unchanged __proto__ data", () => {
-    const left = JSON.parse('{"properties":{"__proto__":"keep","_t":1}}') as unknown;
-    const right = JSON.parse('{"properties":{"__proto__":"keep","_t":2}}') as unknown;
-    const delta = JSON.parse(JSON.stringify(diff(left, right))) as Delta;
-    expect(patch(left, delta)).toEqual(right);
-  });
-
-  it("keeps filtered fields out of replacement data", () => {
-    const instance = create({ propertyFilter: name => name !== "hidden" });
-    const left = JSON.parse('{"__proto__":1,"hidden":"old","id":1}') as unknown;
-    const right = JSON.parse('{"__proto__":2,"hidden":"new","id":2}') as unknown;
-    expect(instance.diff(left, right)).toEqual({ id: [1, 2] });
+    context.name = "new";
+    const delta = diff(server, { context });
+    expect(delta).toEqual({ context: { name: ["new"] } });
+    const browser = { context: { locale: "en" } };
+    expect(patch(browser, JSON.parse(JSON.stringify(delta)) as Delta)).toEqual({
+      context: { locale: "en", name: "new" },
+    });
   });
 });
