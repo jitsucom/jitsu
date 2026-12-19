@@ -124,13 +124,15 @@ async function secretPositionOptions(type: string, stored: any): Promise<UnmaskO
  * default must not point a connection target somewhere else than the stored one, because the stored secrets go with
  * it. A default is compared with the stored service's own defaults, so a field the stored service leaves to the spec is
  * the same on both sides. `submitted` is the object as the caller sent it, masks included (`object` has them replaced): a
- * secret object that came back as a mask is the stored one, whatever it holds, and one that was typed is not.
+ * secret object that came back as a mask is the stored one, whatever it holds, and one that was typed is not. A save keeps
+ * the stored object that the caller left out (`omittedIsKept`); a connection check has no such object.
  */
 export async function applyServiceSpecDefaults<T>(
   type: string,
   object: T,
   comparedWith?: any,
-  submitted: any = object
+  submitted: any = object,
+  omittedIsKept = false
 ): Promise<T> {
   if (type !== "service") {
     return object;
@@ -148,7 +150,15 @@ export async function applyServiceSpecDefaults<T>(
     const checkOptions = submittedKinds ? { ...options, submittedKinds } : options;
     assertTargetsUnchanged(withDefaults, storedWithDefaults, checkOptions);
     // a default that fills in a stored secret address is a new address the caller did not choose
-    assertNoSecretTargetsAdded(object, withDefaults, storedWithDefaults, comparedWith, submitted, checkOptions);
+    assertNoSecretTargetsAdded(
+      object,
+      withDefaults,
+      storedWithDefaults,
+      comparedWith,
+      submitted,
+      omittedIsKept,
+      checkOptions
+    );
   }
   return withDefaults as T;
 }

@@ -1084,6 +1084,7 @@ export function assertNoSecretTargetsAdded(
   original: any,
   stored: any,
   submitted: any,
+  omittedIsKept: boolean,
   optionsOrKinds: UnmaskOptions | ServiceFieldKinds = {}
 ): void {
   const options = asUnmaskOptions(optionsOrKinds);
@@ -1110,7 +1111,7 @@ export function assertNoSecretTargetsAdded(
         !(
           get(stored, currentPath) === undefined &&
           isEqual(value, get(original, currentPath)) &&
-          !insideTypedHiddenObject(options, currentPath, stored, submitted)
+          !insideTypedHiddenObject(options, currentPath, stored, submitted, omittedIsKept)
         ) &&
         matcher.isSecretTarget?.(key, path, storedSecret)
         ? [currentPath.join(".")]
@@ -1153,21 +1154,24 @@ function changedServiceImage(updated: any, original: any): string[] {
 /**
  * Whether the position is inside an object (or a list) that the connector spec marks secret, that the stored service has, and
  * that the caller typed: the read masks such an object as a whole, so which fields it holds is hidden, and a typed one
- * (`{}`) tells by the answer whether the stored one holds the field. An object that came back as a mask (or that the caller
- * left out, in a save) is the stored one, and what the defaults add to it they add to the stored one too.
+ * (`{}`) tells by the answer whether the stored one holds the field. An object that came back as a mask is the stored one,
+ * and what the defaults add to it they add to the stored one too. So is one the caller left out of a save (`omittedIsKept`:
+ * the merge keeps the stored object); in a connection check nothing carries it over, and an object left out is no different
+ * from a typed one that is empty.
  */
 function insideTypedHiddenObject(
   options: UnmaskOptions,
   path: (string | number)[],
   stored: any,
-  submitted: any
+  submitted: any,
+  omittedIsKept: boolean
 ): boolean {
   for (let length = 1; length < path.length; length++) {
     const prefix = path.slice(0, length);
     const node = get(stored, prefix);
     if ((isPlainObject(node) || Array.isArray(node)) && options.isSecretAt?.(prefix.map(String)) === true) {
       const sent = get(submitted, prefix);
-      return sent !== MASKED_SECRET && sent !== undefined;
+      return sent !== MASKED_SECRET && !(omittedIsKept && sent === undefined);
     }
   }
   return false;
@@ -1430,21 +1434,26 @@ export function assertSecretsStayWithTarget(
   }
 }
 
-/** Whether merging `supplied` over `stored` (objects) leaves a stored field that holds a value: one the patch leaves out */
-function retainsStoredField(stored: any, supplied: any): boolean {
+/**
+ * Whether merging the patch's object `supplied` over the stored object `stored` leaves one of its stored fields in place. A
+ * field the patch leaves out, or a mask, keeps it. A value the patch supplies for it replaces it, an empty one included
+ * (`""`, `null`: the merge overwrites with them, and the stored value is gone). A nested object merges field by field, so an
+ * empty `{}` keeps all of it.
+ */
+function mergeKeepsStored(stored: any, supplied: any): boolean {
   if (!isPlainObject(stored) || !isPlainObject(supplied)) {
     return false;
   }
-  return Object.entries(stored).some(([key, value]) => {
+  const keeps = (value: any, sent: any): boolean => {
     if (isEmptyValue(value)) {
       return false;
     }
-    if (!hasOwn(supplied, key)) {
+    if (sent === undefined || sent === MASKED_SECRET) {
       return true;
     }
-    const sent = supplied[key];
-    return sent === MASKED_SECRET || isEmptyValue(sent) || retainsStoredField(value, sent);
-  });
+    return isPlainObject(value) && isPlainObject(sent) && mergeKeepsStored(value, sent);
+  };
+  return Object.entries(stored).some(([key, value]) => keeps(value, hasOwn(supplied, key) ? supplied[key] : undefined));
 }
 
 /**
@@ -1469,12 +1478,14 @@ export function keptSecretPaths(original: any, patch: any, merged: any, secretPa
     // in the patch count as the nested secret (lodash prefers it), while the stored password is kept.
     const supplied = Array.isArray(path) ? getOwn(patch, path) : get(patch, keysOf(path));
     // A mask anywhere inside a secret object keeps the stored value there (the merge drops the mask), and so does a patch that
-    // updates one field of the object and leaves out another one that is stored: the merge keeps that one
+    // updates one field of the object and leaves out another one that is stored: the merge keeps that one. A field of the
+    // object that the patch clears (`""`, `null`) is overwritten and keeps nothing; an empty value for the secret itself is
+    // still counted as kept (a destination's empty password with a new host is refused)
     return (
       isEmptyValue(supplied) ||
       supplied === MASKED_SECRET ||
       containsMaskedSecrets(supplied) ||
-      retainsStoredField(stored, supplied)
+      mergeKeepsStored(stored, supplied)
     );
   });
 }
