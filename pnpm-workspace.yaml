@@ -1,4 +1,6 @@
 patchedDependencies:
+  # Remove when node-pre-gyp supports tar 8. Rotor's npm install applies the same patch.
+  "@mapbox/node-pre-gyp@2.0.3": patches/@mapbox__node-pre-gyp@2.0.3.patch
   "@clickhouse/client@1.18.3": patches/@clickhouse__client@1.18.3.patch
 
 packages:
@@ -66,7 +68,7 @@ overrides:
   "fast-xml-builder@<1.1.7": "^1.1.7"
   "fast-uri@<3.1.9": "^3.1.9"
   "tar-fs@<2.1.4": "^2.1.4"
-  "tar@<7.5.24": "^7.5.24"
+  "@mapbox/node-pre-gyp@2.0.3>tar": "^8.1.10"
   "yeoman-environment@<6.0.1": "^6.0.1"
   "serialize-javascript@<7.0.5": "^7.0.5"
   "deepmerge-ts@<8.0.0": "^8.0.0"
@@ -89,7 +91,6 @@ overrides:
   "webpack-dev-server@<5.2.5": "^5.2.5"
   "@types/react": "18.3.0"
   "@types/react-dom": "18.3.1"
-  # Jest and test-exclude still use the glob 7 callback API.
   "glob@>=10 <14.0.6": "^14.0.6"
   "qs@<6.16.1": "^6.16.1"
   "next@<16.3.6": "^16.3.6"
@@ -103,7 +104,9 @@ overrides:
   "undici@<6.29.1": "^6.29.1"
   "undici@>=7.0.0 <7.30.1": "^7.30.1"
   "undici@>=8.0.0 <8.12.2": "^8.12.2"
-  "vite@<=6.4.3": "^6.4.4"
+  "vite@<6.4.6": "^6.4.6"
+  "semver@>=6 <6.3.2": "^6.3.2"
+  "semver@>=7 <7.8.6": "^7.8.6"
   "@babel/runtime@<7.26.10": "^7.26.10"
   "@babel/helpers@<7.26.10": "^7.26.10"
   "@babel/core@<7.29.6": "^7.29.6"
@@ -140,6 +143,8 @@ overrides:
   "postcss-selector-parser@<7.1.6": "^7.1.6"
   "@fastify/busboy@<3.2.2": "^3.2.2"
   "probe-image-size@<=7.3.0": "^7.4.0"
+  # Cheerio and SVGO use the same selector API. Node 22.12+ can require ESM.
+  "css-what@<8.1.0": "8.1.0"
   "svgo@<4.1.0": "^4.1.0"
   "baseline-browser-mapping@<2.11.0": "^2.11.0"
   "@vitest/mocker@<4.1.12": "^4.1.12"

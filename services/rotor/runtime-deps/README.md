@@ -2,8 +2,11 @@
 
 These packages stay outside the JavaScript bundle. `build.mts` reads this
 manifest to choose the external modules, copies both manifests into `dist`, and
-runs `npm ci --omit=dev` there. Native binaries are installed for the build
-platform; dependency versions come from this lockfile.
+runs `npm ci --ignore-scripts --omit=dev` there. The build then applies the
+workspace patch for `@mapbox/node-pre-gyp` before `npm rebuild` installs
+native binaries for the build platform. Plain `npm ci` skips the patch and
+the Kafka installer expects the old tar stream API. Remove the patch and
+the two tar overrides together once node-pre-gyp supports tar 8.
 
 To update a dependency, change its version in `package.json`, then regenerate
 the lockfile from this directory without installing platform-specific binaries:
@@ -12,8 +15,8 @@ the lockfile from this directory without installing platform-specific binaries:
 npm install --package-lock-only --ignore-scripts --workspaces=false
 ```
 
-Commit both files and validate a clean `npm ci --omit=dev` on the target build
-platform. Do not commit `node_modules`. The initial lockfile preserves the
+Commit both files and validate with `pnpm --filter @jitsu-internal/rotor build`
+on the target build platform. Do not commit `node_modules`. The initial lockfile preserves the
 installed dependency versions from rotor `2.15.0-beta.96`.
 
 ## Upgrading to MongoDB driver 7.10

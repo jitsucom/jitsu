@@ -20,7 +20,7 @@
     "@types/node": "catalog:",
     "@vitest/ui": "catalog:",
     "vitest": "catalog:",
-    "vite": "^6.4.4"
+    "vite": "^6.4.6"
   },
   "dependencies": {
     "lodash": "catalog:",

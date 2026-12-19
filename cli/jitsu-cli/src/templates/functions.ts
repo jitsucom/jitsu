@@ -17,15 +17,23 @@ export const packageJsonTemplate = ({ packageName, license = "MIT", jitsuVersion
   scripts: {
     clean: "rm -rf ./dist",
     build: `${jitsuCliPackageName} build`,
-    test: `${jitsuCliPackageName} test`,
+    // A pinned older CLI can run a different Jest major than the project's types.
+    test: "jest --preset ts-jest --passWithNoTests",
     deploy: `${jitsuCliPackageName} deploy`,
   },
   devDependencies: {
     "jitsu-cli": `${jitsuVersion || "^" + jitsuCliVersion}`,
     "@jitsu/protocols": `${jitsuVersion || "^" + jitsuCliVersion}`,
     "@jitsu/functions-lib": `${jitsuVersion || "^" + jitsuCliVersion}`,
-    "@types/jest": "^29.5.5",
-    "ts-jest": "^29.1.1",
+    "@types/jest": "^30.0.0",
+    jest: "^30.5.2",
+    "ts-jest": "^29.4.15",
+    typescript: "^5.6.3",
+  },
+  // Generated projects install outside the workspace and do not inherit its security floors.
+  overrides: {
+    "glob@>=10 <14.0.6": "^14.0.9",
+    "minimatch@>=9 <11.0.8": "^11.0.8",
   },
   dependencies: {},
 });

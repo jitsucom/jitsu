@@ -30,7 +30,7 @@
     "express": "^4.21.2",
     "json5": "^2.1.0",
     "vitest": "catalog:",
-    "vite": "^6.4.4"
+    "vite": "^6.4.6"
   },
   "dependencies": {
     "@amplitude/ua-parser-js": "^0.7.33",
