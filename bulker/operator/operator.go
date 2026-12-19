@@ -74,6 +74,8 @@ type Operator struct {
 	functionsServerDB *FunctionsServerDB
 
 	fastStoreWorkspaceIDs map[string]struct{}
+	// workspaces whose functions-server runs its connection UDFs in sandboxed workers (FUNCTIONS_ISOLATE_UDFS); profile builder UDFs are not covered
+	isolateUdfsWorkspaceIDs map[string]struct{}
 
 	closed chan struct{}
 }
@@ -125,8 +127,41 @@ func NewOperator(ctx *Context) (*Operator, error) {
 	for _, id := range strings.Split(ctx.config.FastStoreWorkspaceIDs, ",") {
 		op.fastStoreWorkspaceIDs[strings.TrimSpace(id)] = struct{}{}
 	}
+	op.isolateUdfsWorkspaceIDs = parseIDSet(ctx.config.IsolateUdfsWorkspaceIDs)
 
 	return op, nil
+}
+
+// isolatesUdfs says whether the isolate-UDFs list applies to a deployment: a dedicated or premium one whose ID is on the list. A free shard is never isolated by the
+// list: the UDFs of the free class already run in workers, and a shard is shared, so listing its ID (it is shown on the status endpoint) would only restart the pods of
+// every workspace on it.
+func (o *Operator) isolatesUdfs(data *DeploymentData) bool {
+	if data.FunctionsClass == FunctionsClassFree {
+		return false
+	}
+	_, isolate := o.isolateUdfsWorkspaceIDs[data.DeploymentID]
+	return isolate
+}
+
+// desiredOperatorConfigHash is the operator config hash a deployment carries in its pod template. A deployment the isolate-UDFs list applies to gets a suffix, so
+// adding it to the list (or removing it) changes only that deployment's pod template and restarts only its pods. Every other deployment keeps the base hash, so setting
+// the list restarts nothing else.
+func (o *Operator) desiredOperatorConfigHash(data *DeploymentData, base string) string {
+	if o.isolatesUdfs(data) {
+		return base + "-isolate"
+	}
+	return base
+}
+
+// parseIDSet turns "a, b,,c" into {a, b, c}. Blank entries are dropped, so an empty setting yields an empty set.
+func parseIDSet(list string) map[string]struct{} {
+	set := make(map[string]struct{})
+	for _, id := range strings.Split(list, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			set[id] = struct{}{}
+		}
+	}
+	return set
 }
 
 func (o *Operator) Start() {
@@ -268,13 +303,14 @@ func (o *Operator) reconcile() {
 			ConfigHash:         wsData.ConfigHash,
 			OperatorConfigHash: operatorConfigHash,
 		}
+		desiredDeployments[workspaceID].OperatorConfigHash = o.desiredOperatorConfigHash(desiredDeployments[workspaceID], operatorConfigHash)
 	}
 
 	// Add free deployments (sharded by workspaceId)
 	if len(freeWorkspaces) > 0 {
 		shardedFree := o.buildFreeShardedDeployments(freeWorkspaces)
 		for shardID, data := range shardedFree {
-			data.OperatorConfigHash = operatorConfigHash
+			data.OperatorConfigHash = o.desiredOperatorConfigHash(data, operatorConfigHash)
 			desiredDeployments[shardID] = data
 		}
 	}
@@ -1592,6 +1628,12 @@ func (o *Operator) buildDeploymentFromData(data *DeploymentData) *appsv1.Deploym
 			Name:  "PB_UDF_TIMEOUT_MS",
 			Value: fmt.Sprint(o.config.PBUdfTimeoutMs),
 		},
+	}
+
+	// Only a listed deployment gets the variable. Adding it (even as "false") to every deployment would change every
+	// pod spec and restart all function servers at once when this operator starts.
+	if o.isolatesUdfs(data) {
+		envVars = append(envVars, corev1.EnvVar{Name: "FUNCTIONS_ISOLATE_UDFS", Value: "true"})
 	}
 
 	// Build containers list
