@@ -6,6 +6,7 @@ import {
   supportsWarehouseReader,
   warehouseReaderSupportDescription,
 } from "@jitsu/warehouse-query/src/schema";
+import { isBlockedAddressError } from "@jitsu/core-functions-lib";
 import { ApiError } from "../shared/errors";
 import { warehouseErrorMessage } from "./warehouse-errors";
 import { previewModelRows } from "@jitsu/warehouse-query/src/reader";
@@ -96,8 +97,14 @@ export async function validateModelForSave(prisma: PrismaClient, workspaceId: st
 function safeReader(config: Record<string, any>) {
   try {
     return createWarehouseReader(config);
-  } catch {
-    throw new ApiError("Warehouse connection settings are invalid or unsupported", { status: 400 });
+  } catch (e) {
+    // Only the address refusal keeps its own text: other constructor errors may quote connection settings
+    throw new ApiError(
+      isBlockedAddressError(e)
+        ? "Warehouse host is not a public address"
+        : "Warehouse connection settings are invalid or unsupported",
+      { status: 400 }
+    );
   }
 }
 

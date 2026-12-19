@@ -169,13 +169,31 @@ describe("PUT /api/<workspace>/config/destination/<id> with a value that fails v
     const { workspace, bearer } = await editor();
     const { id, stored } = await seedProvisioned(workspace.id);
     const before = await stored();
-    for (const patch of [{ name: "renamed" }, { port: "x" }]) {
+    const res = await put(bearer, workspace.id, id, { name: "renamed" });
+    expect(res.statusCode).toBe(400);
+    const sent = JSON.stringify(res.body);
+    for (const value of [SECRET, HOST, "provisioned-user", "workspace_db"]) expect(sent).not.toContain(value);
+    // what is wrong is named: the issue is the missing `type`, as the row has it outside its JSON
+    expect(res.body?.error?.issues?.map((i: any) => i.path?.join("."))).toContain("type");
+    expect(await stored()).toEqual(before);
+  });
+
+  // JITSU-326: the local-address guard does not apply to a provisioned warehouse, because its host is Jitsu's. An editor
+  // who could repoint the row (supplying the `type` it lacks, so that it validates) would carry that trust to any host.
+  it("refuses to change the connection of a provisioned destination", async () => {
+    const { workspace, bearer } = await editor();
+    const { id, stored } = await seedProvisioned(workspace.id);
+    const before = await stored();
+    for (const patch of [
+      { port: "x" },
+      { type: "destination", hosts: ["10.0.0.1:8443"], username: "default", password: "" },
+      { type: "destination", provisioned: false },
+    ]) {
       const res = await put(bearer, workspace.id, id, patch);
-      expect(res.statusCode).toBe(400);
+      expect(res.statusCode, JSON.stringify(patch)).toBe(400);
       const sent = JSON.stringify(res.body);
+      expect(sent).toContain("provisioned destination");
       for (const value of [SECRET, HOST, "provisioned-user", "workspace_db"]) expect(sent).not.toContain(value);
-      // what is wrong is named: the issue is the missing `type`, as the row has it outside its JSON
-      expect(res.body?.error?.issues?.map((i: any) => i.path?.join("."))).toContain("type");
     }
     expect(await stored()).toEqual(before);
   });

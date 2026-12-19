@@ -305,6 +305,15 @@ describe("Reverse ETL lifecycle", () => {
     ).rejects.toThrow(/byte limit/);
     expect(f.writer.upsert).not.toHaveBeenCalled();
   });
+  it("names a warehouse address refused by the local-address guard, whatever the driver says", async () => {
+    const f = fixture();
+    // as the guarded socket or a fetch-based client raises it: a code, on the error or on its cause
+    const refusal = Object.assign(new Error("blocked address"), { code: "EBLOCKED" });
+    vi.mocked(f.writer.init).mockRejectedValue(new Error("fetch failed for 10.0.0.1 with secret", { cause: refusal }));
+    await expect(f.run()).rejects.toThrow(/^Warehouse host is not a public address$/);
+    vi.mocked(f.writer.init).mockRejectedValue(refusal);
+    await expect(f.run()).rejects.toThrow(/^Warehouse host is not a public address$/);
+  });
   it("failed init remains prepared and does not open the source", async () => {
     const f = fixture();
     vi.mocked(f.writer.init).mockRejectedValue(new Error("private API body"));

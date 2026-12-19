@@ -104,7 +104,7 @@ func TestReversePodContract(t *testing.T) {
 			optionalKeys[env.Name] = true
 		}
 	}
-	if len(optionalKeys) != 8 || !optionalKeys["RETL_OBJECT_PREFIX"] || !optionalKeys["AWS_SECRET_ACCESS_KEY"] || !optionalKeys["GOOGLE_ADS_DEVELOPER_TOKEN"] || !optionalKeys["MICROSOFT_ADS_DEVELOPER_TOKEN"] {
+	if len(optionalKeys) != 11 || !optionalKeys["WAREHOUSE_LOCAL_WHITELIST"] || !optionalKeys["FETCH_FORBID_LOCAL"] || !optionalKeys["FETCH_LOCAL_WHITELIST"] || !optionalKeys["RETL_OBJECT_PREFIX"] || !optionalKeys["AWS_SECRET_ACCESS_KEY"] || !optionalKeys["GOOGLE_ADS_DEVELOPER_TOKEN"] || !optionalKeys["MICROSOFT_ADS_DEVELOPER_TOKEN"] {
 		t.Fatal("optional runtime settings are missing")
 	}
 	if len(runtimeKeys) != 5 || !runtimeKeys["RETL_DATABASE_URL"] || !runtimeKeys["RETL_CONSOLE_URL"] || !runtimeKeys["RETL_CONSOLE_TOKEN"] || !runtimeKeys["RETL_OBJECT_STORE"] || !runtimeKeys["RETL_OBJECT_BUCKET"] {

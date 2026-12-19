@@ -132,6 +132,8 @@ const ServerEnvSchema = z.object({
   // Fetch Configuration (used by @jitsu/core-functions)
   FETCH_FORBID_LOCAL: z.string().optional().default("false"),
   FETCH_LOCAL_WHITELIST: z.string().optional(),
+  // Private hosts that only warehouse.query may reach while FETCH_FORBID_LOCAL is on (comma-separated)
+  WAREHOUSE_LOCAL_WHITELIST: z.string().optional(),
 
   // Nango Configuration (used by @jitsu/core-functions)
   NANGO_APP_HOST: z.string().optional(),

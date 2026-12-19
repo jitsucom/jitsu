@@ -7,6 +7,8 @@ import { boundedPreview, decodeRecord, numericDeleteValue } from "./reader";
 import type { WarehouseReader } from "./types";
 import { StreamDeadline } from "./stream-deadline";
 import { spoolJsonRows } from "./stream-spool";
+import { createGuardedHttpAgent } from "@jitsu/core-functions-lib";
+import { assertHostAllowed, warehouseHostGuard } from "./local-guard";
 const chCredentials = z.object({
   protocol: z.enum(["http", "https"]),
   hosts: z.array(z.string().min(1)).min(1),
@@ -112,6 +114,11 @@ export function createClickHouseReader(input: Record<string, any>): WarehouseRea
   // URL normalizes explicit :443/:80 to an empty port; those proxies must not
   // silently move to ClickHouse's native HTTP(S) defaults.
   if (!url.port && !/:\d+\/?$/.test(host.trim())) url.port = config.protocol === "https" ? "8443" : "8123";
+  const guard = warehouseHostGuard(input);
+  assertHostAllowed(url.hostname, guard);
+  // The client destroys the agent it is given when it is closed, so every client gets its own.
+  const guardedAgent = () =>
+    guard ? { http_agent: createGuardedHttpAgent(config.protocol === "https", guard, { maxSockets: 2 }) } : {};
   const clientOptions = {
     url: url.toString(),
     username: config.username,
@@ -132,7 +139,7 @@ export function createClickHouseReader(input: Record<string, any>): WarehouseRea
       date_time_output_format: "iso" as const,
     },
   } satisfies NonNullable<Parameters<typeof createClient>[0]>;
-  const client = createClient(clientOptions);
+  const client = createClient({ ...clientOptions, ...guardedAgent() });
   const streams = new Map<ReturnType<typeof createClient>, StreamDeadline>();
   async function columns(query: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
@@ -200,6 +207,7 @@ export function createClickHouseReader(input: Record<string, any>): WarehouseRea
       const deadline = new StreamDeadline(signal);
       const streaming = createClient({
         ...clientOptions,
+        ...guardedAgent(),
         request_timeout: 0,
         clickhouse_settings: { ...clientOptions.clickhouse_settings, max_execution_time: 7200 },
       });

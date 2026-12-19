@@ -87,6 +87,9 @@ describe("IPv6 whitelist entries", () => {
     expect(normalizeHostname("[::1]")).toBe("::1");
     expect(normalizeHostname(" [FD00::A] ")).toBe("fd00::a");
     expect(normalizeHostname("LocalHost")).toBe("localhost");
+    expect(normalizeHostname("[fd00:0:0:0:0:0:0:20]")).toBe("fd00::20");
+    expect(normalizeHostname("0:0:0:0:0:FFFF:127.0.0.1")).toBe("::ffff:7f00:1");
+    expect(normalizeHostname("fe80::1%eth0")).toBe("fe80::1%eth0");
   });
 
   for (const entry of ["[::1]", "::1"]) {

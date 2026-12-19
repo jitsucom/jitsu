@@ -452,6 +452,10 @@ const ServerEnvSchema = ClientEnvSchema.extend({
   // Comma-separated hostnames that may stay on a local address when the console calls such a URL (the OTLP logs
   // "send test" request). The same variable the rotor and Bulker guards read.
   FETCH_LOCAL_WHITELIST: z.string().optional(),
+
+  // Comma-separated hostnames that only warehouse connections (SQL editor, Reverse ETL models) may reach on a local
+  // address, on top of FETCH_LOCAL_WHITELIST. Has an effect only while FETCH_FORBID_LOCAL is on.
+  WAREHOUSE_LOCAL_WHITELIST: z.string().optional(),
 });
 
 export type ServerEnv = z.infer<typeof ServerEnvSchema>;
