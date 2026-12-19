@@ -1,3 +1,4 @@
+import { requireFound } from "../../../lib/shared/errors";
 import { getServerLog } from "../../../lib/server/log";
 
 import { z } from "zod";
@@ -11,7 +12,6 @@ import { DomainCheckResponse } from "../../../lib/shared/domain-check-response";
 import { createRoute, verifyAccess, verifyAccessWithRole } from "../../../lib/api";
 import { assertCustomDomainsEntitlement, domainsOf } from "../../../lib/server/plan-gate";
 import { db } from "../../../lib/server/db";
-import { requireDefined } from "juava";
 import { normalizeName, verificationInfo } from "../../../lib/server/domain-verification";
 
 const log = getServerLog("custom-domains");
@@ -40,7 +40,7 @@ export default createRoute()
       const verification = checkDomain(name) ? await verificationInfo(db.prisma(), workspaceId, name) : undefined;
       return verification ? { ...response, verification } : response;
     };
-    const workspace = requireDefined(
+    const workspace = requireFound(
       await db.prisma().workspace.findFirst({ where: { id: workspaceId } }),
       `Workspace ${workspaceId} not found`
     );

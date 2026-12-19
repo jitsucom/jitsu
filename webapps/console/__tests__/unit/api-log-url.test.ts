@@ -172,9 +172,10 @@ it.each(bodyCases)("does not write the body of a failed request to the log: %s",
 });
 
 // A body that is not JSON used to be answered through the generic branch of the error handler: HTTP 500 with `error`, `details` and
-// `stackArray`. The answer keeps that shape, with the parser's message replaced by one that does not quote the body, and it does not
-// repeat the body (the log and an intermediary that records the answer are both places the body should not go).
-it("answers a typed body that is not JSON with the same envelope as before, without the body in it", async () => {
+// `stackArray`. JITSU-321 answers it as what it is, the caller's mistake: a 400 with a fixed message that names the route and not the
+// body, and no stack. What this test protects did not change: the answer, the log and an intermediary that records the answer must
+// not repeat the body.
+it("answers a typed body that is not JSON with a 400 that names the route and does not repeat the body", async () => {
   const handler = createRoute()
     .POST({ auth: false, allowDuringMaintenance: true, body: z.object({ a: z.string() }) })
     .handler(async () => ({ ok: true }))
@@ -191,8 +192,9 @@ it("answers a typed body that is not JSON with the same envelope as before, with
     } as any,
     res
   );
-  expect(res.statusCode).toBe(500);
-  expect(Object.keys(res.body).sort()).toEqual(["details", "error", "stackArray"]);
-  expect(res.body.error).toContain("/api/probe");
+  expect(res.statusCode).toBe(400);
+  expect(res.body.message).toBe("Body POST /api/probe is not valid JSON");
+  expect(Object.keys(res.body)).not.toContain("details");
+  expect(Object.keys(res.body)).not.toContain("stackArray");
   expect(JSON.stringify(res.body)).not.toContain(BODY_SECRET.slice(0, 6));
 });

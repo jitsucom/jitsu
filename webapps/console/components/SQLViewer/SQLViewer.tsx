@@ -15,6 +15,7 @@ import styles from "./SQLViewer.module.css";
 import { CodeEditor } from "../CodeEditor/CodeEditor";
 import ClickhouseIcon from "../../lib/schema/icons/clickhouse";
 import { displayColumnType } from "../../lib/warehouse-column-type";
+import { queryErrorText } from "./error-text";
 
 const { Sider, Content } = Layout;
 
@@ -327,7 +328,7 @@ const SQLViewer: React.FC<SQLViewerProps> = ({ destinationId }) => {
           )
         ) : (
           <div className={"w-full mt-2"}>
-            <Alert message={error.response?.error || `${error}`} type="error" showIcon />
+            <Alert message={queryErrorText(error)} type="error" showIcon />
           </div>
         )}
       </Content>

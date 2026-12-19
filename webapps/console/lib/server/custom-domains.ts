@@ -99,7 +99,7 @@ export async function writeClaimingDomains<T>(
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('domain-claim', 0))`;
     for (const domain of domains) {
       if (!(await isDomainAvailable(domain, workspace, tx)).available) {
-        throw new ApiError(`Domain ${domain} is already in use by other workspace`);
+        throw new ApiError(`Domain ${domain} is already in use by other workspace`, { status: 409 });
       }
     }
     const written = await write(tx);

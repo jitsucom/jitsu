@@ -36,6 +36,12 @@ export default defineConfig({
             JWT_SECRET: "test-jwt-secret",
             NEXTAUTH_SECRET: "test-nextauth-secret",
             CLICKHOUSE_URL: "http://localhost:8123",
+            // A deployment can be pinned read-only or be in a maintenance window, and then the shared API handler answers a
+            // write with a 503 before the route runs. The unit tests are about the routes, so what the shell of whoever runs
+            // them has set for these must not reach them (a test that is about the gate itself sets its own).
+            JITSU_CONSOLE_READ_ONLY: "false",
+            MAINTENANCE: "",
+            MAINTENANCE_CONFIG_FILE: "",
           },
         },
       },

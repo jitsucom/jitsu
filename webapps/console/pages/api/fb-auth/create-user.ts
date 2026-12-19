@@ -1,6 +1,6 @@
 import { withAuthRateLimit } from "../../../lib/server/rate-limit/auth";
 import { Api, inferUrl, nextJsApiHandler } from "../../../lib/api";
-import { requireDefined } from "juava";
+import { ApiError } from "../../../lib/shared/errors";
 import { getFirebaseUser, linkFirebaseUser } from "../../../lib/server/firebase-server";
 import { getOrCreateUser } from "../../../lib/nextauth.config";
 import { shouldRejectPersonalEmailSignup } from "../../../lib/server/signup-restrictions";
@@ -13,7 +13,10 @@ export const api: Api = {
     auth: false,
     types: { result: CreateUserResult },
     handle: async ({ req }): Promise<CreateUserResult> => {
-      const user = requireDefined(await getFirebaseUser(req), `Not authorized`);
+      const user = await getFirebaseUser(req);
+      if (!user) {
+        throw new ApiError("Not authorized", { status: 401 });
+      }
       if (user.internalId) {
         throw new Error(
           `Firebase user already has internalId (${user.internalId}), this endpoint should not be called`

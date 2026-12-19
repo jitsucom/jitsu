@@ -9,6 +9,7 @@ import { ReverseDeliveryStats } from "@jitsu/protocols/reverse-etl-stats";
 import { ApiError } from "../shared/errors";
 import { assertModelsEnabled } from "./reverse-etl-models";
 import { validateSyncSchedule } from "./sync";
+import { validationApiError } from "./validation-error";
 
 type ReadDb = Prisma.TransactionClient;
 const missing = () => new ApiError("Reverse sync not found in this workspace", { status: 404 });
@@ -127,7 +128,9 @@ async function references(db: ReadDb, workspaceId: string, input: ReverseSyncInp
   try {
     provider.validateSettings(input.data, definition, destination.config as Record<string, unknown>);
   } catch (error) {
-    if (error instanceof z.ZodError) throw error;
+    // The provider checks `streamOptions`, a free-form record until now. A field it rejects is the caller's mistake: 400
+    // naming the field (an unexpected 500 is generic in production, and the issues would be lost).
+    if (error instanceof z.ZodError) throw validationApiError("stream settings", error);
     throw conflict(error instanceof Error ? error.message : "Invalid destination settings");
   }
   const errors = streamRequirementErrors(stream, { ...input.data, destination: { protocol } });

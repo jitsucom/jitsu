@@ -17,6 +17,18 @@ export class ApiError extends Error {
 }
 
 /**
+ * `requireDefined` for a lookup that may come back empty because the caller asked for something that is not there:
+ * a workspace, a destination, an export. That is a 404 with the message the caller reads, not an unexpected failure,
+ * which a production response would otherwise reduce to a generic 500.
+ */
+export function requireFound<T>(value: T | undefined | null, message: string): T {
+  if (value === undefined || value === null) {
+    throw new ApiError(message, { status: 404 });
+  }
+  return value;
+}
+
+/**
  * Code of the 401 that tells the browser its Firebase session was revoked (a sign-out on another device, a disabled account):
  * it should sign out locally and show the sign-in page, not an error screen.
  */
