@@ -66,6 +66,13 @@ type Config struct {
 	PBWarehouseTimeoutMs int `mapstructure:"PB_WAREHOUSE_TIMEOUT_MS" default:"5000"`
 	PBUdfTimeoutMs       int `mapstructure:"PB_UDF_TIMEOUT_MS" default:"300000"`
 
+	// Private hosts that warehouse.query may reach from functions-server pods, comma-separated (passed as
+	// WAREHOUSE_LOCAL_WHITELIST). The pods run with FETCH_FORBID_LOCAL, which holds customer-chosen warehouse hosts to
+	// public addresses; this approves a private warehouse without opening it to the fetch of user functions.
+	// The list applies to every functions-server pod: any workspace whose own ClickHouse destination points at a listed
+	// host can query it, so list only hosts that authenticate their clients.
+	WarehouseLocalWhitelist string `mapstructure:"WAREHOUSE_LOCAL_WHITELIST"`
+
 	// Minimum number of replicas
 	MinReplicas        int32 `mapstructure:"MIN_REPLICAS" default:"2"`
 	MinReplicasPremium int32 `mapstructure:"MIN_REPLICAS_PREMIUM" default:"4"`
@@ -141,6 +148,12 @@ func (c *Config) CalculateOperatorConfigHash() string {
 	h.Write([]byte(fmt.Sprintf("%d", c.PBMongoDBTimeoutMs)))
 	h.Write([]byte(fmt.Sprintf("%d", c.PBWarehouseTimeoutMs)))
 	h.Write([]byte(fmt.Sprintf("%d", c.PBUdfTimeoutMs)))
+
+	// Written with a name and only when set: the fields above are joined without a boundary, so a value that begins
+	// with a digit could otherwise be read as the end of the number before it. An unset value leaves the hash as it was.
+	if c.WarehouseLocalWhitelist != "" {
+		h.Write([]byte("\x00WAREHOUSE_LOCAL_WHITELIST=" + c.WarehouseLocalWhitelist + "\x00"))
+	}
 
 	// HPA config
 	h.Write([]byte(fmt.Sprintf("%t", c.HPAEnabled)))

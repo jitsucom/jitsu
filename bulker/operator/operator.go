@@ -1597,6 +1597,10 @@ func (o *Operator) buildDeploymentFromData(data *DeploymentData) *appsv1.Deploym
 		},
 	}
 
+	if o.config.WarehouseLocalWhitelist != "" {
+		envVars = append(envVars, corev1.EnvVar{Name: "WAREHOUSE_LOCAL_WHITELIST", Value: o.config.WarehouseLocalWhitelist})
+	}
+
 	// Build containers list
 	containers := []corev1.Container{}
 
