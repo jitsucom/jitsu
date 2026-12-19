@@ -285,13 +285,15 @@ export class ConfigObjectsService {
           throw new ApiError(`${type} with id ${incoming.cloneId} does not exist`, { status: 404 });
         }
         const comparedWith = withSchemaDefaults(type, clonesOriginal.config);
+        // the masks the caller sent: the defaults check tells a restored object from a typed one by them
+        const submitted = object;
         object = unmaskSecretsFromOriginal(
           object,
           clonesOriginal.config as any,
           comparedWith,
           await serviceUnmaskOptions(type, clonesOriginal.config, object)
         );
-        object = await applyServiceSpecDefaults(type, object, comparedWith);
+        object = await applyServiceSpecDefaults(type, object, comparedWith, submitted);
       }
     }
     // JITSU-228: *before* inputFilter, not after. The stream filter calls

@@ -34,7 +34,7 @@ async function connectionCheck(submitted: any, stored: any) {
     stored,
     await serviceUnmaskOptions("service", stored, submitted)
   );
-  return applyServiceSpecDefaults("service", unmasked, stored);
+  return applyServiceSpecDefaults("service", unmasked, stored, submitted); // as the callers do: with the masks the caller sent
 }
 const save = (stored: any, credentials: any) =>
   getConfigObjectType("service").merge(structuredClone(stored) as any, { credentials } as any); // merge writes into the object it is given

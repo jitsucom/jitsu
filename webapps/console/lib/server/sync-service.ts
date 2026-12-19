@@ -452,13 +452,15 @@ export class SyncService {
       if (existing && containsMaskedSecrets(source)) {
         log.atInfo().log(`Unmasking secrets for service check: ${source.id}`);
         const comparedWith = withSchemaDefaults("service", existing.config);
+        // the masks the caller sent: the defaults check tells a restored object from a typed one by them
+        const submitted = source;
         source = unmaskSecretsFromOriginal(
           source,
           existing.config as any,
           comparedWith,
           await serviceUnmaskOptions("service", existing.config, source)
         );
-        source = await applyServiceSpecDefaults("service", source, comparedWith);
+        source = await applyServiceSpecDefaults("service", source, comparedWith, submitted);
       }
     } else {
       const serviceId = requireDefined(opts.serviceId, "either `config` or `serviceId` must be provided");

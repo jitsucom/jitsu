@@ -402,7 +402,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       // the second check is about the stored secrets that stay: a save that keeps none (the optional ones are empty, the
       // others are entered again) sends nothing to the address, whatever the defaults make of it
       return keptSecretPaths(withSchemaDefaults("service", before), patch, merged, secretPaths).length > 0
-        ? applyServiceSpecDefaults("service", merged, before)
+        ? applyServiceSpecDefaults("service", merged, before, patch)
         : withServiceSpecDefaults(merged);
     },
     inputFilter: async (obj: ServiceConfig) => {

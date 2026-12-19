@@ -123,9 +123,15 @@ async function secretPositionOptions(type: string, stored: any): Promise<UnmaskO
  * Only a service has a connector spec: any other type comes back as it is. `comparedWith` is the stored service: a
  * default must not point a connection target somewhere else than the stored one, because the stored secrets go with
  * it. A default is compared with the stored service's own defaults, so a field the stored service leaves to the spec is
- * the same on both sides.
+ * the same on both sides. `submitted` is the object as the caller sent it, masks included (`object` has them replaced): a
+ * secret object that came back as a mask is the stored one, whatever it holds, and one that was typed is not.
  */
-export async function applyServiceSpecDefaults<T>(type: string, object: T, comparedWith?: any): Promise<T> {
+export async function applyServiceSpecDefaults<T>(
+  type: string,
+  object: T,
+  comparedWith?: any,
+  submitted: any = object
+): Promise<T> {
   if (type !== "service") {
     return object;
   }
@@ -142,7 +148,7 @@ export async function applyServiceSpecDefaults<T>(type: string, object: T, compa
     const checkOptions = submittedKinds ? { ...options, submittedKinds } : options;
     assertTargetsUnchanged(withDefaults, storedWithDefaults, checkOptions);
     // a default that fills in a stored secret address is a new address the caller did not choose
-    assertNoSecretTargetsAdded(object, withDefaults, storedWithDefaults, comparedWith, checkOptions);
+    assertNoSecretTargetsAdded(object, withDefaults, storedWithDefaults, comparedWith, submitted, checkOptions);
   }
   return withDefaults as T;
 }

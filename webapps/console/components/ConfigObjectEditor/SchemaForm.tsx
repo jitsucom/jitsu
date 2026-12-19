@@ -83,8 +83,11 @@ export const SchemaForm: React.FC<{
   );
 
   // Validate all object fields
+  // an object a saved row does not have is not validated: Ajv checks the fields of an object that exists, and a field the form
+  // does not show a default for would be reported missing (typing it creates the object, and the row is no longer the stored one)
+  const absentInMaskedRow = inMaskedRow === true && (obj === undefined || obj === null);
   const errors = useMemo(() => {
-    return skipRender
+    return skipRender || absentInMaskedRow
       ? {}
       : Object.entries(properties).reduce((acc: any, [n, f]) => {
           const value = shownValueFor(obj, n, f, path, inMaskedRow);
@@ -94,7 +97,7 @@ export const SchemaForm: React.FC<{
           }
           return acc;
         }, {});
-  }, [obj, path, properties, skipRender, validateSingle, inMaskedRow]);
+  }, [obj, path, properties, skipRender, validateSingle, inMaskedRow, absentInMaskedRow]);
 
   if (skipRender) {
     return null;
