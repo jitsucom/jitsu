@@ -10,7 +10,8 @@ an older project can pull in Jest 30 alongside Jest 29 types. Run
 `npm install -D jest@29` in the extension to keep the old matcher behavior,
 or migrate the project to Jest 30.
 
-New extensions use Jest 30. To migrate an existing npm project, replace
+New extensions run the project's Jest 30 directly with `npm test`, even
+when `--jitsu-version` pins an older CLI. To migrate an existing npm project, replace
 removed aliases such as `toThrowError` and `toBeCalled` with `toThrow` and
 `toHaveBeenCalled`. Update `jest`, `@types/jest`, `ts-jest` and `typescript`
 together and copy the `overrides` from a fresh `jitsu-cli init` project into

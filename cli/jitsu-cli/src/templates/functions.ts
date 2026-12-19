@@ -17,7 +17,8 @@ export const packageJsonTemplate = ({ packageName, license = "MIT", jitsuVersion
   scripts: {
     clean: "rm -rf ./dist",
     build: `${jitsuCliPackageName} build`,
-    test: `${jitsuCliPackageName} test`,
+    // A pinned older CLI can run a different Jest major than the project's types.
+    test: "jest --preset ts-jest --passWithNoTests",
     deploy: `${jitsuCliPackageName} deploy`,
   },
   devDependencies: {
