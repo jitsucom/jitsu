@@ -4,7 +4,7 @@ kind: Deployment
 metadata:
   name: console
   labels:
-    {{- include "jitsu-dev.labels" . | nindent 4 }}
+    {{- include "jitsu.labels" . | nindent 4 }}
     app.kubernetes.io/name: console
 spec:
   replicas: {{ .Values.scaling.console.replicas }}
@@ -20,7 +20,7 @@ spec:
         app.kubernetes.io/name: console
         app.kubernetes.io/instance: {{ .Release.Name }}
       annotations:
-        jitsu.com/rotor-key-checksum: {{ include "jitsu-dev.rotorKeyChecksum" . | quote }}
+        jitsu.com/rotor-key-checksum: {{ include "jitsu.rotorKeyChecksum" . | quote }}
     spec:
       containers:
         - name: console
@@ -56,7 +56,7 @@ spec:
                 sleep 5
               done
               # Create the events-log ClickHouse tables (powers Live Events).
-              # Nothing else runs this in the dev chart — in prod the
+              # Nothing else runs this in dev mode — in prod the
               # admin/events-log-init route does. Best-effort: retry a few times
               # for a not-yet-ready ClickHouse, then continue so a disabled or
               # broken ClickHouse can't wedge console startup.
@@ -98,7 +98,7 @@ spec:
             {{- if not (hasKey (.Values.env.common | default dict) "AUTH_TRUST_X_REAL_IP") }}
             {{- $_ := set $consoleExtra "AUTH_TRUST_X_REAL_IP" "false" }}
             {{- end }}
-            {{- include "jitsu-dev.env" (dict "ctx" . "service" "console" "extra" $consoleExtra) | nindent 12 }}
+            {{- include "jitsu.env" (dict "ctx" . "service" "console" "extra" $consoleExtra) | nindent 12 }}
           volumeMounts:
             - name: project
               mountPath: /project
@@ -133,7 +133,7 @@ spec:
       volumes:
         - name: project
           hostPath:
-            path: {{ include "jitsu-dev.projectRoot" . }}
+            path: {{ include "jitsu.projectRoot" . }}
             type: Directory
         - name: node-cache
           persistentVolumeClaim:
@@ -154,7 +154,7 @@ kind: Service
 metadata:
   name: console
   labels:
-    {{- include "jitsu-dev.labels" . | nindent 4 }}
+    {{- include "jitsu.labels" . | nindent 4 }}
     app.kubernetes.io/name: console
 spec:
   type: LoadBalancer

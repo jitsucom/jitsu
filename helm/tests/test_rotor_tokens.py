@@ -94,7 +94,7 @@ class RotorTokenWiringTest(unittest.TestCase):
     # offline and the checksum itself cannot be compared here: this reads the helper, and the render below shows it still renders.
     def test_the_rotor_tokens_checksum_covers_the_hashed_list_too(self):
         helpers = (CHART / "templates" / "_helpers.tpl").read_text()
-        start = helpers.index('define "jitsu-dev.rotorTokensChecksum"')
+        start = helpers.index('define "jitsu.rotorTokensChecksum"')
         block = helpers[start : helpers.index("{{- end -}}", start)]
         self.assertIn("ROTOR_RAW_AUTH_TOKENS", block)
         self.assertIn("ROTOR_AUTH_TOKENS", block.replace("ROTOR_RAW_AUTH_TOKENS", ""))
