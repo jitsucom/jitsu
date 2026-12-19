@@ -57,7 +57,9 @@ const (
 	FunctionsClassPremium   = "premium"   // Premium tier with dedicated resources
 
 	// HPA suffix
-	hpaSuffix = "-fs-hpa"
+	hpaSuffix                   = "-fs-hpa"
+	annotationHPAMaxOverride    = "jitsu.com/hpa-max-replicas-override"
+	annotationHPAMaxBeforeFloor = "jitsu.com/hpa-max-replicas-before-floor"
 	// PDB suffix
 	pdbSuffix = "-fs-pdb"
 )
@@ -65,7 +67,7 @@ const (
 type Operator struct {
 	appbase.Service
 	config    *Config
-	clientset *kubernetes.Clientset
+	clientset kubernetes.Interface
 
 	connectionsRepo appbase.Repository[ConnectionsData]
 	functionsRepo   appbase.Repository[FunctionsData]
@@ -315,6 +317,12 @@ func (o *Operator) reconcile() {
 					continue
 				}
 			}
+		}
+	}
+
+	if o.config.HPAEnabled {
+		if err := o.reconcileHPALimits(ctx, desiredDeployments, existingDeployments); err != nil {
+			logging.Errorf("Failed to reconcile HPA maximum overrides: %v", err)
 		}
 	}
 
@@ -1453,12 +1461,7 @@ func (o *Operator) buildDeploymentFromData(data *DeploymentData) *appsv1.Deploym
 		}
 	}
 
-	replicas := o.config.MinReplicas
-	if data.FunctionsClass == FunctionsClassPremium {
-		replicas = o.config.MinReplicasPremium
-	} else if data.FunctionsClass == FunctionsClassFree {
-		replicas = o.config.MinReplicasFree
-	}
+	replicas := o.config.minReplicasForClass(data.FunctionsClass)
 	volumes := make([]corev1.Volume, 0)
 	volumeMounts := make([]corev1.VolumeMount, 0)
 
@@ -1816,6 +1819,150 @@ func (o *Operator) buildDeploymentFromData(data *DeploymentData) *appsv1.Deploym
 	}
 }
 
+// HPA-only changes must take effect even when the pod template hash is unchanged.
+// The annotation lets a later operator restore the global maximum after removal.
+func (o *Operator) reconcileHPALimits(ctx context.Context, desired, existing map[string]*DeploymentData) error {
+	hpas, err := o.clientset.AutoscalingV2().HorizontalPodAutoscalers(o.config.KubernetesNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: labelApp + "=" + appName,
+	})
+	if err != nil {
+		return err
+	}
+	for i := range hpas.Items {
+		hpa := &hpas.Items[i]
+		id, ok := strings.CutSuffix(hpa.Name, hpaSuffix)
+		if !ok {
+			continue
+		}
+		overridden := hpa.Annotations[annotationHPAMaxOverride] != ""
+		savedMax := hpa.Annotations[annotationHPAMaxBeforeFloor]
+		_, configured := o.config.maxReplicasByDeployment[id]
+		floorChanged := false
+		data, live := desired[id], existing[id]
+		// A class update can fail before the Deployment changes. In that case
+		// keep using the serving HPA floor, just as we do during handoff.
+		servingOldClass := data == nil || (live != nil && live.FunctionsClass != data.FunctionsClass)
+		if !servingOldClass {
+			// Reconcile the class floor and its scale-up policy together, even if
+			// only the premium minimum changed and the pod template is current.
+			floor := o.config.minReplicasForClass(data.FunctionsClass)
+			floorChanged = hpa.Spec.MinReplicas == nil || *hpa.Spec.MinReplicas != floor
+			if floorChanged {
+				hpa.Spec.MinReplicas = &floor
+				if hpa.Spec.Behavior == nil {
+					hpa.Spec.Behavior = &autoscalingv2.HorizontalPodAutoscalerBehavior{}
+				}
+				hpa.Spec.Behavior.ScaleUp = o.config.hpaScaleUp(floor)
+			}
+		} else if live == nil {
+			// Leave orphaned HPAs alone. Still-serving deployments use the
+			// live floor for both changed and removed overrides during handoff.
+			continue
+		}
+		if !floorChanged && !overridden && !configured && savedMax == "" {
+			continue
+		}
+		previous := hpa.Spec.MaxReplicas
+		if configured || overridden {
+			o.config.setHPAMaxReplicas(id, hpa)
+		} else {
+			o.config.restoreHPAMax(hpa, savedMax)
+		}
+		if !floorChanged && hpa.Spec.MaxReplicas == previous && overridden == (hpa.Annotations[annotationHPAMaxOverride] != "") &&
+			savedMax == hpa.Annotations[annotationHPAMaxBeforeFloor] {
+			continue
+		}
+		if _, err := o.clientset.AutoscalingV2().HorizontalPodAutoscalers(o.config.KubernetesNamespace).Update(ctx, hpa, metav1.UpdateOptions{}); err != nil {
+			o.Errorf("Failed to update HPA bounds for %s: %v", id, err)
+		}
+	}
+	return nil
+}
+
+func (c *Config) minReplicasForClass(class string) int32 {
+	switch class {
+	case FunctionsClassPremium:
+		return c.MinReplicasPremium
+	case FunctionsClassFree:
+		return c.MinReplicasFree
+	default:
+		return c.MinReplicas
+	}
+}
+
+func (c *Config) hpaScaleUp(minimum int32) *autoscalingv2.HPAScalingRules {
+	policy := autoscalingv2.MaxChangePolicySelect
+	return &autoscalingv2.HPAScalingRules{
+		StabilizationWindowSeconds: &c.HPAScaleUpStabilizationSeconds,
+		SelectPolicy:               &policy,
+		Policies:                   []autoscalingv2.HPAScalingPolicy{{Type: autoscalingv2.PodsScalingPolicy, Value: 2 * minimum, PeriodSeconds: 15}},
+	}
+}
+
+func (c *Config) setHPAMaxReplicas(id string, hpa *autoscalingv2.HorizontalPodAutoscaler) {
+	limit, ok := c.maxReplicasByDeployment[id]
+	if ok && hpa.Spec.MinReplicas != nil && limit < *hpa.Spec.MinReplicas {
+		// A class can change after startup. Preserve the class's usual HPA policy
+		// when an override no longer satisfies its minimum.
+		ok = false
+	}
+	if !ok {
+		limit = c.HPAMaxReplicas
+	}
+	setHPABoundedMax(hpa, limit, !ok)
+	if ok {
+		if hpa.Annotations == nil {
+			hpa.Annotations = make(map[string]string)
+		}
+		hpa.Annotations[annotationHPAMaxOverride] = "true"
+	} else {
+		delete(hpa.Annotations, annotationHPAMaxOverride)
+	}
+}
+
+// A temporary increase belongs to the operator only while the live maximum
+// matches the value it wrote. A missing manual limit means follow global policy.
+type hpaMaxClamp struct {
+	Applied int32 `json:"applied"`
+	Manual  int32 `json:"manual,omitempty"`
+}
+
+func (c *Config) restoreHPAMax(hpa *autoscalingv2.HorizontalPodAutoscaler, saved string) {
+	limit := hpa.Spec.MaxReplicas
+	// Unmarked HPAs may have a manually tuned ceiling.
+	global := saved == "" && limit == c.HPAMaxReplicas
+	var clamp hpaMaxClamp
+	if saved != "" && json.Unmarshal([]byte(saved), &clamp) == nil && clamp.Applied == limit && clamp.Manual >= 0 {
+		global = clamp.Manual == 0
+		if global {
+			limit = c.HPAMaxReplicas
+		} else {
+			limit = clamp.Manual
+		}
+	}
+	setHPABoundedMax(hpa, limit, global)
+}
+
+// Kubernetes requires maxReplicas >= minReplicas. Persist the reason for a
+// temporary increase so a restart can restore the right policy.
+func setHPABoundedMax(hpa *autoscalingv2.HorizontalPodAutoscaler, limit int32, global bool) {
+	hpa.Spec.MaxReplicas = limit
+	if hpa.Spec.MinReplicas != nil && limit < *hpa.Spec.MinReplicas {
+		if hpa.Annotations == nil {
+			hpa.Annotations = make(map[string]string)
+		}
+		clamp := hpaMaxClamp{Applied: *hpa.Spec.MinReplicas}
+		if !global {
+			clamp.Manual = limit
+		}
+		encoded, _ := json.Marshal(clamp)
+		hpa.Annotations[annotationHPAMaxBeforeFloor] = string(encoded)
+		hpa.Spec.MaxReplicas = clamp.Applied
+	} else {
+		delete(hpa.Annotations, annotationHPAMaxBeforeFloor)
+	}
+}
+
 // createOrUpdateHPA creates or updates a HorizontalPodAutoscaler for a deployment
 func (o *Operator) createOrUpdateHPA(ctx context.Context, data *DeploymentData) error {
 	if !o.config.HPAEnabled {
@@ -1833,25 +1980,11 @@ func (o *Operator) createOrUpdateHPA(ctx context.Context, data *DeploymentData) 
 		labels[labelWorkspaceID] = data.DeploymentID
 	}
 
-	var minReplicas int32
-	switch data.FunctionsClass {
-	case FunctionsClassPremium:
-		minReplicas = o.config.MinReplicasPremium
-	case FunctionsClassFree:
-		minReplicas = o.config.MinReplicasFree
-	default:
-		minReplicas = o.config.MinReplicas
-	}
+	minReplicas := o.config.minReplicasForClass(data.FunctionsClass)
 	scaleDownStabilization := o.config.HPAScaleDownStabilizationSeconds
-	scaleUpStabilization := o.config.HPAScaleUpStabilizationSeconds
 
 	scaleDownPodValue := int32(1)
 	scaleDownPeriod := int32(60)
-
-	scaleUpPodValue := minReplicas * 2
-	scaleUpPeriod := int32(15)
-
-	selectPolicyMax := autoscalingv2.MaxChangePolicySelect
 
 	hpa := &autoscalingv2.HorizontalPodAutoscaler{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1869,7 +2002,6 @@ func (o *Operator) createOrUpdateHPA(ctx context.Context, data *DeploymentData) 
 				Name:       deploymentName,
 			},
 			MinReplicas: &minReplicas,
-			MaxReplicas: o.config.HPAMaxReplicas,
 			Behavior: &autoscalingv2.HorizontalPodAutoscalerBehavior{
 				ScaleDown: &autoscalingv2.HPAScalingRules{
 					StabilizationWindowSeconds: &scaleDownStabilization,
@@ -1881,17 +2013,7 @@ func (o *Operator) createOrUpdateHPA(ctx context.Context, data *DeploymentData) 
 						},
 					},
 				},
-				ScaleUp: &autoscalingv2.HPAScalingRules{
-					StabilizationWindowSeconds: &scaleUpStabilization,
-					SelectPolicy:               &selectPolicyMax,
-					Policies: []autoscalingv2.HPAScalingPolicy{
-						{
-							Type:          autoscalingv2.PodsScalingPolicy,
-							Value:         scaleUpPodValue,
-							PeriodSeconds: scaleUpPeriod,
-						},
-					},
-				},
+				ScaleUp: o.config.hpaScaleUp(minReplicas),
 			},
 			Metrics: []autoscalingv2.MetricSpec{
 				{
@@ -1908,6 +2030,7 @@ func (o *Operator) createOrUpdateHPA(ctx context.Context, data *DeploymentData) 
 		},
 	}
 
+	o.config.setHPAMaxReplicas(data.DeploymentID, hpa)
 	existing, err := o.clientset.AutoscalingV2().HorizontalPodAutoscalers(o.config.KubernetesNamespace).Get(ctx, hpaName, metav1.GetOptions{})
 	if err != nil {
 		if errors.IsNotFound(err) {
