@@ -549,7 +549,10 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
           .withCause(e)
           .log(
             `Request for ${req.method} ${loggableUrl(req.url)} failed, reference=${reference}${
-              isApiError(e) ? ` - ${JSON.stringify(loggableResponseObject(e.responseObject))}` : ""
+              // the path of a validation issue can hold a name the caller or the warehouse chose: written out like the other lines
+              isApiError(e)
+                ? ` - ${escapeControlCharacters(JSON.stringify(loggableResponseObject(e.responseObject)))}`
+                : ""
             }`
           );
         res.status(500).send(unexpectedErrorBody(reference));

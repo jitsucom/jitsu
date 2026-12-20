@@ -1,4 +1,4 @@
-import { requireFound } from "../../../../lib/shared/errors";
+import { ApiError, requireFound } from "../../../../lib/shared/errors";
 import { createRoute, verifyAccess } from "../../../../lib/api";
 import { z } from "zod";
 import { getServerLog } from "../../../../lib/server/log";
@@ -48,7 +48,7 @@ export default createRoute()
       });
       result = await resultSet.json();
     } catch (e) {
-      throw isBlockedAddressError(e) ? new Error("ClickHouse host is not a public address") : e;
+      throw isBlockedAddressError(e) ? new ApiError("ClickHouse host is not a public address", { status: 400 }) : e;
     } finally {
       await clickhouse.close().catch(() => {});
     }
