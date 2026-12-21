@@ -567,3 +567,29 @@ func TestPrivateRegistryPortIsKept(t *testing.T) {
 		t.Fatalf("Pod image %q lost the registry port", got)
 	}
 }
+
+// Review round 8: registry-qualified prefixes stay on their registry, and exact entries keep their path case, as in
+// the console.
+func TestRegistryPrefixesAndExactPathsMatchTheConsole(t *testing.T) {
+	for _, tc := range []struct {
+		entries, pkg string
+		allowed      bool
+	}{
+		{"localhost/", "docker.io/localhost/connector", false},
+		{"localhost/", "localhost/connector", true},
+		{"gcr.io/org/", "docker.io/gcr.io/org/x", false},
+		{"docker.io/airbyte/", "airbyte/source-postgres", true},
+		{"airbyte/", "docker.io/airbyte/source-postgres", true},
+		{"airbyte/Source-Postgres", "airbyte/source-postgres", false},
+		{"GCR.IO/org/repo", "gcr.io/org/repo", true},
+		{"gcr.io/Org/repo", "gcr.io/org/repo", false},
+	} {
+		cfg := &Config{SyncAllowedImagePrefixes: tc.entries}
+		if got, detail := cfg.connectorPolicyRefusal(tc.pkg, "1.0", nil, false); (got == "") != tc.allowed {
+			t.Errorf("allow %q, image %q: refusal %q (%s), want allowed=%v", tc.entries, tc.pkg, got, detail, tc.allowed)
+		}
+	}
+	if w := (&Config{SyncAllowedImagePrefixes: "airbyte/Source-Postgres,airbyte/"}).connectorPolicyWarnings(); len(w) != 1 {
+		t.Fatalf("an uppercase exact entry is not reported: %v", w)
+	}
+}

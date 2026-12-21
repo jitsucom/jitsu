@@ -213,7 +213,13 @@ func (c *Config) imageAllowed(named reference.Named) bool {
 			if prefix == "" {
 				continue
 			}
-			for _, form := range forms {
+			candidates := forms
+			if first, _, _ := strings.Cut(prefix, "/"); strings.ContainsAny(first, ".:") || first == "localhost" {
+				// A registry-qualified prefix grants that registry only: match the canonical name, never a Docker Hub
+				// short form ("localhost/" must not admit docker.io/localhost/x), as in the console.
+				candidates = []string{named.Name()}
+			}
+			for _, form := range candidates {
 				if strings.HasPrefix(form, prefix) {
 					return true
 				}
@@ -228,16 +234,21 @@ func (c *Config) imageAllowed(named reference.Named) bool {
 }
 
 // allowedRepository parses an allowlist entry that names one repository. An entry with a tag or digest is not a
-// repository and grants nothing, as in the console. An entry whose first segment is an uppercase single-label name
-// ("BuildRegistry/connector", "Alpine") is ignored, as in the console: lowercasing it would grant a public Docker Hub
-// repository the entry never named. Normalising must never widen a grant.
+// repository and grants nothing, as in the console. So is an entry with an uppercase repository path
+// ("airbyte/Source-Postgres") or an uppercase single-label first segment ("BuildRegistry/connector", "Alpine"):
+// lowercasing either would grant a repository the entry never named. Normalising must never widen a grant.
 func allowedRepository(entry string) (reference.Named, bool) {
 	entry = strings.TrimSpace(entry)
-	first, _, _ := strings.Cut(entry, "/")
+	first, rest, found := strings.Cut(entry, "/")
 	if _, ok := canonicalHost(first); !ok {
 		return nil, false
 	}
-	named, err := reference.ParseNormalizedNamed(strings.ToLower(entry))
+	// Lowercase only a registry host. The repository path is parsed as written, so "airbyte/Source-Postgres" is
+	// rejected (repository paths are lowercase) instead of becoming a grant for airbyte/source-postgres, as in the console.
+	if found && (strings.ContainsAny(first, ".:") || strings.EqualFold(first, "localhost")) {
+		entry = strings.ToLower(first) + "/" + rest
+	}
+	named, err := reference.ParseNormalizedNamed(entry)
 	if err != nil {
 		return nil, false
 	}
