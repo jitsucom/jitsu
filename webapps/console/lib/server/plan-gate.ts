@@ -17,12 +17,10 @@ export { hasIdentityStitching, IDENTITY_STITCHING_FUNCTION_ID };
 const PLAN_UNVERIFIED = "Could not verify your subscription plan. Please try again in a few minutes.";
 
 /**
- * Plan gates for custom domains and Identity Stitching (JITSU-228), enforced in
- * ConfigObjectsService so every writer goes through them — the REST routes, the
- * MCP server, the CLI and the public configuration API alike. A UI-only gate is
- * bypassed by any API token, which is the thing this ticket exists to stop.
+ * Enforce plan gates in the shared services so the REST routes, MCP server,
+ * CLI and public configuration API all follow the same rules.
  *
- * Two properties worth keeping if this is edited:
+ * For custom domains and Identity Stitching, keep these two properties:
  *
  * 1. The gates compare the *delta*, not the state. A workspace that already has
  *    a custom domain keeps it and can still edit the rest of its stream; only
@@ -56,6 +54,18 @@ async function fetchPlan(workspaceId: string, user: SessionUser, req?: NextApiRe
   } catch (e) {
     log.atError().withCause(e).log(`Can't verify the plan of workspace ${workspaceId} for a gated feature`);
     throw new ApiError(PLAN_UNVERIFIED, { status: 503 });
+  }
+}
+
+export async function assertSyncSetupAllowed(user: SessionUser, workspaceId: string, req?: NextApiRequest) {
+  if (!isEEAvailable()) {
+    return;
+  }
+  const billing = await fetchPlan(workspaceId, user, req);
+  if (billing.planId === "free") {
+    throw new ApiError("Upgrade to a paid plan to create sources or syncs, or to check source credentials.", {
+      status: 403,
+    });
   }
 }
 

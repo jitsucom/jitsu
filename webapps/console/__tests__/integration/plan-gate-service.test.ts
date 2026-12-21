@@ -4,6 +4,7 @@ import { http, HttpResponse } from "msw";
 import { server } from "./support/msw";
 import { deps, seedWorkspace } from "./support/harness";
 import { ConfigObjectsService } from "../../lib/server/config-objects-service";
+import { SyncService } from "../../lib/server/sync-service";
 import { IDENTITY_STITCHING_FUNCTION_ID } from "../../lib/shared/plan-features";
 
 // JITSU-228. The unit tests cover the resolvers and the gate helpers in
@@ -168,6 +169,86 @@ describe("custom domains gate, through ConfigObjectsService", () => {
     await expect(
       svc().create(user, workspace.id, "stream", { id: oid("s"), name: "site", domains: [dom()] })
     ).rejects.toMatchObject({ status: 403 });
+  });
+});
+
+describe("sync setup", () => {
+  const source = { name: "source", package: "airbyte/source-github", version: "1.0.0", credentials: {} };
+
+  it("blocks creating a source on Free even without a sync link and allows it on a paid plan", async () => {
+    const { user, workspace } = await seedWorkspace();
+    const id = oid("source");
+    onPlan("free");
+    await expect(svc().create(user, workspace.id, "service", { ...source, id })).rejects.toMatchObject({ status: 403 });
+    expect(await deps().prisma.configurationObject.findUnique({ where: { id } })).toBeNull();
+
+    onPlan("starter");
+    await expect(svc().create(user, workspace.id, "service", { ...source, id })).resolves.toMatchObject({ id });
+  });
+
+  async function seedSyncEndpoints() {
+    const { user, workspace } = await seedWorkspace();
+    const workspaceId = workspace.id;
+    const service = await deps().prisma.configurationObject.create({
+      data: { workspaceId, type: "service", config: source },
+    });
+    const dest = await deps().prisma.configurationObject.create({
+      data: { workspaceId, type: "destination", config: { name: "wh", destinationType: "clickhouse" } },
+    });
+    return { user, workspaceId, link: { type: "sync", fromId: service.id, toId: dest.id, data: { streams: {} } } };
+  }
+
+  it("refuses new syncs on Free even when the caller supplies an unknown ID", async () => {
+    const { user, workspaceId, link } = await seedSyncEndpoints();
+    onPlan("free");
+    await expect(svc().upsertLink(user, workspaceId, link)).rejects.toMatchObject({ status: 403 });
+    await expect(svc().upsertLink(user, workspaceId, { ...link, id: oid("missing") })).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(await deps().prisma.configurationObjectLink.count({ where: { workspaceId, type: "sync" } })).toBe(0);
+  });
+
+  it("allows paid creation and keeps existing syncs editable after a downgrade without calling billing", async () => {
+    const { user, workspaceId, link } = await seedSyncEndpoints();
+    onPlan("starter");
+    const { id, created } = await svc().upsertLink(user, workspaceId, link, { strict: true });
+    expect(created).toBe(true);
+    onPlan("free");
+    billingCalls = 0;
+    await expect(
+      svc().upsertLink(user, workspaceId, { ...link, id, data: { streams: {}, namespace: "edited" } })
+    ).resolves.toEqual({ id, created: false });
+    expect(billingCalls).toBe(0);
+  });
+
+  it("blocks checks for both unsaved and stored sources on Free before dispatching to syncctl", async () => {
+    const { user, workspaceId, link } = await seedSyncEndpoints();
+    const syncs = new SyncService(deps());
+    const storageKey = `${workspaceId}_unsaved`;
+    const opts = { config: source, storageKey };
+    let checks = 0;
+    server.use(
+      http.post("http://syncctl.test.local/check", () => {
+        checks++;
+        return HttpResponse.json({ ok: true });
+      })
+    );
+
+    onPlan("free");
+    await expect(syncs.triggerSourceCheck(user, workspaceId, opts)).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(syncs.triggerSourceCheck(user, workspaceId, { serviceId: link.fromId })).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(checks).toBe(0);
+
+    onPlan("starter");
+    await expect(syncs.triggerSourceCheck(user, workspaceId, opts)).resolves.toMatchObject({
+      pending: true,
+      storageKey,
+    });
+    expect(checks).toBe(1);
   });
 });
 

@@ -13,7 +13,7 @@ import { getCoreDestinationTypeNonStrict, MASKED_SECRET } from "../schema/destin
 import { hasAdminProfile, isPlatformAdmin, keyWorkspaceScope, verifyAccess, verifyAccessWithRole } from "../api";
 import { describeValidationIssues, prepareZodObjectForDeserialization, validationIssues } from "../zod";
 import { ApiError } from "../shared/errors";
-import { assertCustomDomainsAllowed, assertIdentityStitchingAllowed } from "./plan-gate";
+import { assertCustomDomainsAllowed, assertIdentityStitchingAllowed, assertSyncSetupAllowed } from "./plan-gate";
 import { configObjectAuditLog } from "./audit-log";
 import { productTelemetryEnabled, trackTelemetryEvent, withProductAnalytics } from "./telemetry";
 import { scheduleSync, validateSyncSchedule } from "./sync";
@@ -272,6 +272,9 @@ export class ConfigObjectsService {
     // into `generateId` to have one minted here.
     const incoming = { ...data, type, workspaceId, id: data?.id ?? (opts.generateId ? randomId() : undefined) };
     let object = parseObject(type, incoming);
+    if (type === "service") {
+      await assertSyncSetupAllowed(user, workspaceId, opts.req);
+    }
     if (incoming.cloneId) {
       log.atInfo().log(`Unmasking secrets for ${type} clone: ${incoming.id}`);
       if (containsMaskedSecrets(object)) {
@@ -641,6 +644,9 @@ export class ConfigObjectsService {
         opts.req
       );
     } else {
+      if (type === "sync") {
+        await assertSyncSetupAllowed(user, workspaceId, opts.req);
+      }
       createdOrUpdated = await this.mutateEventLink(workspaceId, toId, type, tx =>
         tx.configurationObjectLink.create({
           data: {

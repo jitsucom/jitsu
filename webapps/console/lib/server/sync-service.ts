@@ -15,6 +15,7 @@ import { withSchemaDefaults } from "../schema/config-objects";
 import { scheduleSync, ScheduleSyncResult, syncError } from "./sync";
 import { getServerEnv } from "./serverEnv";
 import { getServerLog } from "./log";
+import { assertSyncSetupAllowed } from "./plan-gate";
 
 dayjs.extend(utc);
 
@@ -395,9 +396,10 @@ export class SyncService {
   async triggerSourceCheck(
     user: SessionUser,
     workspaceId: string,
-    opts: { serviceId?: string; config?: any; storageKey?: string }
+    opts: { serviceId?: string; config?: any; storageKey?: string; req?: NextApiRequest }
   ): Promise<SyncOpResult> {
     await verifyAccess(user, workspaceId);
+    await assertSyncSetupAllowed(user, workspaceId, opts.req);
     const { url, authHeaders } = this.syncctl();
     let source: any;
     let storageKey: string;
