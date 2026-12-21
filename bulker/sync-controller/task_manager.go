@@ -298,11 +298,11 @@ func (t *TaskManager) listenTaskStatus() {
 					err = t.failReverseWorker(st)
 				}
 			case "spec":
-				if st.Status == StatusCreateFailed || st.Status == StatusFailed || st.Status == StatusInitTimeout {
+				if failureCacheable(st) {
 					err = db.InsertSpecError(t.dbpool, st.Package, st.PackageVersion, st.StartedAtTime(), st.Error)
 				}
 			case "discover":
-				if st.Status == StatusCreateFailed || st.Status == StatusFailed || st.Status == StatusInitTimeout {
+				if failureCacheable(st) {
 					err = db.UpsertRunningCatalogStatus(t.dbpool, st.Package, st.PackageVersion, st.StorageKey, st.StartedAtTime(), "FAILED", st.Error)
 				} else if st.Status == StatusCreated {
 					err = db.UpsertCatalogStatus(t.dbpool, st.Package, st.PackageVersion, st.StorageKey, st.StartedAtTime(), "RUNNING", "")
