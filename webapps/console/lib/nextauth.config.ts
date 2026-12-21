@@ -13,6 +13,8 @@ import { onUserCreated } from "./server/ee";
 import { ensureNextAuthUrl, getServerEnv } from "./server/serverEnv";
 import { authAuditLog } from "./server/audit-log";
 import { getPublicOrigin } from "./server/origin";
+import { isDisposableEmailSignupBlocked } from "./server/signup-restrictions";
+import { WORK_EMAIL_REQUIRED_MESSAGE } from "./shared/email-domains";
 
 const crypto = require("crypto");
 
@@ -167,6 +169,14 @@ export async function getOrCreateUser(opts: {
   if (!user) {
     if (serverEnv.DISABLE_SIGNUP) {
       throw new ApiError("Sign up is disabled", { responseObject: { code: "signup-disabled" } });
+    }
+    // Disposable domains are refused for every provider. Only reached for a new
+    // profile, so returning users are never affected.
+    if (isDisposableEmailSignupBlocked({ email })) {
+      throw new ApiError(WORK_EMAIL_REQUIRED_MESSAGE, {
+        status: 403,
+        responseObject: { code: "personal-email-rejected" },
+      });
     }
     //first user is admin
     const admin = !(await db.prisma().userProfile.count());
