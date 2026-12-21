@@ -193,6 +193,21 @@ describe("SyncService", () => {
     ]);
   });
 
+  it("resolves a CUID-shaped slug before an admin requests a spec", async () => {
+    const { user, workspace } = await seedWorkspace({ admin: true, member: false });
+    const slug = `c${workspace.id.slice(1, 24)}-`;
+    await deps().prisma.workspace.update({ where: { id: workspace.id }, data: { slug } });
+    let dispatched: string | null = null;
+    server.use(
+      http.get("http://syncctl.test.local/spec", ({ request }) => {
+        dispatched = new URL(request.url).searchParams.get("workspaceId");
+        return HttpResponse.json({ ok: true });
+      })
+    );
+    expect((await svc().getConnectorSpec(user, slug, { ...PKG, force: true })).pending).toBe(true);
+    expect(dispatched).toBe(workspace.id);
+  });
+
   it("scopes check results to the permanent workspace ID when a slug is reassigned", async () => {
     const { user, workspace } = await seedWorkspace();
     const next = await seedWorkspace();

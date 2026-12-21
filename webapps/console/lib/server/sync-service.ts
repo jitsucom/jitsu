@@ -8,7 +8,7 @@ import { hash as juavaHash, requireDefined, rpc } from "juava";
 import stableHash from "stable-hash";
 import { SessionUser } from "../schema";
 import { source_taskDbModel } from "../../prisma/schema";
-import { verifyAccess, verifyAccessAndGetWorkspaceId } from "../api";
+import { verifyAccess } from "../api";
 import { ApiError } from "../shared/errors";
 import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal } from "../schema/secrets";
 import { withSchemaDefaults } from "../schema/config-objects";
@@ -84,6 +84,18 @@ export class SyncService {
     );
     const syncAuthKey = serverEnv.SYNCCTL_AUTH_KEY ?? "";
     return { url, authHeaders: syncAuthKey ? { Authorization: `Bearer ${syncAuthKey}` } : {} };
+  }
+
+  private async preflightWorkspaceId(user: SessionUser, route: string): Promise<string> {
+    // Slugs can look like CUIDs. Resolve the stored ID before authorization
+    // and never forward a route string as a Kubernetes label.
+    const workspace = await this.prisma.workspace.findFirst({
+      where: { deleted: false, OR: [{ id: route }, { slug: route }] },
+      select: { id: true },
+    });
+    if (!workspace) throw new ApiError("Workspace access denied", { status: 403 });
+    await verifyAccess(user, workspace.id);
+    return workspace.id;
   }
 
   private async getSync(workspaceId: string, syncId: string) {
@@ -289,7 +301,7 @@ export class SyncService {
     workspaceId: string,
     opts: { package: string; version: string; force?: boolean }
   ): Promise<SyncOpResult> {
-    const authorizedWorkspaceId = await verifyAccessAndGetWorkspaceId(user, workspaceId);
+    const authorizedWorkspaceId = await this.preflightWorkspaceId(user, workspaceId);
     assertConnectorImageAllowed(opts);
     const { url, authHeaders } = this.syncctl();
     try {
@@ -339,7 +351,7 @@ export class SyncService {
     workspaceId: string,
     opts: { serviceId: string; refresh?: boolean; force?: boolean }
   ): Promise<SyncOpResult> {
-    const authorizedWorkspaceId = await verifyAccessAndGetWorkspaceId(user, workspaceId);
+    const authorizedWorkspaceId = await this.preflightWorkspaceId(user, workspaceId);
     const { url, authHeaders } = this.syncctl();
     try {
       const { service, storageKey } = await this.getServiceWithStorageKey(authorizedWorkspaceId, opts.serviceId);
@@ -408,7 +420,7 @@ export class SyncService {
     workspaceId: string,
     opts: { serviceId?: string; config?: any; storageKey?: string }
   ): Promise<SyncOpResult> {
-    const authorizedWorkspaceId = await verifyAccessAndGetWorkspaceId(user, workspaceId);
+    const authorizedWorkspaceId = await this.preflightWorkspaceId(user, workspaceId);
     const { url, authHeaders } = this.syncctl();
     let source: any;
     let storageKey: string;
@@ -473,7 +485,7 @@ export class SyncService {
 
   /** Backs `sources/check.ts` GET: SUCCESS → ok, row with error → error, no row yet → pending. */
   async getSourceCheckResult(user: SessionUser, workspaceId: string, storageKey: string): Promise<SyncOpResult> {
-    const authorizedWorkspaceId = await verifyAccessAndGetWorkspaceId(user, workspaceId);
+    const authorizedWorkspaceId = await this.preflightWorkspaceId(user, workspaceId);
     const key = sourceCheckKey(storageKey, workspaceId, authorizedWorkspaceId);
     if (!key) {
       return { ok: false, error: "storageKey doesn't belong to the current workspace" };
