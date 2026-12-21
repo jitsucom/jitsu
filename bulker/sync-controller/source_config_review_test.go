@@ -100,16 +100,16 @@ func TestStorageKeysAreCaseSensitiveLikeTheConnector(t *testing.T) {
 }
 
 // Review P2: a policy refusal must not be cached in source_spec.
-func TestSpecErrorCacheable(t *testing.T) {
+func TestFailureCacheable(t *testing.T) {
 	for refusal := range policyRefusals {
-		if specErrorCacheable(&TaskStatus{Status: StatusCreateFailed, Error: refusal}) {
+		if failureCacheable(&TaskStatus{Status: StatusCreateFailed, Error: refusal}) {
 			t.Errorf("policy refusal %q would be cached", refusal)
 		}
 	}
-	if !specErrorCacheable(&TaskStatus{Status: StatusFailed, Error: "image pull back-off"}) {
+	if !failureCacheable(&TaskStatus{Status: StatusFailed, Error: "image pull back-off"}) {
 		t.Error("an ordinary spec failure is no longer cached")
 	}
-	if specErrorCacheable(&TaskStatus{Status: StatusRunning}) {
+	if failureCacheable(&TaskStatus{Status: StatusRunning}) {
 		t.Error("a running spec is cached as an error")
 	}
 }
@@ -394,5 +394,67 @@ func TestHostQualifiedOfficialImageEntry(t *testing.T) {
 	}
 	if got, _ := cfg.connectorPolicyRefusal("airbyte/source-postgres", "1.0", nil, false); got == "" {
 		t.Error("docker.io/alpine allowed an unrelated image")
+	}
+}
+
+// Review round 6, as a class: every spelling of a registry host is one host to every policy and to the Pod.
+func TestEveryRegistryHostSpellingIsOneHost(t *testing.T) {
+	deny := &Config{SyncDeniedImages: "airbyte/source-file"}
+	prod := &Config{SyncAllowedImagePrefixes: "airbyte/,jitsucom/,gcr.io/linear-public-registry/linear-airbyte-source"}
+	for _, host := range []string{"docker.io", "index.docker.io", "registry-1.docker.io"} {
+		for _, port := range []string{"", ":443"} {
+			for _, h := range []string{host + port, strings.ToUpper(host + port)} {
+				named, err := parseConnectorReference(h+"/airbyte/source-file", "0.6.3")
+				if err != nil || connectorImage(named) != "airbyte/source-file:0.6.3" {
+					t.Errorf("%s: canonical %v (%v), want airbyte/source-file:0.6.3", h, named, err)
+					continue
+				}
+				if got, _ := deny.connectorPolicyRefusal(h+"/airbyte/source-file", "0.6.3", nil, false); got != deniedImageRefusal {
+					t.Errorf("%s: deny list missed it (%q)", h, got)
+				}
+				if got, d := prod.connectorPolicyRefusal(h+"/airbyte/source-postgres", "3.6.15", nil, false); got != "" {
+					t.Errorf("%s: prod allowlist refused source-postgres: %s", h, d)
+				}
+			}
+		}
+	}
+	for _, tc := range []struct{ pkg, image string }{
+		{"gcr.io:443/org/repo", "gcr.io/org/repo:1.0"},
+		{"GCR.IO:443/org/repo", "gcr.io/org/repo:1.0"},
+		{"localhost:443/team/conn", "localhost/team/conn:1.0"},
+		{"reg:443/team/conn", "reg:443/team/conn:1.0"}, // a single-label host keeps its port: "reg" alone would be Docker Hub
+		{"REG:443/team/conn", "reg:443/team/conn:1.0"},
+		{"localhost:5000/team/conn", "localhost:5000/team/conn:1.0"},
+	} {
+		named, err := parseConnectorReference(tc.pkg, "1.0")
+		if err != nil || connectorImage(named) != tc.image {
+			t.Errorf("%s: got %v (%v), want %q", tc.pkg, named, err, tc.image)
+			continue
+		}
+		if again := mustNamed(t, connectorImage(named)); again.String() != named.String() {
+			t.Errorf("%s: Pod image %q re-parses as %v", tc.pkg, connectorImage(named), again)
+		}
+	}
+	allow := []struct {
+		prefix, pkg string
+		allowed     bool
+	}{
+		{"registry-1.docker.io", "airbyte/source-postgres", true},
+		{"registry-1.docker.io/", "airbyte/source-postgres", true},
+		{"REGISTRY-1.DOCKER.IO:443/airbyte/", "airbyte/source-postgres", true},
+		{"docker.io:443/", "alpine", true},
+		{"gcr.io:443/org/", "gcr.io/org/repo", true},
+		{"gcr.io", "gcr.io/org/repo", true},
+		{"gcr.io", "gcr.ioevil.com/org/repo", false}, // a bare host grants that registry only
+		{"registry-1.docker.io", "gcr.io/org/repo", false},
+		{"reg:443/", "reg:443/team/conn", true},
+		{"BuildRegistry:443/", "buildregistry/conn", false},
+	}
+	for _, tc := range allow {
+		cfg := &Config{SyncAllowedImagePrefixes: tc.prefix}
+		got, detail := cfg.connectorPolicyRefusal(tc.pkg, "1.0", nil, false)
+		if (got == "") != tc.allowed {
+			t.Errorf("prefix %q, image %q: refusal %q (%s), want allowed=%v", tc.prefix, tc.pkg, got, detail, tc.allowed)
+		}
 	}
 }

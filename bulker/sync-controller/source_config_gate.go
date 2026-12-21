@@ -50,20 +50,20 @@ func parseConnectorReference(pkg, ver string) (reference.Named, error) {
 }
 
 // canonicalizeNamed normalises the registry host without moving the boundary between host and repository:
-//   - a host containing "." or ":", or "localhost", is lowercased (hostnames are case-insensitive, and it stays a host);
 //   - an uppercase single-label host ("AIRBYTE/x") is refused: as written the runtime reads it as a registry, but
 //     lowercased it would be a Docker Hub namespace;
+//   - any other host is lowercased (hostnames are case-insensitive);
+//   - the default HTTPS port ":443" is dropped when what remains is still unambiguously a host (contains "." or is
+//     "localhost"), so "gcr.io:443/x" and "gcr.io/x" are one repository while "reg:443/x" keeps its port;
 //   - Docker Hub's endpoints registry-1.docker.io and index.docker.io become docker.io.
 //
-// Tag and digest are kept. It is applied to images and to deny-list entries alike.
+// The result is re-parsed and must keep the intended host, so no normalisation can turn a registry into a path.
+// Tag and digest are kept. It is applied to images, deny-list entries and (through canonicalHost) allowlist prefixes.
 func canonicalizeNamed(named reference.Named) (reference.Named, error) {
 	domain := reference.Domain(named)
-	host := strings.ToLower(domain)
-	if host != domain && !strings.ContainsAny(host, ".:") && host != "localhost" {
+	host, ok := canonicalHost(domain)
+	if !ok {
 		return nil, fmt.Errorf("registry host %q is ambiguous: refused", domain)
-	}
-	if host == "registry-1.docker.io" || host == "index.docker.io" {
-		host = "docker.io"
 	}
 	if host == domain {
 		return named, nil
@@ -75,7 +75,33 @@ func canonicalizeNamed(named reference.Named) (reference.Named, error) {
 	if digested, ok := named.(reference.Digested); ok {
 		s += "@" + digested.Digest().String()
 	}
-	return reference.ParseNormalizedNamed(s)
+	canonical, err := reference.ParseNormalizedNamed(s)
+	if err != nil {
+		return nil, err
+	}
+	if reference.Domain(canonical) != host {
+		return nil, fmt.Errorf("registry host %q would change to %q: refused", domain, reference.Domain(canonical))
+	}
+	return canonical, nil
+}
+
+// dockerHubHosts are the endpoints that serve Docker Hub's registry; they all canonicalise to docker.io.
+var dockerHubHosts = map[string]bool{"docker.io": true, "index.docker.io": true, "registry-1.docker.io": true}
+
+// canonicalHost returns the canonical spelling of a registry host, and false for an uppercase single-label host,
+// which is ambiguous (see canonicalizeNamed).
+func canonicalHost(domain string) (string, bool) {
+	host := strings.ToLower(domain)
+	if host != domain && !strings.ContainsAny(host, ".:") && host != "localhost" {
+		return "", false
+	}
+	if trimmed, found := strings.CutSuffix(host, ":443"); found && (strings.Contains(trimmed, ".") || trimmed == "localhost") {
+		host = trimmed
+	}
+	if dockerHubHosts[host] {
+		host = "docker.io"
+	}
+	return host, true
 }
 
 // connectorImage is the image reference syncctl gives the Pod: the canonical reference in familiar form
@@ -120,25 +146,27 @@ func imageNameForms(named reference.Named) []string {
 	return forms
 }
 
-// normalizePolicyPrefix brings an allowlist prefix to the canonical spelling: lowercased (registry hosts are
-// case-insensitive and repository paths are lowercase by definition), with Docker Hub's other hosts folded into
-// docker.io. "GCR.IO/org/" therefore matches gcr.io/org/repo. An entry whose first segment is an uppercase
-// single-label host ("BuildRegistry/") is ignored: it named a registry that canonicalizeNamed now refuses, and
-// lowercasing it would instead grant the public Docker Hub namespace "buildregistry/". Normalising must never widen
-// what an entry allows.
+// normalizePolicyPrefix brings an allowlist prefix to the canonical spelling. Repository paths are lowercase by
+// definition, so the prefix is lowercased; a first segment that is a registry host (contains "." or ":", or is
+// "localhost") is canonicalised like an image host (port ":443" dropped, Docker Hub endpoints folded into docker.io),
+// with or without a trailing "/". "GCR.IO:443/org/" therefore matches gcr.io/org/repo and "registry-1.docker.io"
+// matches every Docker Hub image. An entry whose first segment is an uppercase single-label host ("BuildRegistry/")
+// is ignored: it named a registry that canonicalizeNamed now refuses, and lowercasing it would instead grant the public
+// Docker Hub namespace "buildregistry/". Normalising must never widen what an entry allows.
 func normalizePolicyPrefix(prefix string) string {
 	prefix = strings.TrimSpace(prefix)
-	first, _, _ := strings.Cut(prefix, "/")
-	if first != strings.ToLower(first) && !strings.ContainsAny(first, ".:") && !strings.EqualFold(first, "localhost") {
+	first, rest, hasRest := strings.Cut(prefix, "/")
+	host, ok := canonicalHost(first)
+	if !ok {
 		return ""
 	}
-	prefix = strings.ToLower(prefix)
-	for _, host := range []string{"registry-1.docker.io/", "index.docker.io/"} {
-		if strings.HasPrefix(prefix, host) {
-			return "docker.io/" + strings.TrimPrefix(prefix, host)
-		}
+	if !strings.ContainsAny(host, ".:") && host != "localhost" {
+		return strings.ToLower(prefix) // a Docker Hub namespace or path, not a host
 	}
-	return prefix
+	if !hasRest {
+		return host + "/" // a bare host grants that registry only, never "gcr.ioevil.com/..."
+	}
+	return host + "/" + strings.ToLower(rest)
 }
 
 // connectorPolicyRefusal applies every connector policy to one task or scheduled sync, in order: a valid canonical
@@ -281,10 +309,12 @@ func (c *PodCtx) sourceCredentials() json.RawMessage {
 	return nil
 }
 
-// specErrorCacheable reports whether a finished spec task's error belongs in the source_spec cache. Policy refusals
-// do not: the console serves cached spec errors without asking syncctl, so a stored refusal would outlive a rollback
-// of the policy. The console shows the refusal from the synchronous /spec response and writes no pending row for it.
-func specErrorCacheable(st *TaskStatus) bool {
+// failureCacheable reports whether a finished spec or discover task's failure belongs in its cache (source_spec,
+// source_catalog). Policy refusals do not: the console reads both caches before asking syncctl, so a stored refusal
+// would outlive a rollback of the policy. The console shows the refusal from the synchronous /spec or /discover
+// response and writes no pending or RUNNING row for it. Check results are not a cache the console reads first (every
+// POST /check reaches syncctl), so check refusals are still recorded in source_check.
+func failureCacheable(st *TaskStatus) bool {
 	failed := st.Status == StatusCreateFailed || st.Status == StatusFailed || st.Status == StatusInitTimeout
 	return failed && !policyRefusals[st.Error]
 }
