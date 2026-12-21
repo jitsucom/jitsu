@@ -1,3 +1,4 @@
+import { domainToASCII } from "url";
 import disposableDomains from "./disposable-email-domains.json";
 
 /**
@@ -12,6 +13,7 @@ import disposableDomains from "./disposable-email-domains.json";
 const domains: ReadonlySet<string> = new Set(disposableDomains as string[]);
 
 const MAX_DOMAIN_LENGTH = 253;
+const MAX_RAW_DOMAIN_LENGTH = 1024;
 
 /**
  * Whether the email's domain, or any parent domain of it, is a known
@@ -23,13 +25,16 @@ export function isDisposableEmail(email: string): boolean {
   if (at < 0) {
     return false;
   }
-  const domain = email
-    .slice(at + 1)
-    .trim()
-    .toLowerCase()
-    .replace(/\.$/, "");
+  const raw = email.slice(at + 1).trim();
+  // Bound untrusted input before any conversion: no real domain comes close.
+  if (raw.length > MAX_RAW_DOMAIN_LENGTH) {
+    return false;
+  }
+  // The list stores internationalized domains in Punycode, so compare the
+  // canonical ASCII form; fall back to the plain form if it does not convert.
+  const domain = (domainToASCII(raw) || raw).toLowerCase().replace(/\.$/, "");
   // DNS names are at most 253 characters. Anything longer is not a real
-  // address, and the bound keeps this check cheap on untrusted input.
+  // address, and the bound keeps the suffix loop cheap.
   if (domain.length > MAX_DOMAIN_LENGTH) {
     return false;
   }

@@ -57,6 +57,7 @@ export async function shouldRejectSignupEmail(user: {
   email: string;
   loginProvider?: string | null;
   externalId?: string | null;
+  internalId?: string | null;
 }): Promise<boolean> {
   if (!isSignupEmailBlocked(user)) {
     return false;
@@ -76,11 +77,15 @@ export async function shouldRejectSignupEmail(user: {
       return false;
     }
     // Truly new — delete the orphaned Firebase account so nothing lingers
-    // without a Jitsu profile and the user can retry with a work email.
-    try {
-      await firebase().auth().deleteUser(user.externalId);
-    } catch (e) {
-      log.atWarn().withCause(e).log(`Failed to delete rejected signup firebase user ${user.externalId}`);
+    // without a Jitsu profile and the user can retry with a work email. Never
+    // for a linked identity (internalId claim set, e.g. init-user after a
+    // database restore): that account belongs to a returning user.
+    if (!user.internalId) {
+      try {
+        await firebase().auth().deleteUser(user.externalId);
+      } catch (e) {
+        log.atWarn().withCause(e).log(`Failed to delete rejected signup firebase user ${user.externalId}`);
+      }
     }
   }
   const reason = isDisposableEmailSignupBlocked(user) ? "disposable-email" : "personal-email";

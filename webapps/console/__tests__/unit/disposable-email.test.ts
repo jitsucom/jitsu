@@ -35,6 +35,14 @@ describe("isDisposableEmail", () => {
   });
 });
 
+describe("isDisposableEmail with internationalized domains", () => {
+  it("matches the Unicode form of a domain listed in Punycode", () => {
+    expect(isDisposableEmail("a@xn--5nx.cc")).toBe(true);
+    expect(isDisposableEmail("a@\u7075.cc")).toBe(true);
+    expect(isDisposableEmail("a@mx.\u7075.cc")).toBe(true);
+  });
+});
+
 describe("isDisposableEmail on untrusted input", () => {
   it("returns quickly for a huge address and still matches a long valid one", () => {
     const huge = `x@${"a.".repeat(200_000)}mailinator.com`;

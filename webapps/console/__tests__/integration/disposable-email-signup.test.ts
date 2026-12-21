@@ -106,7 +106,7 @@ describe("disposable email domains at signup", () => {
     expect(fb.deleted).toEqual([]);
   });
 
-  it("lets a returning Firebase user whose profile is stored as firebase/<provider> relink", async () => {
+  it("does not refuse a returning Firebase user whose profile is stored as firebase/<provider>", async () => {
     setDisposableLimit(true);
     const email = `h${randomId(4)}@mailinator.com`;
     const externalId = `fb-${randomId(8)}`;
@@ -117,6 +117,33 @@ describe("disposable email domains at signup", () => {
     const result = await (createUser.POST as any).handle({ req: {} as any });
     expect(result).toEqual({ ok: true });
     expect(fb.deleted).toEqual([]);
+  });
+
+  it("refuses a linked Firebase identity without a profile, but never deletes its account", async () => {
+    setDisposableLimit(true);
+    const rejected = await shouldRejectSignupEmail({
+      email: `i${randomId(4)}@mailinator.com`,
+      loginProvider: "firebase/password",
+      externalId: `fb-${randomId(8)}`,
+      internalId: `restored-${randomId(8)}`,
+    });
+    expect(rejected).toBe(true);
+    expect(fb.deleted).toEqual([]);
+  });
+
+  it("the firebase exemption depends on the caller, not on the provider ID", async () => {
+    setDisposableLimit(true);
+    const email = `j${randomId(4)}@mailinator.com`;
+    await expect(
+      getOrCreateUser({ externalId: `oidc-${randomId(8)}`, loginProvider: "firebase", email })
+    ).rejects.toMatchObject({ responseObject: { code: "personal-email-rejected" } });
+    const checked = await getOrCreateUser({
+      externalId: `fb-${randomId(8)}`,
+      loginProvider: "firebase",
+      email,
+      signupEmailChecked: true,
+    });
+    expect(checked.id).toBeTruthy();
   });
 
   it("the signup precheck refuses disposable domains for any provider", async () => {

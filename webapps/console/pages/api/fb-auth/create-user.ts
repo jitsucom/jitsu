@@ -33,6 +33,7 @@ export const api: Api = {
         email: user.email,
         name: user.name || user.email,
         req,
+        signupEmailChecked: true,
       });
       await linkFirebaseUser(user.externalId, dbUser.id);
       return { ok: true };

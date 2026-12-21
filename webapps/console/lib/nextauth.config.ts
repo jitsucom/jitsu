@@ -160,6 +160,9 @@ export async function getOrCreateUser(opts: {
   email: string;
   // we only need this for product analytics, so it's optional
   req?: NextApiRequest;
+  // Set only by callers that already applied the signup email rules with their own
+  // returning-user lookup (fb-auth/create-user). Never derived from the provider ID.
+  signupEmailChecked?: boolean;
 }): Promise<User & { loginProvider: string; externalId: string; admin: boolean | null; mustChangePassword: boolean }> {
   const { externalId, loginProvider, email, name = email } = opts;
   let user = await db.prisma().userProfile.findFirst({
@@ -171,11 +174,10 @@ export async function getOrCreateUser(opts: {
       throw new ApiError("Sign up is disabled", { responseObject: { code: "signup-disabled" } });
     }
     // Disposable domains are refused for every provider. Only reached for a new
-    // profile, so returning users are never affected. Firebase signups come here
-    // from create-user, which already applied the rule with a lookup across all
-    // `firebase…` providers; this exact-provider lookup would miss a profile that
-    // init-user stored as `firebase/<provider>` and refuse a relinking user.
-    if (loginProvider !== "firebase" && isDisposableEmailSignupBlocked({ email })) {
+    // profile, so returning users are never affected. create-user passes
+    // signupEmailChecked: it already applied the rule with a lookup across all
+    // `firebase…` providers, which this exact-provider lookup would miss.
+    if (!opts.signupEmailChecked && isDisposableEmailSignupBlocked({ email })) {
       throw new ApiError(WORK_EMAIL_REQUIRED_MESSAGE, {
         status: 403,
         responseObject: { code: "personal-email-rejected" },
