@@ -15,7 +15,7 @@ vi.mock("../../lib/server/firebase-server", async importOriginal => ({
 
 import { api as createUser } from "../../pages/api/fb-auth/create-user";
 import { getOrCreateUser } from "../../lib/nextauth.config";
-import { isSignupEmailBlocked } from "../../lib/server/signup-restrictions";
+import { isSignupEmailBlocked, shouldRejectSignupEmail } from "../../lib/server/signup-restrictions";
 
 function newFirebaseUser(email: string) {
   return {
@@ -93,6 +93,30 @@ describe("disposable email domains at signup", () => {
     setDisposableLimit(true);
     const again = await getOrCreateUser({ externalId, loginProvider: "github", email });
     expect(again.id).toBe(first.id);
+  });
+
+  it("refuses a non-Firebase principal without deleting any Firebase account", async () => {
+    setDisposableLimit(true);
+    const rejected = await shouldRejectSignupEmail({
+      email: `g${randomId(4)}@mailinator.com`,
+      loginProvider: "oidc/test-provider",
+      externalId: `oidc-subject-${randomId(8)}`,
+    });
+    expect(rejected).toBe(true);
+    expect(fb.deleted).toEqual([]);
+  });
+
+  it("lets a returning Firebase user whose profile is stored as firebase/<provider> relink", async () => {
+    setDisposableLimit(true);
+    const email = `h${randomId(4)}@mailinator.com`;
+    const externalId = `fb-${randomId(8)}`;
+    await db
+      .prisma()
+      .userProfile.create({ data: { email, name: "Returning", externalId, loginProvider: "firebase/password" } });
+    fb.user = { ...newFirebaseUser(email), externalId };
+    const result = await (createUser.POST as any).handle({ req: {} as any });
+    expect(result).toEqual({ ok: true });
+    expect(fb.deleted).toEqual([]);
   });
 
   it("the signup precheck refuses disposable domains for any provider", async () => {

@@ -171,8 +171,11 @@ export async function getOrCreateUser(opts: {
       throw new ApiError("Sign up is disabled", { responseObject: { code: "signup-disabled" } });
     }
     // Disposable domains are refused for every provider. Only reached for a new
-    // profile, so returning users are never affected.
-    if (isDisposableEmailSignupBlocked({ email })) {
+    // profile, so returning users are never affected. Firebase signups come here
+    // from create-user, which already applied the rule with a lookup across all
+    // `firebase…` providers; this exact-provider lookup would miss a profile that
+    // init-user stored as `firebase/<provider>` and refuse a relinking user.
+    if (loginProvider !== "firebase" && isDisposableEmailSignupBlocked({ email })) {
       throw new ApiError(WORK_EMAIL_REQUIRED_MESSAGE, {
         status: 403,
         responseObject: { code: "personal-email-rejected" },

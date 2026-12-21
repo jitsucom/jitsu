@@ -11,6 +11,8 @@ import disposableDomains from "./disposable-email-domains.json";
  */
 const domains: ReadonlySet<string> = new Set(disposableDomains as string[]);
 
+const MAX_DOMAIN_LENGTH = 253;
+
 /**
  * Whether the email's domain, or any parent domain of it, is a known
  * disposable domain. `user@mx.example.com` matches a listed `example.com`.
@@ -21,12 +23,17 @@ export function isDisposableEmail(email: string): boolean {
   if (at < 0) {
     return false;
   }
-  const labels = email
+  const domain = email
     .slice(at + 1)
     .trim()
     .toLowerCase()
-    .replace(/\.$/, "")
-    .split(".");
+    .replace(/\.$/, "");
+  // DNS names are at most 253 characters. Anything longer is not a real
+  // address, and the bound keeps this check cheap on untrusted input.
+  if (domain.length > MAX_DOMAIN_LENGTH) {
+    return false;
+  }
+  const labels = domain.split(".");
   for (let i = 0; i < labels.length - 1; i++) {
     if (domains.has(labels.slice(i).join("."))) {
       return true;

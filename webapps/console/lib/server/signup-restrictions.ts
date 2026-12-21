@@ -65,7 +65,10 @@ export async function shouldRejectSignupEmail(user: {
   // custom claim (claim reset / migration) still has a Jitsu profile and must be
   // relinked, not deleted. Match any Firebase-provider row for this externalId:
   // create-user stores `firebase`, init-user recovery stores `firebase/<provider>`.
-  if (user.externalId) {
+  // Only Firebase principals get this lookup and the account cleanup: for any other
+  // provider (e.g. an OIDC session reaching init-user) the externalId is not a
+  // Firebase UID, so deleting by it could remove an unrelated Firebase account.
+  if (user.externalId && (user.loginProvider ?? "").startsWith("firebase")) {
     const existing = await db
       .prisma()
       .userProfile.findFirst({ where: { externalId: user.externalId, loginProvider: { startsWith: "firebase" } } });

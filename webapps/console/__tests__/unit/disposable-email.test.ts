@@ -35,6 +35,20 @@ describe("isDisposableEmail", () => {
   });
 });
 
+describe("isDisposableEmail on untrusted input", () => {
+  it("returns quickly for a huge address and still matches a long valid one", () => {
+    const huge = `x@${"a.".repeat(200_000)}mailinator.com`;
+    const start = Date.now();
+    expect(isDisposableEmail(huge)).toBe(false);
+    expect(Date.now() - start).toBeLessThan(200);
+    // 63-character labels, the domain stays under the 253-character DNS limit
+    const label = "a".repeat(63);
+    const longValid = `x@${label}.${label}.${label}.mailinator.com`;
+    expect(longValid.length - 2).toBeLessThanOrEqual(253);
+    expect(isDisposableEmail(longValid)).toBe(true);
+  });
+});
+
 describe("disposable-email-domains.json", () => {
   it("is a sorted, unique, lowercase list of domains", () => {
     const list = domains as string[];
