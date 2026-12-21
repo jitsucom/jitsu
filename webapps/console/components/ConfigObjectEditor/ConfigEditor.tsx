@@ -351,7 +351,7 @@ export const CustomCheckbox = function (props) {
   return <Switch checked={props.value} disabled={props.disabled} onClick={() => props.onChange(!props.value)} />;
 };
 
-export type ConfigTestResult = { ok: true } | { ok: false; error: string };
+export type ConfigTestResult = { ok: true } | { ok: false; error: string; checkSkipped?: boolean };
 
 export type ConfigEditorActions = {
   onSave: (o: any) => Promise<void>;

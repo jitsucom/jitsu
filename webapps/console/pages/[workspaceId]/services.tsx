@@ -1,6 +1,7 @@
 import { WorkspacePageLayout } from "../../components/PageLayout/WorkspacePageLayout";
 import { ConfigEditor, ConfigEditorProps } from "../../components/ConfigObjectEditor/ConfigEditor";
 import { ServiceConfig } from "../../lib/schema";
+import { PLAN_VERIFICATION_FAILED, SYNC_SETUP_RESTRICTED } from "../../lib/shared/errors";
 import { useAppConfig, useWorkspace } from "../../lib/context";
 import { useRouter } from "next/router";
 import { getLog, hash as jhash, randomId, rpc } from "juava";
@@ -220,7 +221,12 @@ const ServicesList: React.FC<{}> = () => {
         }
         return { ok: false, error: "Connection test timeout." };
       } catch (error: any) {
-        return { ok: false, error: error.message };
+        const code = error.response?.code;
+        return {
+          ok: false,
+          error: error.message,
+          checkSkipped: code === SYNC_SETUP_RESTRICTED || code === PLAN_VERIFICATION_FAILED,
+        };
       }
     },
     addAction: () => {

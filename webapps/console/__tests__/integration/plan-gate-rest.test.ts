@@ -246,6 +246,42 @@ describe("the plan gate holds through the real REST route", () => {
   });
 });
 
+it.each([
+  [403, "sync_setup_restricted"],
+  [503, "plan_verification_failed"],
+] as const)("distinguishes a plan error (%i) from failed source credentials", async (status, code) => {
+  const { user, workspace } = await seedWorkspace();
+  const workspaceId = workspace.id;
+  if (status === 403) {
+    onPlan("free");
+  } else {
+    server.use(http.get("http://ee.test.local/api/billing/settings", () => new HttpResponse(null, { status: 503 })));
+  }
+  const handler = (await import("../../pages/api/[workspaceId]/sources/check")).default;
+  const res = makeRes();
+  await handler(
+    {
+      method: "POST",
+      url: `/api/${workspaceId}/sources/check`,
+      headers: { authorization: `Bearer ${await apiKeyFor(user.internalId)}`, "content-type": "application/json" },
+      query: { workspaceId, storageKey: `${workspaceId}_unsaved` },
+      body: {
+        workspaceId,
+        id: "unsaved",
+        type: "service",
+        name: "Source",
+        package: "airbyte/source-github",
+        version: "1.0.0",
+        credentials: {},
+      },
+      socket: {},
+    } as any,
+    res
+  );
+  expect(res.statusCode).toBe(status);
+  expect(res.body.code).toBe(code);
+});
+
 async function getEntitlements(bearer: string, workspaceId: string) {
   const handler = (await import("../../pages/api/[workspaceId]/entitlements")).default;
   const res = makeRes();

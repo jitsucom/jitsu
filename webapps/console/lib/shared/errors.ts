@@ -1,3 +1,6 @@
+export const SYNC_SETUP_RESTRICTED = "sync_setup_restricted";
+export const PLAN_VERIFICATION_FAILED = "plan_verification_failed";
+
 export class ApiError extends Error {
   status: number;
   responseObject: object;

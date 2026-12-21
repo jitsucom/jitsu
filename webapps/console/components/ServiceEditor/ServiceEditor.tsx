@@ -1,4 +1,4 @@
-import { EditorComponentProps } from "../ConfigObjectEditor/ConfigEditor";
+import { ConfigTestResult, EditorComponentProps } from "../ConfigObjectEditor/ConfigEditor";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { getErrorMessage, getLog, rpc } from "juava";
 import { EditorTitle } from "../ConfigObjectEditor/EditorTitle";
@@ -50,7 +50,7 @@ export const ServiceEditor: React.FC<ServiceEditorProps> = props => {
   });
   const [credentials, setCredentials] = useState<any>(obj.credentials || {});
   const [isTouched, setIsTouched] = useState<boolean>(false);
-  const [testResult, setTestResult] = useState<any>(undefined);
+  const [testResult, setTestResult] = useState<ConfigTestResult>();
   const [showErrors, setShowErrors] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(false);
   const [testing, setTesting] = useState<boolean>(false);
@@ -208,15 +208,22 @@ export const ServiceEditor: React.FC<ServiceEditorProps> = props => {
       const testRes = testResult || (await onTest!({ ...obj, credentials: credentials }));
       setTesting(false);
       if (!testRes.ok) {
+        if (testRes.checkSkipped) {
+          if (props.isNew) {
+            feedbackError(testRes.error);
+          } else {
+            // The plan prevented the check. Keep the previous credential test result on edits.
+            await _save(obj.testConnectionError);
+          }
+          return;
+        }
         modal.confirm({
           title: "Connection test failed",
           content: testRes.error,
           okText: "Save anyway",
           okType: "danger",
           cancelText: "Cancel",
-          onOk: () => {
-            _save(testRes.error);
-          },
+          onOk: () => _save(testRes.error).catch(error => feedbackError("Can't save service", { error })),
         });
         return;
       } else {
@@ -397,7 +404,7 @@ export const ServiceEditor: React.FC<ServiceEditorProps> = props => {
               return Promise.resolve({ ok: false, error: "Config validation failed" });
             }
             const testResult = await onTest!({ ...obj, credentials: credentials });
-            setTestResult(testResult);
+            setTestResult(!testResult.ok && testResult.checkSkipped ? undefined : testResult);
             return testResult;
           }}
         />

@@ -1,6 +1,6 @@
 import { NextApiRequest } from "next";
 import { getLog, rpc } from "juava";
-import { ApiError } from "../shared/errors";
+import { ApiError, PLAN_VERIFICATION_FAILED, SYNC_SETUP_RESTRICTED } from "../shared/errors";
 import { parseBillingSettings, SessionUser } from "../schema";
 import {
   canUseCustomDomains,
@@ -53,7 +53,7 @@ async function fetchPlan(workspaceId: string, user: SessionUser, req?: NextApiRe
     return parseBillingSettings(settings);
   } catch (e) {
     log.atError().withCause(e).log(`Can't verify the plan of workspace ${workspaceId} for a gated feature`);
-    throw new ApiError(PLAN_UNVERIFIED, { status: 503 });
+    throw new ApiError(PLAN_UNVERIFIED, { status: 503, responseObject: { code: PLAN_VERIFICATION_FAILED } });
   }
 }
 
@@ -65,6 +65,7 @@ export async function assertSyncSetupAllowed(user: SessionUser, workspaceId: str
   if (billing.planId === "free") {
     throw new ApiError("Upgrade to a paid plan to create sources or syncs, or to check source credentials.", {
       status: 403,
+      responseObject: { code: SYNC_SETUP_RESTRICTED },
     });
   }
 }
