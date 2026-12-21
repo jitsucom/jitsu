@@ -419,9 +419,9 @@ func TestEveryRegistryHostSpellingIsOneHost(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct{ pkg, image string }{
-		{"gcr.io:443/org/repo", "gcr.io/org/repo:1.0"},
-		{"GCR.IO:443/org/repo", "gcr.io/org/repo:1.0"},
-		{"localhost:443/team/conn", "localhost/team/conn:1.0"},
+		{"gcr.io:443/org/repo", "gcr.io:443/org/repo:1.0"}, // other registries keep their port (kubelet pull secrets)
+		{"GCR.IO:443/org/repo", "gcr.io:443/org/repo:1.0"},
+		{"localhost:443/team/conn", "localhost:443/team/conn:1.0"},
 		{"reg:443/team/conn", "reg:443/team/conn:1.0"}, // a single-label host keeps its port: "reg" alone would be Docker Hub
 		{"REG:443/team/conn", "reg:443/team/conn:1.0"},
 		{"localhost:5000/team/conn", "localhost:5000/team/conn:1.0"},
@@ -443,7 +443,8 @@ func TestEveryRegistryHostSpellingIsOneHost(t *testing.T) {
 		{"registry-1.docker.io/", "airbyte/source-postgres", true},
 		{"REGISTRY-1.DOCKER.IO:443/airbyte/", "airbyte/source-postgres", true},
 		{"docker.io:443/", "alpine", true},
-		{"gcr.io:443/org/", "gcr.io/org/repo", true},
+		{"gcr.io:443/org/", "gcr.io/org/repo", false}, // the port is part of a non-Docker-Hub registry's identity
+		{"gcr.io:443/org/", "gcr.io:443/org/repo", true},
 		{"gcr.io", "gcr.io/org/repo", false},         // no "/": one repository, as in the console
 		{"gcr.io", "gcr.ioevil.com/org/repo", false}, // a bare host grants that registry only
 		{"registry-1.docker.io", "gcr.io/org/repo", false},
@@ -522,5 +523,47 @@ func TestConnectorPolicyWarnings(t *testing.T) {
 	denyOnly := &Config{SyncDeniedImages: "airbyte/source-file"}
 	if w := denyOnly.connectorPolicyWarnings(); len(w) != 1 || !strings.Contains(w[0], "not a security boundary") {
 		t.Fatalf("deny list without an allowlist: %v", w)
+	}
+}
+
+// Review round 7: an exact allowlist entry is never widened into a Docker Hub grant, as in the console.
+func TestExactAllowEntryNeverWidens(t *testing.T) {
+	for _, tc := range []struct {
+		entry, pkg string
+		allowed    bool
+	}{
+		{"BuildRegistry/connector", "buildregistry/connector", false},
+		{"Alpine", "alpine", false},
+		{"GCR.IO/org/repo", "gcr.io/org/repo", true},
+		{"Localhost:5000/team/conn", "localhost:5000/team/conn", true},
+		{"airbyte/source-postgres", "airbyte/source-postgres", true},
+	} {
+		cfg := &Config{SyncAllowedImagePrefixes: tc.entry}
+		if got, detail := cfg.connectorPolicyRefusal(tc.pkg, "1.0", nil, false); (got == "") != tc.allowed {
+			t.Errorf("entry %q, image %q: refusal %q (%s), want allowed=%v", tc.entry, tc.pkg, got, detail, tc.allowed)
+		}
+	}
+	if w := (&Config{SyncAllowedImagePrefixes: "BuildRegistry/connector,airbyte/"}).connectorPolicyWarnings(); len(w) != 1 {
+		t.Fatalf("the ignored exact entry is not reported: %v", w)
+	}
+}
+
+// Review round 7: a private registry's explicit port reaches the Pod unchanged; only Docker Hub drops ":443".
+func TestPrivateRegistryPortIsKept(t *testing.T) {
+	for _, tc := range []struct{ pkg, image string }{
+		{"registry.example:443/team/conn", "registry.example:443/team/conn:1.0"},
+		{"registry.example:8443/team/conn", "registry.example:8443/team/conn:1.0"},
+		{"registry-1.docker.io:443/airbyte/source-postgres", "airbyte/source-postgres:1.0"},
+		{"docker.io:443/library/alpine", "alpine:1.0"},
+	} {
+		named, err := parseConnectorReference(tc.pkg, "1.0")
+		if err != nil || connectorImage(named) != tc.image {
+			t.Errorf("%s: Pod image %v (%v), want %q", tc.pkg, named, err, tc.image)
+		}
+	}
+	cfg := reverseTestConfig()
+	pc := PodCtx{TaskType: "check", Inline: &InlinePayload{Package: "registry.example:443/team/conn", Version: "1.0", Source: json.RawMessage(`{"credentials":{}}`)}}
+	if got := sourceContainerImage(t, buildSyncPodTemplate(cfg, pc, "secret")); got != "registry.example:443/team/conn:1.0" {
+		t.Fatalf("Pod image %q lost the registry port", got)
 	}
 }

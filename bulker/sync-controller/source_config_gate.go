@@ -54,8 +54,9 @@ func parseConnectorReference(pkg, ver string) (reference.Named, error) {
 //   - an uppercase single-label host ("AIRBYTE/x") is refused: as written the runtime reads it as a registry, but
 //     lowercased it would be a Docker Hub namespace;
 //   - any other host is lowercased (hostnames are case-insensitive);
-//   - the default HTTPS port ":443" is dropped when what remains is still unambiguously a host (contains "." or is
-//     "localhost"), so "gcr.io:443/x" and "gcr.io/x" are one repository while "reg:443/x" keeps its port;
+//   - the default HTTPS port ":443" is dropped for Docker Hub's endpoints only. Any other registry keeps its port: the
+//     Pod's image reference is also the key kubelet uses to find image pull secrets, and it compares ports exactly, so
+//     rewriting "registry.example:443/x" to "registry.example/x" could break a private pull;
 //   - Docker Hub's endpoints registry-1.docker.io and index.docker.io become docker.io.
 //
 // The result is re-parsed and must keep the intended host, so no normalisation can turn a registry into a path.
@@ -96,7 +97,7 @@ func canonicalHost(domain string) (string, bool) {
 	if host != domain && !strings.ContainsAny(host, ".:") && host != "localhost" {
 		return "", false
 	}
-	if trimmed, found := strings.CutSuffix(host, ":443"); found && (strings.Contains(trimmed, ".") || trimmed == "localhost") {
+	if trimmed, found := strings.CutSuffix(host, ":443"); found && dockerHubHosts[trimmed] {
 		host = trimmed
 	}
 	if dockerHubHosts[host] {
@@ -149,9 +150,9 @@ func imageNameForms(named reference.Named) []string {
 
 // normalizePolicyPrefix brings an allowlist prefix to the canonical spelling. Repository paths are lowercase by
 // definition, so the prefix is lowercased; a first segment that is a registry host (contains "." or ":", or is
-// "localhost") is canonicalised like an image host (port ":443" dropped, Docker Hub endpoints folded into docker.io),
-// with or without a trailing "/". "GCR.IO:443/org/" therefore matches gcr.io/org/repo and "registry-1.docker.io"
-// matches every Docker Hub image. An entry whose first segment is an uppercase single-label host ("BuildRegistry/")
+// "localhost") is canonicalised like an image host (lowercased; Docker Hub endpoints, with or without ":443", folded
+// into docker.io). "GCR.IO/org/" therefore matches gcr.io/org/repo and "registry-1.docker.io:443/" every Docker Hub
+// image. An entry whose first segment is an uppercase single-label host ("BuildRegistry/")
 // is ignored: it named a registry that canonicalizeNamed now refuses, and lowercasing it would instead grant the public
 // Docker Hub namespace "buildregistry/". Normalising must never widen what an entry allows.
 func normalizePolicyPrefix(prefix string) string {
@@ -227,9 +228,16 @@ func (c *Config) imageAllowed(named reference.Named) bool {
 }
 
 // allowedRepository parses an allowlist entry that names one repository. An entry with a tag or digest is not a
-// repository and grants nothing, as in the console.
+// repository and grants nothing, as in the console. An entry whose first segment is an uppercase single-label name
+// ("BuildRegistry/connector", "Alpine") is ignored, as in the console: lowercasing it would grant a public Docker Hub
+// repository the entry never named. Normalising must never widen a grant.
 func allowedRepository(entry string) (reference.Named, bool) {
-	named, err := reference.ParseNormalizedNamed(strings.ToLower(strings.TrimSpace(entry)))
+	entry = strings.TrimSpace(entry)
+	first, _, _ := strings.Cut(entry, "/")
+	if _, ok := canonicalHost(first); !ok {
+		return nil, false
+	}
+	named, err := reference.ParseNormalizedNamed(strings.ToLower(entry))
 	if err != nil {
 		return nil, false
 	}
