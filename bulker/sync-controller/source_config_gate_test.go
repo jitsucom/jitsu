@@ -78,14 +78,15 @@ func TestLocalStorageTaskCreatesNoResources(t *testing.T) {
 }
 
 func TestHTTPSStorageIsNotRefused(t *testing.T) {
+	cfg := &Config{SyncAllowedImagePrefixes: "airbyte/,jitsucom/"}
 	pc := PodCtx{TaskType: "check", Inline: &InlinePayload{Package: "airbyte/source-file", Version: "0.6.3", Source: sourceWrapper(t, "HTTPS")}}
-	if refusal := pc.sourceConfigRefusal(); refusal != "" {
-		t.Fatalf("HTTPS refused: %s", refusal)
+	if refusal, detail := cfg.connectorPolicyRefusal("airbyte/source-file", "0.6.3", pc.sourceCredentials(), pc.needsConfigSecret()); refusal != "" {
+		t.Fatalf("HTTPS refused: %s", detail)
 	}
-	// spec carries no source config, so it is never refused even for source-file.
+	// spec carries no source config, so the storage check never applies to it.
 	spec := PodCtx{TaskType: "spec", Inline: &InlinePayload{Package: "airbyte/source-file", Version: "0.6.3", Source: sourceWrapper(t, "local")}}
-	if refusal := spec.sourceConfigRefusal(); refusal != "" {
-		t.Fatalf("spec refused: %s", refusal)
+	if refusal, detail := cfg.connectorPolicyRefusal("airbyte/source-file", "0.6.3", spec.sourceCredentials(), spec.needsConfigSecret()); refusal != "" {
+		t.Fatalf("spec refused: %s", detail)
 	}
 }
 

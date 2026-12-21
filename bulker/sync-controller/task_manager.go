@@ -294,7 +294,7 @@ func (t *TaskManager) listenTaskStatus() {
 					err = t.failReverseWorker(st)
 				}
 			case "spec":
-				if st.Status == StatusCreateFailed || st.Status == StatusFailed || st.Status == StatusInitTimeout {
+				if specErrorCacheable(st) {
 					err = db.InsertSpecError(t.dbpool, st.Package, st.PackageVersion, st.StartedAtTime(), st.Error)
 				}
 			case "discover":

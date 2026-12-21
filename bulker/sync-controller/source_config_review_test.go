@@ -1,0 +1,168 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jitsucom/bulker/jitsubase/appbase"
+	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+
+	batchv1 "k8s.io/api/batch/v1"
+)
+
+const hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// Review P1: policies must judge the repository Kubernetes pulls, not the raw package string.
+func TestConnectorRepository(t *testing.T) {
+	ok := []struct{ pkg, ver, repo string }{
+		{"airbyte/source-file", "0.6.3", "airbyte/source-file"},
+		{"docker.io/airbyte/source-file", "latest", "airbyte/source-file"},
+		{"index.docker.io/airbyte/source-rss", "1.0", "airbyte/source-rss"},
+		{"gcr.io/linear-public-registry/linear-airbyte-source", "latest", "gcr.io/linear-public-registry/linear-airbyte-source"},
+	}
+	for _, tc := range ok {
+		repo, err := connectorRepository(tc.pkg, tc.ver)
+		if err != nil || repo != tc.repo {
+			t.Errorf("%s:%s: got %q, %v; want %q", tc.pkg, tc.ver, repo, err, tc.repo)
+		}
+	}
+	bad := []struct{ pkg, ver string }{
+		{"airbyte/source-declarative-manifest@sha256", hex64}, // digest smuggled through package + version
+		{"airbyte/source-file:0.6.3", "x"},                    // tag inside the package
+		{"Airbyte/Source-File", "1"},                          // not a valid repository name
+		{"airbyte/source-file", ""},                           // no tag
+		{"airbyte/source-file", "1 2"},
+	}
+	for _, tc := range bad {
+		if repo, err := connectorRepository(tc.pkg, tc.ver); err == nil {
+			t.Errorf("%q:%q accepted as %q", tc.pkg, tc.ver, repo)
+		}
+	}
+}
+
+func TestPolicyClosesReferenceBypasses(t *testing.T) {
+	cfg := &Config{SyncAllowedImagePrefixes: "airbyte/,jitsucom/", SyncDeniedImages: testDeniedImages}
+	cases := []struct{ pkg, ver, want string }{
+		{"airbyte/source-declarative-manifest@sha256", hex64, invalidImageRefusal},
+		{"docker.io/airbyte/source-declarative-manifest", "6.0.0", deniedImageRefusal},
+		{"airbyte/source-postgres", "3.6.15", ""},
+	}
+	for _, tc := range cases {
+		if got, detail := cfg.connectorPolicyRefusal(tc.pkg, tc.ver, nil, false); got != tc.want {
+			t.Errorf("%s:%s: refusal %q (%s), want %q", tc.pkg, tc.ver, got, detail, tc.want)
+		}
+	}
+	// The local-storage check also runs on the parsed repository, so a Docker Hub-qualified name is caught.
+	local := json.RawMessage(`{"provider":{"storage":"local"}}`)
+	open := &Config{} // no image policies at all
+	if got, _ := open.connectorPolicyRefusal("docker.io/airbyte/source-file", "0.6.3", local, true); got != localStorageRefusal {
+		t.Errorf("qualified source-file with local storage: refusal %q", got)
+	}
+	// And CreatePod builds nothing for the digest bypass, for any task type.
+	client := fake.NewClientset()
+	rc := reverseTestConfig()
+	rc.SyncAllowedImagePrefixes, rc.SyncDeniedImages = cfg.SyncAllowedImagePrefixes, cfg.SyncDeniedImages
+	runner := &JobRunner{Service: appbase.NewServiceBase("test"), config: rc, namespace: "default", clientset: client, taskStatusCh: make(chan *TaskStatus, 1)}
+	for _, task := range []string{"spec", "check", "discover", "read"} {
+		st := runner.CreatePod(PodCtx{TaskType: task, Inline: &InlinePayload{Package: "airbyte/source-declarative-manifest@sha256", Version: hex64, Source: json.RawMessage(`{"credentials":{}}`)}})
+		if st.Status != StatusCreateFailed || st.Error != invalidImageRefusal {
+			t.Fatalf("%s: status %q error %q", task, st.Status, st.Error)
+		}
+		<-runner.taskStatusCh
+	}
+	if len(client.Actions()) != 0 {
+		t.Fatal("digest bypass created a pod or secret")
+	}
+}
+
+// Review P1: read provider.storage with the exact keys the Python connector reads.
+func TestStorageKeysAreCaseSensitiveLikeTheConnector(t *testing.T) {
+	cases := []struct {
+		name, credentials string
+		refused           bool
+	}{
+		{"exact local with a case-variant decoy", `{"provider":{"storage":"local","Storage":"HTTPS"}}`, true},
+		{"decoy first, exact local last", `{"provider":{"STORAGE":"HTTPS","storage":"local"}}`, true},
+		{"exact provider with a case-variant decoy", `{"provider":{"storage":"local"},"Provider":{"storage":"HTTPS"}}`, true},
+		{"duplicate exact key: last wins, as in Python", `{"provider":{"storage":"HTTPS","storage":"local"}}`, true},
+		{"duplicate exact key ending in HTTPS", `{"provider":{"storage":"local","storage":"HTTPS"}}`, false},
+		{"only a case-variant key: the connector has no storage", `{"provider":{"Storage":"local"}}`, false},
+		{"storage is not a string", `{"provider":{"storage":1}}`, false},
+		{"provider is null", `{"provider":null}`, false},
+	}
+	for _, tc := range cases {
+		got := sourceConfigRefusal("airbyte/source-file", json.RawMessage(tc.credentials))
+		if (got != "") != tc.refused {
+			t.Errorf("%s: refused=%v, want %v", tc.name, got != "", tc.refused)
+		}
+	}
+}
+
+// Review P2: a policy refusal must not be cached in source_spec.
+func TestSpecErrorCacheable(t *testing.T) {
+	for refusal := range policyRefusals {
+		if specErrorCacheable(&TaskStatus{Status: StatusCreateFailed, Error: refusal}) {
+			t.Errorf("policy refusal %q would be cached", refusal)
+		}
+	}
+	if !specErrorCacheable(&TaskStatus{Status: StatusFailed, Error: "image pull back-off"}) {
+		t.Error("an ordinary spec failure is no longer cached")
+	}
+	if specErrorCacheable(&TaskStatus{Status: StatusRunning}) {
+		t.Error("a running spec is cached as an error")
+	}
+}
+
+type loadedRepository struct {
+	testRepository
+	changes chan bool
+}
+
+func (r loadedRepository) Loaded() bool                { return true }
+func (r loadedRepository) ChangesChannel() <-chan bool { return r.changes }
+
+// Review P2: a failed CronJob delete is retried without a change to the syncs export.
+func TestStartRetriesFailedCronJobDelete(t *testing.T) {
+	saved := cronReconcileInterval
+	cronReconcileInterval = 50 * time.Millisecond
+	defer func() { cronReconcileInterval = saved }()
+
+	client := fake.NewClientset()
+	cfg := reverseTestConfig()
+	cfg.SyncDeniedImages = testDeniedImages
+	entry := &SyncEntry{ID: "blocked", Schedule: "0 * * * *", Timezone: "Etc/UTC", Source: SyncSourceConfig{Package: "airbyte/source-rss", Version: "1"}}
+	existing := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: cronJobName(entry.ID), Namespace: "default", Labels: map[string]string{labelManagedBy: managedByValue, labelSyncID: entry.ID}}}
+	if _, err := client.BatchV1().CronJobs("default").Create(context.Background(), existing, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var deletes atomic.Int32
+	client.PrependReactor("delete", "cronjobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if deletes.Add(1) == 1 {
+			return true, nil, fmt.Errorf("transient API error")
+		}
+		return false, nil, nil
+	})
+	ctl := &CronJobController{Service: appbase.NewServiceBase("test"), config: cfg, clientset: client, closed: make(chan struct{}),
+		repo: loadedRepository{testRepository: testRepository{data: &SyncsData{Syncs: []*SyncEntry{entry}}}, changes: make(chan bool)}}
+	ctl.Start()
+	defer close(ctl.closed)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := client.BatchV1().CronJobs("default").Get(context.Background(), existing.Name, metav1.GetOptions{}); errors.IsNotFound(err) {
+			if deletes.Load() < 2 {
+				t.Fatalf("deleted without a retry (%d delete calls)", deletes.Load())
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("blocked CronJob still present after %d delete attempts and no export change", deletes.Load())
+}

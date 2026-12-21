@@ -138,9 +138,16 @@ func (c *CronJobController) Start() {
 			}
 		}
 		c.reconcile()
+		// Reconcile on every export change and also periodically: unchanged /syncs polls (304) send no change
+		// notification, so without the ticker a failed CronJob create or delete (for instance a schedule that a
+		// connector policy now refuses) would not be retried until the export changes or syncctl restarts.
+		ticker := time.NewTicker(cronReconcileInterval)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-c.repo.ChangesChannel():
+				c.reconcile()
+			case <-ticker.C:
 				c.reconcile()
 			case <-c.closed:
 				c.Infof("CronJob controller closing")
@@ -168,20 +175,12 @@ func (c *CronJobController) reconcile() {
 		if strings.TrimSpace(s.Schedule) == "" {
 			continue
 		}
-		if !c.reverse && !c.config.sourceImageAllowed(s.Source.Package) {
-			// left out of the desired set, so an existing CronJob for it is deleted too
-			c.Errorf("sync %s: image %q is not allowed by SYNC_ALLOWED_IMAGE_PREFIXES, no CronJob", s.ID, s.Source.Package)
-			continue
-		}
-		if !c.reverse && c.config.sourceImageDenied(s.Source.Package) {
-			// left out of the desired set, so an existing CronJob for it is deleted too
-			c.Errorf("sync %s: image %q is denied by SYNC_DENIED_IMAGES, no CronJob", s.ID, s.Source.Package)
-			continue
-		}
-		if refusal := sourceConfigRefusal(s.Source.Package, s.Source.Credentials); !c.reverse && refusal != "" {
-			// left out of the desired set, so an existing CronJob for it is deleted too
-			c.Errorf("sync %s: %s, no CronJob", s.ID, refusal)
-			continue
+		if !c.reverse {
+			if refusal, detail := c.config.connectorPolicyRefusal(s.Source.Package, s.Source.Version, s.Source.Credentials, true); refusal != "" {
+				// left out of the desired set, so an existing CronJob for it is deleted too
+				c.Errorf("sync %s: %s, no CronJob", s.ID, detail)
+				continue
+			}
 		}
 		desired[s.ID] = s
 	}
@@ -307,6 +306,10 @@ func (c *CronJobController) effectiveCronTemplateRevision() int {
 }
 
 const annotationConfigHash = "jitsu.com/config-hash"
+
+// cronReconcileInterval bounds how long a failed CronJob create or delete can go unretried when the syncs export
+// does not change. reconcile only lists CronJobs and patches those whose config hash differs, so it is cheap.
+var cronReconcileInterval = 5 * time.Minute // a var only so tests can shorten it
 
 func (c *CronJobController) createCronJob(entry *SyncEntry) error {
 	if err := c.upsertSecret(entry); err != nil {
