@@ -27,6 +27,7 @@ import pick from "lodash/pick";
 import ConnectionDeadLettered from "../../../emails/connection-dead-lettered";
 import { getServerEnv } from "../../../lib/server/serverEnv";
 import { isSlackWebhookUrl } from "../../../lib/shared/slack-webhook";
+import { boundText } from "../../../lib/server/bounded-text";
 
 dayjs.extend(utc);
 
@@ -942,7 +943,7 @@ async function loadSyncStatusesChanges(
         log.atWarn().log(`Sync ${row.sync_id} not found`);
         return;
       }
-      let description = row.error;
+      let description = boundText(row.error);
       if (status === "PARTIAL" || status === "TIME_EXCEEDED") {
         try {
           const st = JSON.parse(row.description);
@@ -963,7 +964,7 @@ async function loadSyncStatusesChanges(
               streamsFailed,
             });
         } catch (e: any) {
-          log.atError().log(`Failed to parse sync ${row.sync_id} status: ${e.message}: ${row.description}`);
+          log.atError().log(`Failed to parse sync ${row.sync_id} status: ${e.message}: ${boundText(row.description)}`);
         }
       }
       //log.atInfo().log(`SS`, rowTimestamp, typeof rowTimestamp, batch.timestamp, typeof batch.timestamp);
@@ -1665,6 +1666,11 @@ function fillNotificationProps(
       extraPayload = JSON.parse(lastStatus.description.substring(_J_PREF.length));
     } catch (e) {}
   }
+  for (const k of ["description", "incidentDetails"]) {
+    if (typeof extraPayload[k] === "string") {
+      extraPayload[k] = boundText(extraPayload[k]);
+    }
+  }
   const details = [...statusChanges]
     .reverse()
     .map(s => {
@@ -1713,10 +1719,10 @@ function extractDescription(statusChange: StatusChange): string | null | undefin
   if (statusChange.description && statusChange.description.startsWith(_J_PREF)) {
     try {
       const extraPayload = JSON.parse(statusChange.description.substring(_J_PREF.length));
-      return extraPayload.description;
+      return boundText(extraPayload.description);
     } catch (e) {}
   }
-  return statusChange.description;
+  return boundText(statusChange.description);
 }
 
 // Parse the _J_PREF-prefixed JSON payload from a description, if any. Returns the parsed object

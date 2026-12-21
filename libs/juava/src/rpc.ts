@@ -17,8 +17,9 @@ async function parseJsonResponse(result: Response, method: string, url: string) 
     return JSON.parse(text);
   } catch (e) {
     const message = `Error parsing JSON (len=${text.length}) from ${method} ${url}: ${getErrorMessage(e)}`;
-    console.log(`${message}. Full response:`, text);
-    throw new Error(`${message}. See console for full response.`);
+    // Log a short prefix only: the body can be large and can carry upstream content.
+    console.log(`${message}. Response starts with:`, text.slice(0, 500));
+    throw new Error(`${message}. See console for the start of the response.`);
   }
 }
 

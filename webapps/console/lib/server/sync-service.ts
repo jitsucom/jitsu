@@ -8,6 +8,7 @@ import { hash as juavaHash, requireDefined, rpc } from "juava";
 import stableHash from "stable-hash";
 import { SessionUser } from "../schema";
 import { source_taskDbModel } from "../../prisma/schema";
+import { boundTaskText, boundText, MAX_LOG_LINE_BYTES } from "./bounded-text";
 import { verifyAccess, verifyAccessById } from "../api";
 import { ApiError } from "../shared/errors";
 import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal } from "../schema/secrets";
@@ -176,7 +177,7 @@ export class SyncService {
         },
       });
       if (!res.ok) {
-        return { ok: false, error: res.error ?? "unknown error" };
+        return { ok: false, error: boundText(res.error) ?? "unknown error" };
       }
       return { ok: true, status: "cancellation requested — poll tasks until the task shows CANCELLED" };
     } catch (e: any) {
@@ -212,7 +213,7 @@ export class SyncService {
       if (opts.from) addFilter("st.started_at >=", dayjs(opts.from).utc().toDate());
       if (opts.to) addFilter("st.started_at <", dayjs(opts.to).utc().toDate());
       sql += ` order by st.started_at desc limit ${TASKS_LIMIT}`;
-      const tasks = await this.prisma.$queryRawUnsafe<any[]>(sql, ...args);
+      const tasks = (await this.prisma.$queryRawUnsafe<any[]>(sql, ...args)).map(boundTaskText);
       if (opts.taskId) {
         if (tasks.length === 0) {
           return { ok: false, error: `Task ${opts.taskId} not found` };
@@ -240,7 +241,10 @@ export class SyncService {
          order by sync_id, started_at desc`,
         [syncs.map(s => s.id)]
       );
-      return { ok: true, tasks: Object.fromEntries(rows.rows.map(r => [r.sync_id, latestSyncTaskSchema.parse(r)])) };
+      return {
+        ok: true,
+        tasks: Object.fromEntries(rows.rows.map(r => [r.sync_id, latestSyncTaskSchema.parse(boundTaskText(r))])),
+      };
     } catch (e: any) {
       return syncError(log, `Error loading tasks`, e, false, `sync ids: ${syncIds} workspace: ${workspaceId}`);
     }
@@ -292,7 +296,7 @@ export class SyncService {
       const note = !task || task.status === "RUNNING" ? "The task is starting..." : "No logs found for this task";
       return { ok: true, logs: [], note };
     }
-    return { ok: true, logs };
+    return { ok: true, logs: logs.map(l => ({ ...l, message: boundText(l.message, MAX_LOG_LINE_BYTES) })) };
   }
 
   /** Backs `sources/spec.ts`. Async: poll until `ok: true` and `specs` is set. */
@@ -317,7 +321,7 @@ export class SyncService {
         if (specs) {
           return { ok: true, specs };
         }
-        error = res.rows[0].error ?? "unknown error";
+        error = boundText(res.rows[0].error) ?? "unknown error";
         if (error === "pending") {
           return { ok: false, pending: true };
         }
@@ -329,7 +333,7 @@ export class SyncService {
           query: { workspaceId: authorizedWorkspaceId, package: opts.package, version: opts.version },
         });
         if (!checkRes.ok) {
-          return { ok: false, error: checkRes.error ?? "unknown error" };
+          return { ok: false, error: boundText(checkRes.error) ?? "unknown error" };
         }
         await this.pgPool.query(
           `insert into newjitsu.source_spec as s (package, version, specs, timestamp, error)
@@ -370,7 +374,7 @@ export class SyncService {
         query: { workspaceId: authorizedWorkspaceId, package: service.package, version: service.version, storageKey },
       });
       if (!discoverQueryRes.ok) {
-        return { ok: false, error: discoverQueryRes.error ?? "unknown error" };
+        return { ok: false, error: boundText(discoverQueryRes.error) ?? "unknown error" };
       }
       await this.pgPool.query(
         `INSERT INTO newjitsu.source_catalog (package, version, key, timestamp, status, description)
@@ -404,7 +408,7 @@ export class SyncService {
       case "RUNNING":
         return { ok: false, pending: true };
       default:
-        return { ok: false, error: description };
+        return { ok: false, error: boundText(description) };
     }
   }
 
@@ -475,7 +479,7 @@ export class SyncService {
         query: { workspaceId: authorizedWorkspaceId, package: source.package, version: source.version, storageKey },
       });
       if (!checkRes.ok) {
-        return { ok: false, error: checkRes.error ?? "unknown error" };
+        return { ok: false, error: boundText(checkRes.error) ?? "unknown error" };
       }
       return { ok: false, pending: true, storageKey };
     } catch (e: any) {
@@ -495,7 +499,9 @@ export class SyncService {
         key,
       ]);
       if (res.rowCount === 1) {
-        return res.rows[0].status === "SUCCESS" ? { ok: true } : { ok: false, error: res.rows[0].description };
+        return res.rows[0].status === "SUCCESS"
+          ? { ok: true }
+          : { ok: false, error: boundText(res.rows[0].description) };
       }
       return { ok: false, pending: true };
     } catch (e: any) {
