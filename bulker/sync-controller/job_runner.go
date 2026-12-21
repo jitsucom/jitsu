@@ -473,10 +473,12 @@ func (j *JobRunner) CreatePod(pc PodCtx) TaskStatus {
 	ts.PackageVersion = ver
 	ts.StorageKey = storageKey
 
-	if !j.config.sourceImageAllowed(pkg) {
-		j.Errorf("refusing to start %s: image %q is not allowed by SYNC_ALLOWED_IMAGE_PREFIXES", podName, pkg)
+	// Every connector policy, checked against the image reference the Pod would pull. spec carries no source config,
+	// so only the image policies apply to it.
+	if refusal, detail := j.config.connectorPolicyRefusal(pkg, ver, pc.sourceCredentials(), pc.needsConfigSecret()); refusal != "" {
+		j.Errorf("refusing to start %s: %s", podName, detail)
 		ts.Status = StatusCreateFailed
-		ts.Error = "connector image is not allowed"
+		ts.Error = refusal
 		j.sendStatus(&ts)
 		return ts
 	}

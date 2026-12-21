@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/distribution/reference"
 	"os"
 	"regexp"
 	"strconv"
@@ -123,7 +124,14 @@ func (c *PodCtx) SourceWrapperJSON() ([]byte, error) {
 		return json.Marshal(c.Entry.Source)
 	}
 	if c.Inline != nil && len(c.Inline.Source) > 0 {
-		return c.Inline.Source, nil
+		// Rebuild the inline wrapper instead of forwarding the caller's bytes: decoded with exact keys (the last of
+		// duplicate keys wins) and encoded again, it carries exactly one "credentials", the value the policies checked
+		// (sourceCredentials). Scheduled runs already re-encode their wrapper from the parsed SyncSourceConfig above.
+		var wrapper map[string]json.RawMessage
+		if err := json.Unmarshal(c.Inline.Source, &wrapper); err != nil || wrapper == nil {
+			return nil, fmt.Errorf("inline source config is not a JSON object")
+		}
+		return json.Marshal(wrapper)
 	}
 	return nil, fmt.Errorf("PodCtx has no source config to materialize")
 }
@@ -265,15 +273,18 @@ func (c *Config) syncFastShutdownEnabled(syncID string) bool {
 // sourceImageAllowed reports whether a connector image may be started. With SYNC_ALLOWED_IMAGE_PREFIXES unset every
 // image is allowed.
 func (c *Config) sourceImageAllowed(pkg string) bool {
+	// One meaning everywhere: the same rules connectorPolicyRefusal applies (see imageAllowed).
 	if strings.TrimSpace(c.SyncAllowedImagePrefixes) == "" {
 		return true
 	}
-	for _, prefix := range strings.Split(c.SyncAllowedImagePrefixes, ",") {
-		if prefix = strings.TrimSpace(prefix); prefix != "" && strings.HasPrefix(pkg, prefix) {
-			return true
-		}
+	named, err := reference.ParseNormalizedNamed(strings.ToLower(strings.TrimSpace(pkg)))
+	if err != nil {
+		return false
 	}
-	return false
+	if named, err = canonicalizeNamed(named); err != nil {
+		return false
+	}
+	return c.imageAllowed(named)
 }
 
 // buildSyncPodTemplate is the single source of truth for the autonomous
@@ -286,7 +297,13 @@ func (c *Config) sourceImageAllowed(pkg string) bool {
 func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplateSpec {
 	opts := pc.Options()
 	pkg, ver, storageKey := pc.PackageRef()
+	// The Pod pulls the canonical reference the connector policies approved (connectorPolicyRefusal runs before any
+	// Pod or CronJob is built), never the original "<package>:<version>" string, so the runtime cannot read a spelling
+	// differently from the policies. For every image in use this is the same string as before.
 	sourceImage := fmt.Sprintf("%s:%s", pkg, ver)
+	if named, err := parseConnectorReference(pkg, ver); err == nil {
+		sourceImage = connectorImage(named)
+	}
 	databaseURL := utils.NvlString(c.SidecarDatabaseURL, c.DatabaseURL)
 
 	configMount := v1.VolumeMount{Name: "config", MountPath: "/config"}
