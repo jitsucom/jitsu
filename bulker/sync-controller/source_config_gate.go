@@ -27,26 +27,14 @@ var policyRefusals = map[string]bool{
 	invalidImageRefusal: true, imageNotAllowedRefusal: true, deniedImageRefusal: true, localStorageRefusal: true,
 }
 
-// parseConnectorReference parses the image reference the Pod will pull (pod_template.go builds it as
-// "<package>:<version>"). Every policy is checked against the result, so what is checked is exactly what Kubernetes
-// pulls. Digest references are refused: a package ending in "@sha256" with a hex "version" would otherwise name one
-// repository to the policies and another to Kubernetes. The tag must be exactly the version.
+// parseConnectorReference parses "<package>:<version>" once and returns its canonical form. syncctl gives the Pod
+// exactly this reference (connectorImage), so every policy judges the image the runtime pulls: no second parser ever
+// reads the original string. Digest references are refused, and the tag must be exactly the version, so a package
+// ending in "@sha256" with a hex "version" cannot name one repository to the policies and another to the runtime.
 func parseConnectorReference(pkg, ver string) (reference.Named, error) {
 	named, err := reference.ParseNormalizedNamed(pkg + ":" + ver)
 	if err != nil {
 		return nil, fmt.Errorf("image %q is not a valid reference: %v", pkg+":"+ver, err)
-	}
-	// Registry hostnames are case-insensitive, so "DOCKER.IO/airbyte/x" pulls the same image as "airbyte/x". Lowercase
-	// the host and parse again, which also applies Docker Hub normalisation, before any policy looks at the name.
-	if domain := reference.Domain(named); domain != strings.ToLower(domain) {
-		suffix := ":" + ver
-		if digested, ok := named.(reference.Digested); ok {
-			suffix = "@" + digested.Digest().String()
-		}
-		named, err = reference.ParseNormalizedNamed(strings.ToLower(domain) + "/" + reference.Path(named) + suffix)
-		if err != nil {
-			return nil, fmt.Errorf("image %q is not a valid reference: %v", pkg+":"+ver, err)
-		}
 	}
 	if _, digested := named.(reference.Digested); digested {
 		return nil, fmt.Errorf("image %q uses a digest; connectors must be referenced by tag", pkg+":"+ver)
@@ -54,7 +42,46 @@ func parseConnectorReference(pkg, ver string) (reference.Named, error) {
 	if tagged, ok := named.(reference.Tagged); !ok || tagged.Tag() != ver {
 		return nil, fmt.Errorf("image %q does not end in the version tag %q", pkg+":"+ver, ver)
 	}
-	return named, nil
+	canonical, err := canonicalizeNamed(named)
+	if err != nil {
+		return nil, fmt.Errorf("image %q: %v", pkg+":"+ver, err)
+	}
+	return canonical, nil
+}
+
+// canonicalizeNamed normalises the registry host without moving the boundary between host and repository:
+//   - a host containing "." or ":", or "localhost", is lowercased (hostnames are case-insensitive, and it stays a host);
+//   - an uppercase single-label host ("AIRBYTE/x") is refused: as written the runtime reads it as a registry, but
+//     lowercased it would be a Docker Hub namespace;
+//   - Docker Hub's endpoints registry-1.docker.io and index.docker.io become docker.io.
+//
+// Tag and digest are kept. It is applied to images and to deny-list entries alike.
+func canonicalizeNamed(named reference.Named) (reference.Named, error) {
+	domain := reference.Domain(named)
+	host := strings.ToLower(domain)
+	if host != domain && !strings.ContainsAny(host, ".:") && host != "localhost" {
+		return nil, fmt.Errorf("registry host %q is ambiguous: refused", domain)
+	}
+	if host == "registry-1.docker.io" || host == "index.docker.io" {
+		host = "docker.io"
+	}
+	if host == domain {
+		return named, nil
+	}
+	s := host + "/" + reference.Path(named)
+	if tagged, ok := named.(reference.Tagged); ok {
+		s += ":" + tagged.Tag()
+	}
+	if digested, ok := named.(reference.Digested); ok {
+		s += "@" + digested.Digest().String()
+	}
+	return reference.ParseNormalizedNamed(s)
+}
+
+// connectorImage is the image reference syncctl gives the Pod: the canonical reference in familiar form
+// ("airbyte/source-file:0.6.3", "gcr.io/org/repo:1.0").
+func connectorImage(named reference.Named) string {
+	return reference.FamiliarString(named)
 }
 
 // connectorRepository returns the repository of a connector reference in familiar form ("airbyte/source-file",
@@ -67,25 +94,38 @@ func connectorRepository(pkg, ver string) (string, error) {
 	return reference.FamiliarName(named), nil
 }
 
-// imageNameForms lists the spellings a policy entry may use for a repository. A Docker Hub repository can be written
-// short ("airbyte/x", "alpine"), with its path ("library/alpine") or with the registry host ("docker.io/airbyte/x",
-// "index.docker.io/library/alpine"). Any other registry is matched only by its full name: dropping the host there
-// would let "evil.example/airbyte/x" match an allowlist entry "airbyte/".
+// imageNameForms lists the spellings an allowlist prefix may use for a canonical repository. A Docker Hub repository
+// can be written short ("airbyte/x", "alpine"), with its path ("library/alpine") or with its host ("docker.io/...";
+// other Docker Hub hosts are folded into docker.io in the prefixes). Any other registry is matched only by its full
+// name: dropping the host there would let "evil.example/airbyte/x" match an allowlist entry "airbyte/".
 func imageNameForms(named reference.Named) []string {
 	if reference.Domain(named) != "docker.io" {
 		return []string{named.Name()}
 	}
 	path := reference.Path(named)
-	forms := []string{reference.FamiliarName(named), path, "docker.io/" + path, "index.docker.io/" + path}
+	forms := []string{reference.FamiliarName(named), path, "docker.io/" + path}
 	if forms[0] == forms[1] {
 		forms = forms[1:]
 	}
 	return forms
 }
 
-// connectorPolicyRefusal applies every connector policy to one task or scheduled sync, in order: a valid tagged
-// reference, SYNC_ALLOWED_IMAGE_PREFIXES, SYNC_DENIED_IMAGES and, when checkConfig is set, the source configuration.
-// It returns the refusal shown to the user ("" when allowed) and a detail for the log.
+// normalizePolicyPrefix brings an allowlist prefix to the canonical spelling: lowercased (registry hosts are
+// case-insensitive and repository paths are lowercase by definition), with Docker Hub's other hosts folded into
+// docker.io. "GCR.IO/org/" therefore matches gcr.io/org/repo.
+func normalizePolicyPrefix(prefix string) string {
+	prefix = strings.ToLower(strings.TrimSpace(prefix))
+	for _, host := range []string{"registry-1.docker.io/", "index.docker.io/"} {
+		if strings.HasPrefix(prefix, host) {
+			return "docker.io/" + strings.TrimPrefix(prefix, host)
+		}
+	}
+	return prefix
+}
+
+// connectorPolicyRefusal applies every connector policy to one task or scheduled sync, in order: a valid canonical
+// tagged reference, SYNC_ALLOWED_IMAGE_PREFIXES, SYNC_DENIED_IMAGES and, when checkConfig is set, the source
+// configuration. It returns the refusal shown to the user ("" when allowed) and a detail for the log.
 func (c *Config) connectorPolicyRefusal(pkg, ver string, credentials json.RawMessage, checkConfig bool) (string, string) {
 	named, err := parseConnectorReference(pkg, ver)
 	if err != nil {
@@ -106,22 +146,31 @@ func (c *Config) connectorPolicyRefusal(pkg, ver string, credentials json.RawMes
 	return "", ""
 }
 
-// imageAllowed applies the SYNC_ALLOWED_IMAGE_PREFIXES prefixes to every spelling of the repository, so an entry
-// written "airbyte/" or "docker.io/airbyte/" keeps matching a package written either way.
+// imageAllowed applies the SYNC_ALLOWED_IMAGE_PREFIXES prefixes, normalised, to every spelling of the canonical
+// repository. An empty setting allows any image; a setting with no usable prefix allows none.
 func (c *Config) imageAllowed(named reference.Named) bool {
-	for _, form := range imageNameForms(named) {
-		if c.sourceImageAllowed(form) {
-			return true
+	if strings.TrimSpace(c.SyncAllowedImagePrefixes) == "" {
+		return true
+	}
+	forms := imageNameForms(named)
+	for _, prefix := range strings.Split(c.SyncAllowedImagePrefixes, ",") {
+		if prefix = normalizePolicyPrefix(prefix); prefix == "" {
+			continue
+		}
+		for _, form := range forms {
+			if strings.HasPrefix(form, prefix) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// imageDenied reports whether the repository is on SYNC_DENIED_IMAGES. Each entry is parsed like an image, so
-// "alpine", "library/alpine" and "docker.io/library/alpine" all name the same repository, and entries are compared
-// by canonical name (any tag on an entry is ignored). Matching is exact: a sibling repository (airbyte/source-file-x)
-// is not denied by an entry for airbyte/source-file; list it explicitly. An entry that does not parse is compared
-// to the repository's spellings as written.
+// imageDenied reports whether the canonical repository is on SYNC_DENIED_IMAGES. Each entry is parsed and
+// canonicalised like an image, so "alpine", "library/alpine", "docker.io/library/alpine" and
+// "registry-1.docker.io/library/alpine" all name the same repository (any tag on an entry is ignored). Matching is
+// exact: a sibling repository (airbyte/source-file-x) is not denied by an entry for airbyte/source-file; list it
+// explicitly. An entry that does not parse is compared, lowercased, to the repository's spellings.
 func (c *Config) imageDenied(named reference.Named) bool {
 	for _, entry := range strings.Split(c.SyncDeniedImages, ",") {
 		entry = strings.ToLower(strings.TrimSpace(entry))
@@ -129,7 +178,7 @@ func (c *Config) imageDenied(named reference.Named) bool {
 			continue
 		}
 		if parsed, err := reference.ParseNormalizedNamed(entry); err == nil {
-			if parsed.Name() == named.Name() {
+			if canonical, err := canonicalizeNamed(parsed); err == nil && canonical.Name() == named.Name() {
 				return true
 			}
 			continue
@@ -147,6 +196,9 @@ func (c *Config) imageDenied(named reference.Named) bool {
 func (c *Config) sourceImageDenied(pkg string) bool {
 	named, err := reference.ParseNormalizedNamed(strings.ToLower(strings.TrimSpace(pkg)))
 	if err != nil {
+		return false
+	}
+	if named, err = canonicalizeNamed(named); err != nil {
 		return false
 	}
 	return c.imageDenied(named)

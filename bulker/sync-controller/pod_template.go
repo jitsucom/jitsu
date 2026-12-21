@@ -123,7 +123,14 @@ func (c *PodCtx) SourceWrapperJSON() ([]byte, error) {
 		return json.Marshal(c.Entry.Source)
 	}
 	if c.Inline != nil && len(c.Inline.Source) > 0 {
-		return c.Inline.Source, nil
+		// Rebuild the inline wrapper instead of forwarding the caller's bytes: decoded with exact keys (the last of
+		// duplicate keys wins) and encoded again, it carries exactly one "credentials", the value the policies checked
+		// (sourceCredentials). Scheduled runs already re-encode their wrapper from the parsed SyncSourceConfig above.
+		var wrapper map[string]json.RawMessage
+		if err := json.Unmarshal(c.Inline.Source, &wrapper); err != nil || wrapper == nil {
+			return nil, fmt.Errorf("inline source config is not a JSON object")
+		}
+		return json.Marshal(wrapper)
 	}
 	return nil, fmt.Errorf("PodCtx has no source config to materialize")
 }
@@ -286,7 +293,13 @@ func (c *Config) sourceImageAllowed(pkg string) bool {
 func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplateSpec {
 	opts := pc.Options()
 	pkg, ver, storageKey := pc.PackageRef()
+	// The Pod pulls the canonical reference the connector policies approved (connectorPolicyRefusal runs before any
+	// Pod or CronJob is built), never the original "<package>:<version>" string, so the runtime cannot read a spelling
+	// differently from the policies. For every image in use this is the same string as before.
 	sourceImage := fmt.Sprintf("%s:%s", pkg, ver)
+	if named, err := parseConnectorReference(pkg, ver); err == nil {
+		sourceImage = connectorImage(named)
+	}
 	databaseURL := utils.NvlString(c.SidecarDatabaseURL, c.DatabaseURL)
 
 	configMount := v1.VolumeMount{Name: "config", MountPath: "/config"}

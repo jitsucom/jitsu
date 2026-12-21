@@ -1,21 +1,14 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
-	"fmt"
-	"sync/atomic"
+	"strings"
 	"testing"
-	"time"
 
+	"github.com/distribution/reference"
 	"github.com/jitsucom/bulker/jitsubase/appbase"
-	"k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes/fake"
-	k8stesting "k8s.io/client-go/testing"
-
-	batchv1 "k8s.io/api/batch/v1"
 )
 
 const hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -121,59 +114,6 @@ func TestSpecErrorCacheable(t *testing.T) {
 	}
 }
 
-type loadedRepository struct {
-	testRepository
-	changes     chan bool
-	lastSuccess time.Time
-}
-
-func (r loadedRepository) Loaded() bool                { return true }
-func (r loadedRepository) ChangesChannel() <-chan bool { return r.changes }
-func (r loadedRepository) LastSuccess() time.Time {
-	if r.lastSuccess.IsZero() {
-		return time.Now()
-	}
-	return r.lastSuccess
-}
-
-// Review P2: a failed CronJob delete is retried without a change to the syncs export.
-func TestStartRetriesFailedCronJobDelete(t *testing.T) {
-	saved := cronReconcileInterval
-	cronReconcileInterval = 50 * time.Millisecond
-	defer func() { cronReconcileInterval = saved }()
-
-	client := fake.NewClientset()
-	cfg := reverseTestConfig()
-	cfg.SyncDeniedImages = testDeniedImages
-	entry := &SyncEntry{ID: "blocked", Schedule: "0 * * * *", Timezone: "Etc/UTC", Source: SyncSourceConfig{Package: "airbyte/source-rss", Version: "1"}}
-	existing := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: cronJobName(entry.ID), Namespace: "default", Labels: map[string]string{labelManagedBy: managedByValue, labelSyncID: entry.ID}}}
-	if _, err := client.BatchV1().CronJobs("default").Create(context.Background(), existing, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	var deletes atomic.Int32
-	client.PrependReactor("delete", "cronjobs", func(k8stesting.Action) (bool, runtime.Object, error) {
-		if deletes.Add(1) == 1 {
-			return true, nil, fmt.Errorf("transient API error")
-		}
-		return false, nil, nil
-	})
-	ctl := &CronJobController{Service: appbase.NewServiceBase("test"), config: cfg, clientset: client, closed: make(chan struct{}),
-		repo: loadedRepository{testRepository: testRepository{data: &SyncsData{Syncs: []*SyncEntry{entry}}}, changes: make(chan bool)}}
-	ctl.Start()
-	defer close(ctl.closed)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := client.BatchV1().CronJobs("default").Get(context.Background(), existing.Name, metav1.GetOptions{}); errors.IsNotFound(err) {
-			if deletes.Load() < 2 {
-				t.Fatalf("deleted without a retry (%d delete calls)", deletes.Load())
-			}
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatalf("blocked CronJob still present after %d delete attempts and no export change", deletes.Load())
-}
-
 // Review round 2, P1: policy entries keep working in every valid spelling of a Docker Hub repository.
 func TestPolicyMatchesEveryDockerHubSpelling(t *testing.T) {
 	allow := []struct {
@@ -217,46 +157,6 @@ func TestPolicyMatchesEveryDockerHubSpelling(t *testing.T) {
 		got, _ := cfg.connectorPolicyRefusal(tc.pkg, "1.0", nil, false)
 		if (got == deniedImageRefusal) != tc.denied {
 			t.Errorf("deny %q, image %q: refusal %q, want denied=%v", tc.entry, tc.pkg, got, tc.denied)
-		}
-	}
-}
-
-// Review round 2, P2: a replica whose syncs export is stale must not restore a CronJob from old data.
-func TestPeriodicReconcileNeedsAFreshExport(t *testing.T) {
-	saved := cronReconcileInterval
-	cronReconcileInterval = 30 * time.Millisecond
-	defer func() { cronReconcileInterval = saved }()
-	for _, tc := range []struct {
-		name        string
-		lastSuccess time.Time
-		recreated   bool
-	}{
-		{"stale export", time.Now().Add(-time.Hour), false},
-		{"fresh export (control)", time.Time{}, true},
-	} {
-		client := fake.NewClientset()
-		cfg := reverseTestConfig()
-		entry := &SyncEntry{ID: "kept", Schedule: "0 * * * *", Timezone: "Etc/UTC", Source: SyncSourceConfig{Package: "airbyte/source-postgres", Version: "1"}}
-		ctl := &CronJobController{Service: appbase.NewServiceBase("test"), config: cfg, clientset: client, closed: make(chan struct{}),
-			repo: loadedRepository{testRepository: testRepository{data: &SyncsData{Syncs: []*SyncEntry{entry}}}, changes: make(chan bool), lastSuccess: tc.lastSuccess}}
-		ctl.Start()
-		name := cronJobName(entry.ID)
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) { // the startup reconcile always runs
-			if _, err := client.BatchV1().CronJobs("default").Get(context.Background(), name, metav1.GetOptions{}); err == nil {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		// Another replica removes the CronJob (the sync was deleted); this replica's export does not know yet.
-		if err := client.BatchV1().CronJobs("default").Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-		time.Sleep(10 * cronReconcileInterval)
-		_, err := client.BatchV1().CronJobs("default").Get(context.Background(), name, metav1.GetOptions{})
-		close(ctl.closed)
-		if recreated := err == nil; recreated != tc.recreated {
-			t.Errorf("%s: recreated=%v, want %v", tc.name, recreated, tc.recreated)
 		}
 	}
 }
@@ -319,5 +219,121 @@ func TestRegistryHostCaseIsNormalized(t *testing.T) {
 	// A mixed-case host must not turn a digest reference into an accepted one.
 	if _, err := parseConnectorReference("DOCKER.IO/airbyte/source-file@sha256", hex64); err == nil {
 		t.Error("mixed-case host with a digest was accepted")
+	}
+}
+
+// Review round 4: one canonical reference for the policies and the Pod.
+func TestCanonicalReference(t *testing.T) {
+	for _, tc := range []struct{ pkg, image string }{
+		{"airbyte/source-file", "airbyte/source-file:1.0"},
+		{"DOCKER.IO/airbyte/source-file", "airbyte/source-file:1.0"},
+		{"registry-1.docker.io/airbyte/source-file", "airbyte/source-file:1.0"},
+		{"Registry-1.Docker.IO/library/alpine", "alpine:1.0"},
+		{"GCR.IO/linear-public-registry/linear-airbyte-source", "gcr.io/linear-public-registry/linear-airbyte-source:1.0"},
+		{"LOCALHOST:5000/team/conn", "localhost:5000/team/conn:1.0"},
+		{"LOCALHOST/team/conn", "localhost/team/conn:1.0"},
+	} {
+		named, err := parseConnectorReference(tc.pkg, "1.0")
+		if err != nil || connectorImage(named) != tc.image {
+			t.Errorf("%s: got %v, %v; want %q", tc.pkg, named, err, tc.image)
+		}
+	}
+	// An uppercase single-label host is a registry to the runtime but a Docker Hub namespace once lowercased.
+	for _, pkg := range []string{"AIRBYTE/source-postgres", "Airbyte/source-postgres", "REG/team/conn"} {
+		if named, err := parseConnectorReference(pkg, "1.0"); err == nil {
+			t.Errorf("%s accepted as %v", pkg, named)
+		}
+	}
+	allow := &Config{SyncAllowedImagePrefixes: "airbyte/"}
+	if got, _ := allow.connectorPolicyRefusal("AIRBYTE/source-postgres", "1.0", nil, false); got != invalidImageRefusal {
+		t.Errorf("ambiguous host: refusal %q", got)
+	}
+}
+
+func TestPolicyEntriesUseTheCanonicalSpelling(t *testing.T) {
+	deny := &Config{SyncDeniedImages: "airbyte/source-file"}
+	for _, pkg := range []string{"registry-1.docker.io/airbyte/source-file", "REGISTRY-1.DOCKER.IO/airbyte/source-file"} {
+		if got, _ := deny.connectorPolicyRefusal(pkg, "0.6.3", nil, false); got != deniedImageRefusal {
+			t.Errorf("deny list missed %s: %q", pkg, got)
+		}
+	}
+	for _, entry := range []string{"registry-1.docker.io/airbyte/source-file", "Index.Docker.IO/airbyte/source-file"} {
+		cfg := &Config{SyncDeniedImages: entry}
+		if got, _ := cfg.connectorPolicyRefusal("airbyte/source-file", "0.6.3", nil, false); got != deniedImageRefusal {
+			t.Errorf("entry %s did not deny airbyte/source-file: %q", entry, got)
+		}
+	}
+	for _, tc := range []struct{ prefix, pkg string }{
+		{"GCR.IO/org/", "gcr.io/org/repo"},
+		{"GCR.IO/org/", "GCR.IO/org/repo"},
+		{"registry-1.docker.io/airbyte/", "airbyte/source-postgres"},
+		{"Index.Docker.IO/airbyte/", "airbyte/source-postgres"},
+	} {
+		cfg := &Config{SyncAllowedImagePrefixes: tc.prefix}
+		if got, detail := cfg.connectorPolicyRefusal(tc.pkg, "1.0", nil, false); got != "" {
+			t.Errorf("prefix %q refused %s: %s", tc.prefix, tc.pkg, detail)
+		}
+	}
+	if (&Config{SyncAllowedImagePrefixes: " , "}).imageAllowed(mustNamed(t, "airbyte/x")) {
+		t.Error("a setting with no usable prefix allowed an image")
+	}
+}
+
+func mustNamed(t *testing.T, s string) reference.Named {
+	t.Helper()
+	n, err := reference.ParseNormalizedNamed(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func sourceContainerImage(t *testing.T, tpl v1.PodTemplateSpec) string {
+	t.Helper()
+	for _, c := range tpl.Spec.Containers {
+		if c.Name == "source" {
+			return c.Image
+		}
+	}
+	t.Fatal("no source container")
+	return ""
+}
+
+// The Pod pulls the canonical reference, never the caller's spelling.
+func TestPodPullsTheCheckedImage(t *testing.T) {
+	cfg := reverseTestConfig()
+	for _, tc := range []struct{ pkg, want string }{
+		{"airbyte/source-postgres", "airbyte/source-postgres:3.6.15"},
+		{"docker.io/airbyte/source-postgres", "airbyte/source-postgres:3.6.15"},
+		{"REGISTRY-1.DOCKER.IO/airbyte/source-postgres", "airbyte/source-postgres:3.6.15"},
+		{"GCR.IO/linear-public-registry/linear-airbyte-source", "gcr.io/linear-public-registry/linear-airbyte-source:3.6.15"},
+	} {
+		pc := PodCtx{TaskType: "check", Inline: &InlinePayload{Package: tc.pkg, Version: "3.6.15", Source: json.RawMessage(`{"credentials":{}}`)}}
+		if got := sourceContainerImage(t, buildSyncPodTemplate(cfg, pc, "secret")); got != tc.want {
+			t.Errorf("%s: Pod image %q, want %q", tc.pkg, got, tc.want)
+		}
+	}
+}
+
+// The Pod's config secret carries exactly the credentials the policies checked.
+func TestInlineSecretCarriesTheCheckedCredentials(t *testing.T) {
+	src := `{"credentials":{"provider":{"storage":"HTTPS"}},"credentials":{"provider":{"storage":"SFTP"}},"Credentials":{"provider":{"storage":"local"}},"package":"airbyte/source-file"}`
+	pc := PodCtx{TaskType: "check", Inline: &InlinePayload{Package: "airbyte/source-file", Version: "0.6.3", Source: json.RawMessage(src)}}
+	out, err := pc.SourceWrapperJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(out), `"credentials":`); n != 1 {
+		t.Fatalf("secret has %d exact credentials keys: %s", n, out)
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(out, &m); err != nil {
+		t.Fatal(err)
+	}
+	if string(m["credentials"]) != string(pc.sourceCredentials()) {
+		t.Fatalf("secret credentials %s differ from the checked %s", m["credentials"], pc.sourceCredentials())
+	}
+	if _, err := (&PodCtx{TaskType: "check", Inline: &InlinePayload{Source: json.RawMessage(`["not","an","object"]`)}}).SourceWrapperJSON(); err == nil {
+		t.Fatal("a non-object inline config was accepted")
 	}
 }

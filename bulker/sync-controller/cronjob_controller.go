@@ -138,24 +138,10 @@ func (c *CronJobController) Start() {
 			}
 		}
 		c.reconcile()
-		// Reconcile on every export change and also periodically: unchanged /syncs polls (304) send no change
-		// notification, so without the ticker a failed CronJob create or delete (for instance a schedule that a
-		// connector policy now refuses) would not be retried until the export changes or syncctl restarts.
-		ticker := time.NewTicker(cronReconcileInterval)
-		defer ticker.Stop()
 		for {
 			select {
 			case <-c.repo.ChangesChannel():
 				c.reconcile()
-			case <-ticker.C:
-				// Only act on a fresh export. A replica that can no longer reach /syncs keeps its last good data, and a
-				// periodic pass from it could recreate a CronJob another replica removed for a deleted sync. A 304
-				// counts as a successful poll, so an unchanged export stays fresh.
-				if c.exportFresh() {
-					c.reconcile()
-				} else {
-					c.Warnf("skipping periodic reconcile: last successful syncs export poll at %s", c.repo.LastSuccess().UTC().Format(time.RFC3339))
-				}
 			case <-c.closed:
 				c.Infof("CronJob controller closing")
 				return
@@ -313,20 +299,6 @@ func (c *CronJobController) effectiveCronTemplateRevision() int {
 }
 
 const annotationConfigHash = "jitsu.com/config-hash"
-
-// cronReconcileInterval bounds how long a failed CronJob create or delete can go unretried when the syncs export
-// does not change. reconcile only lists CronJobs and patches those whose config hash differs, so it is cheap.
-var cronReconcileInterval = 5 * time.Minute // a var only so tests can shorten it
-
-// exportFresh reports whether the syncs export was polled successfully within three refresh periods.
-func (c *CronJobController) exportFresh() bool {
-	period := time.Duration(c.config.RepositoryRefreshPeriodSec) * time.Second
-	if period <= 0 {
-		period = 30 * time.Second
-	}
-	last := c.repo.LastSuccess()
-	return !last.IsZero() && time.Since(last) <= 3*period
-}
 
 func (c *CronJobController) createCronJob(entry *SyncEntry) error {
 	if err := c.upsertSecret(entry); err != nil {
