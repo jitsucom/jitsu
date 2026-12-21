@@ -123,11 +123,18 @@ func TestSpecErrorCacheable(t *testing.T) {
 
 type loadedRepository struct {
 	testRepository
-	changes chan bool
+	changes     chan bool
+	lastSuccess time.Time
 }
 
 func (r loadedRepository) Loaded() bool                { return true }
 func (r loadedRepository) ChangesChannel() <-chan bool { return r.changes }
+func (r loadedRepository) LastSuccess() time.Time {
+	if r.lastSuccess.IsZero() {
+		return time.Now()
+	}
+	return r.lastSuccess
+}
 
 // Review P2: a failed CronJob delete is retried without a change to the syncs export.
 func TestStartRetriesFailedCronJobDelete(t *testing.T) {
@@ -165,4 +172,91 @@ func TestStartRetriesFailedCronJobDelete(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("blocked CronJob still present after %d delete attempts and no export change", deletes.Load())
+}
+
+// Review round 2, P1: policy entries keep working in every valid spelling of a Docker Hub repository.
+func TestPolicyMatchesEveryDockerHubSpelling(t *testing.T) {
+	allow := []struct {
+		prefixes, pkg string
+		allowed       bool
+	}{
+		{"docker.io/airbyte/", "airbyte/source-postgres", true},
+		{"docker.io/airbyte/", "docker.io/airbyte/source-postgres", true},
+		{"index.docker.io/airbyte/", "airbyte/source-postgres", true},
+		{"airbyte/", "docker.io/airbyte/source-postgres", true},
+		{"docker.io/", "alpine", true},
+		{"library/", "alpine", true},
+		{"airbyte/", "evil.example/airbyte/source-github", false}, // another registry never matches by path alone
+		{"docker.io/", "gcr.io/org/repo", false},
+		{"gcr.io/linear-public-registry/linear-airbyte-source", "gcr.io/linear-public-registry/linear-airbyte-source", true},
+		{"linear-public-registry/", "gcr.io/linear-public-registry/linear-airbyte-source", false},
+	}
+	for _, tc := range allow {
+		cfg := &Config{SyncAllowedImagePrefixes: tc.prefixes}
+		got, detail := cfg.connectorPolicyRefusal(tc.pkg, "1.0", nil, false)
+		if (got == "") != tc.allowed {
+			t.Errorf("allowlist %q, image %q: refusal %q (%s), want allowed=%v", tc.prefixes, tc.pkg, got, detail, tc.allowed)
+		}
+	}
+	deny := []struct {
+		entry, pkg string
+		denied     bool
+	}{
+		{"docker.io/library/alpine", "alpine", true},
+		{"library/alpine", "alpine", true},
+		{"alpine", "docker.io/library/alpine", true},
+		{"index.docker.io/library/alpine", "alpine", true},
+		{"docker.io/airbyte/source-file", "airbyte/source-file", true},
+		{"airbyte/source-file:0.6.3", "airbyte/source-file", true}, // a tag on an entry is ignored
+		{"airbyte/source-file", "airbyte/source-file-v2", false},
+		{"gcr.io/linear-public-registry/linear-airbyte-source", "gcr.io/linear-public-registry/linear-airbyte-source", true},
+		{"linear-public-registry/linear-airbyte-source", "gcr.io/linear-public-registry/linear-airbyte-source", false}, // other registry
+	}
+	for _, tc := range deny {
+		cfg := &Config{SyncDeniedImages: tc.entry}
+		got, _ := cfg.connectorPolicyRefusal(tc.pkg, "1.0", nil, false)
+		if (got == deniedImageRefusal) != tc.denied {
+			t.Errorf("deny %q, image %q: refusal %q, want denied=%v", tc.entry, tc.pkg, got, tc.denied)
+		}
+	}
+}
+
+// Review round 2, P2: a replica whose syncs export is stale must not restore a CronJob from old data.
+func TestPeriodicReconcileNeedsAFreshExport(t *testing.T) {
+	saved := cronReconcileInterval
+	cronReconcileInterval = 30 * time.Millisecond
+	defer func() { cronReconcileInterval = saved }()
+	for _, tc := range []struct {
+		name        string
+		lastSuccess time.Time
+		recreated   bool
+	}{
+		{"stale export", time.Now().Add(-time.Hour), false},
+		{"fresh export (control)", time.Time{}, true},
+	} {
+		client := fake.NewClientset()
+		cfg := reverseTestConfig()
+		entry := &SyncEntry{ID: "kept", Schedule: "0 * * * *", Timezone: "Etc/UTC", Source: SyncSourceConfig{Package: "airbyte/source-postgres", Version: "1"}}
+		ctl := &CronJobController{Service: appbase.NewServiceBase("test"), config: cfg, clientset: client, closed: make(chan struct{}),
+			repo: loadedRepository{testRepository: testRepository{data: &SyncsData{Syncs: []*SyncEntry{entry}}}, changes: make(chan bool), lastSuccess: tc.lastSuccess}}
+		ctl.Start()
+		name := cronJobName(entry.ID)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) { // the startup reconcile always runs
+			if _, err := client.BatchV1().CronJobs("default").Get(context.Background(), name, metav1.GetOptions{}); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		// Another replica removes the CronJob (the sync was deleted); this replica's export does not know yet.
+		if err := client.BatchV1().CronJobs("default").Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		time.Sleep(10 * cronReconcileInterval)
+		_, err := client.BatchV1().CronJobs("default").Get(context.Background(), name, metav1.GetOptions{})
+		close(ctl.closed)
+		if recreated := err == nil; recreated != tc.recreated {
+			t.Errorf("%s: recreated=%v, want %v", tc.name, recreated, tc.recreated)
+		}
+	}
 }

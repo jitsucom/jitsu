@@ -27,36 +27,63 @@ var policyRefusals = map[string]bool{
 	invalidImageRefusal: true, imageNotAllowedRefusal: true, deniedImageRefusal: true, localStorageRefusal: true,
 }
 
-// connectorRepository parses the image reference the Pod will pull (pod_template.go builds it as "<package>:<version>")
-// and returns its repository in familiar form ("airbyte/source-file", "gcr.io/org/repo"). Every policy is checked
-// against this value, so what is checked is exactly what Kubernetes pulls. Digest references are refused: a package
-// ending in "@sha256" with a hex "version" would otherwise name one repository to the policies and another to Kubernetes.
-func connectorRepository(pkg, ver string) (string, error) {
+// parseConnectorReference parses the image reference the Pod will pull (pod_template.go builds it as
+// "<package>:<version>"). Every policy is checked against the result, so what is checked is exactly what Kubernetes
+// pulls. Digest references are refused: a package ending in "@sha256" with a hex "version" would otherwise name one
+// repository to the policies and another to Kubernetes. The tag must be exactly the version.
+func parseConnectorReference(pkg, ver string) (reference.Named, error) {
 	named, err := reference.ParseNormalizedNamed(pkg + ":" + ver)
 	if err != nil {
-		return "", fmt.Errorf("image %q is not a valid reference: %v", pkg+":"+ver, err)
+		return nil, fmt.Errorf("image %q is not a valid reference: %v", pkg+":"+ver, err)
 	}
 	if _, digested := named.(reference.Digested); digested {
-		return "", fmt.Errorf("image %q uses a digest; connectors must be referenced by tag", pkg+":"+ver)
+		return nil, fmt.Errorf("image %q uses a digest; connectors must be referenced by tag", pkg+":"+ver)
 	}
 	if tagged, ok := named.(reference.Tagged); !ok || tagged.Tag() != ver {
-		return "", fmt.Errorf("image %q does not end in the version tag %q", pkg+":"+ver, ver)
+		return nil, fmt.Errorf("image %q does not end in the version tag %q", pkg+":"+ver, ver)
+	}
+	return named, nil
+}
+
+// connectorRepository returns the repository of a connector reference in familiar form ("airbyte/source-file",
+// "gcr.io/org/repo").
+func connectorRepository(pkg, ver string) (string, error) {
+	named, err := parseConnectorReference(pkg, ver)
+	if err != nil {
+		return "", err
 	}
 	return reference.FamiliarName(named), nil
+}
+
+// imageNameForms lists the spellings a policy entry may use for a repository. A Docker Hub repository can be written
+// short ("airbyte/x", "alpine"), with its path ("library/alpine") or with the registry host ("docker.io/airbyte/x",
+// "index.docker.io/library/alpine"). Any other registry is matched only by its full name: dropping the host there
+// would let "evil.example/airbyte/x" match an allowlist entry "airbyte/".
+func imageNameForms(named reference.Named) []string {
+	if reference.Domain(named) != "docker.io" {
+		return []string{named.Name()}
+	}
+	path := reference.Path(named)
+	forms := []string{reference.FamiliarName(named), path, "docker.io/" + path, "index.docker.io/" + path}
+	if forms[0] == forms[1] {
+		forms = forms[1:]
+	}
+	return forms
 }
 
 // connectorPolicyRefusal applies every connector policy to one task or scheduled sync, in order: a valid tagged
 // reference, SYNC_ALLOWED_IMAGE_PREFIXES, SYNC_DENIED_IMAGES and, when checkConfig is set, the source configuration.
 // It returns the refusal shown to the user ("" when allowed) and a detail for the log.
 func (c *Config) connectorPolicyRefusal(pkg, ver string, credentials json.RawMessage, checkConfig bool) (string, string) {
-	repo, err := connectorRepository(pkg, ver)
+	named, err := parseConnectorReference(pkg, ver)
 	if err != nil {
 		return invalidImageRefusal, err.Error()
 	}
-	if !c.sourceImageAllowed(repo) {
+	repo := reference.FamiliarName(named)
+	if !c.imageAllowed(named) {
 		return imageNotAllowedRefusal, fmt.Sprintf("image %q is not allowed by SYNC_ALLOWED_IMAGE_PREFIXES", repo)
 	}
-	if c.sourceImageDenied(repo) {
+	if c.imageDenied(named) {
 		return deniedImageRefusal, fmt.Sprintf("image %q is denied by SYNC_DENIED_IMAGES", repo)
 	}
 	if checkConfig {
@@ -67,30 +94,50 @@ func (c *Config) connectorPolicyRefusal(pkg, ver string, credentials json.RawMes
 	return "", ""
 }
 
-// sourceImageDenied reports whether a repository is on SYNC_DENIED_IMAGES. Matching is exact after normalisation, so a
-// sibling repository (airbyte/source-file-x) is not denied by an entry for airbyte/source-file; list it explicitly.
-func (c *Config) sourceImageDenied(repo string) bool {
-	if strings.TrimSpace(c.SyncDeniedImages) == "" {
-		return false
-	}
-	normalized := normalizeImageName(repo)
-	for _, denied := range strings.Split(c.SyncDeniedImages, ",") {
-		if denied = normalizeImageName(denied); denied != "" && denied == normalized {
+// imageAllowed applies the SYNC_ALLOWED_IMAGE_PREFIXES prefixes to every spelling of the repository, so an entry
+// written "airbyte/" or "docker.io/airbyte/" keeps matching a package written either way.
+func (c *Config) imageAllowed(named reference.Named) bool {
+	for _, form := range imageNameForms(named) {
+		if c.sourceImageAllowed(form) {
 			return true
 		}
 	}
 	return false
 }
 
-// normalizeImageName lowercases, trims and drops the default Docker Hub registry host, so "docker.io/airbyte/x" and
-// "airbyte/x" name the same image. It is applied to deny-list entries; repositories already come from
-// connectorRepository in familiar form.
-func normalizeImageName(name string) string {
-	name = strings.ToLower(strings.TrimSpace(name))
-	for _, host := range []string{"index.docker.io/", "docker.io/"} {
-		name = strings.TrimPrefix(name, host)
+// imageDenied reports whether the repository is on SYNC_DENIED_IMAGES. Each entry is parsed like an image, so
+// "alpine", "library/alpine" and "docker.io/library/alpine" all name the same repository, and entries are compared
+// by canonical name (any tag on an entry is ignored). Matching is exact: a sibling repository (airbyte/source-file-x)
+// is not denied by an entry for airbyte/source-file; list it explicitly. An entry that does not parse is compared
+// to the repository's spellings as written.
+func (c *Config) imageDenied(named reference.Named) bool {
+	for _, entry := range strings.Split(c.SyncDeniedImages, ",") {
+		entry = strings.ToLower(strings.TrimSpace(entry))
+		if entry == "" {
+			continue
+		}
+		if parsed, err := reference.ParseNormalizedNamed(entry); err == nil {
+			if parsed.Name() == named.Name() {
+				return true
+			}
+			continue
+		}
+		for _, form := range imageNameForms(named) {
+			if entry == form {
+				return true
+			}
+		}
 	}
-	return name
+	return false
+}
+
+// sourceImageDenied reports whether a package name is on SYNC_DENIED_IMAGES, ignoring case and surrounding spaces.
+func (c *Config) sourceImageDenied(pkg string) bool {
+	named, err := reference.ParseNormalizedNamed(strings.ToLower(strings.TrimSpace(pkg)))
+	if err != nil {
+		return false
+	}
+	return c.imageDenied(named)
 }
 
 // sourceConfigRefusal returns a non-empty reason when a source's configuration must not be run. It complements the
