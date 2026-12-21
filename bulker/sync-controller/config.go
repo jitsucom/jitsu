@@ -57,15 +57,19 @@ type Config struct {
 	// SYNCCTL_CRON_TEMPLATE_REVISION. 0 (unset) keeps the compiled-in constant.
 	CronTemplateRevision int `mapstructure:"CRON_TEMPLATE_REVISION" default:"0"`
 
-	// SyncAllowedImagePrefixes, when set, restricts connector images (the sync's source package) to those starting with
-	// one of the comma-separated prefixes, e.g. "airbyte/,jitsucom/". Empty allows any image. The console UI blocks
-	// custom images, but syncctl is the component that actually starts the container, so the check lives here too.
+	// SyncAllowedImagePrefixes, when set, restricts connector images (the sync's source package), comma separated, with
+	// the console's semantics: an entry ending in "/" grants a namespace ("airbyte/,jitsucom/"), any other entry grants
+	// exactly one repository ("gcr.io/linear-public-registry/linear-airbyte-source"). Empty allows any image. The console
+	// checks the same setting, but syncctl is the component that actually starts the container, so the check lives here
+	// too and also covers schedules that never pass through the console again.
 	SyncAllowedImagePrefixes string `mapstructure:"SYNC_ALLOWED_IMAGE_PREFIXES"`
 
-	// SyncDeniedImages lists connector packages that must never be started, comma separated and matched exactly
-	// (ignoring case, surrounding spaces and a docker.io/ or index.docker.io/ prefix), e.g.
-	// "airbyte/source-file,airbyte/source-declarative-manifest". It applies to every task type, spec included, and
-	// overrides SyncAllowedImagePrefixes: an image inside an allowed namespace can still be denied. Empty denies nothing.
+	// SyncDeniedImages lists connector repositories that must never be started, comma separated, read exactly as the
+	// console reads them (webapps/console/lib/server/connector-images.ts): case, spaces, a tag or digest and the Docker
+	// Hub spelling (docker.io, index.docker.io, registry-1.docker.io, library/, port :443) are ignored, and matching is
+	// exact per repository. It applies to every task type, spec included, and overrides SyncAllowedImagePrefixes. Empty
+	// denies nothing. Without SyncAllowedImagePrefixes it is not a security boundary: any other image can still run,
+	// including a copy of a denied connector under another name (syncctl warns at startup).
 	SyncDeniedImages string `mapstructure:"SYNC_DENIED_IMAGES"`
 
 	// SyncFastShutdownIDs enables sentinel-based connector termination for these sync IDs (comma separated).

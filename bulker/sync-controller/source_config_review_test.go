@@ -439,12 +439,12 @@ func TestEveryRegistryHostSpellingIsOneHost(t *testing.T) {
 		prefix, pkg string
 		allowed     bool
 	}{
-		{"registry-1.docker.io", "airbyte/source-postgres", true},
+		{"registry-1.docker.io", "airbyte/source-postgres", false}, // no "/": one repository, as in the console
 		{"registry-1.docker.io/", "airbyte/source-postgres", true},
 		{"REGISTRY-1.DOCKER.IO:443/airbyte/", "airbyte/source-postgres", true},
 		{"docker.io:443/", "alpine", true},
 		{"gcr.io:443/org/", "gcr.io/org/repo", true},
-		{"gcr.io", "gcr.io/org/repo", true},
+		{"gcr.io", "gcr.io/org/repo", false},         // no "/": one repository, as in the console
 		{"gcr.io", "gcr.ioevil.com/org/repo", false}, // a bare host grants that registry only
 		{"registry-1.docker.io", "gcr.io/org/repo", false},
 		{"reg:443/", "reg:443/team/conn", true},
@@ -456,5 +456,71 @@ func TestEveryRegistryHostSpellingIsOneHost(t *testing.T) {
 		if (got == "") != tc.allowed {
 			t.Errorf("prefix %q, image %q: refusal %q (%s), want allowed=%v", tc.prefix, tc.pkg, got, detail, tc.allowed)
 		}
+	}
+}
+
+// Independent review: syncctl reads SYNC_ALLOWED_IMAGE_PREFIXES and SYNC_DENIED_IMAGES exactly as the console does
+// (webapps/console/lib/server/connector-images.ts), so the two gates never disagree on one setting.
+func TestPolicyEntriesMatchTheConsole(t *testing.T) {
+	linear := "gcr.io/linear-public-registry/linear-airbyte-source"
+	allow := []struct {
+		entries, pkg string
+		allowed      bool
+	}{
+		{linear, linear, true},
+		{linear, linear + "-evil", false},             // an entry without "/" grants exactly one repository
+		{linear, linear + "/sub", false},              //
+		{"airbyte/", "airbyte/source-postgres", true}, // a trailing "/" grants a namespace
+		{"airbyte/source-postgres", "airbyte/source-postgres", true},
+		{"airbyte/source-postgres", "airbyte/source-postgres-strict", false},
+		{"airbyte/source-postgres:3.6.15", "airbyte/source-postgres", false}, // a tagged entry is not a repository
+		{"localhost", "localhost:5000/x", false},
+		{"localhost:5000/", "localhost:5000/x", true},
+	}
+	for _, tc := range allow {
+		cfg := &Config{SyncAllowedImagePrefixes: tc.entries}
+		if got, detail := cfg.connectorPolicyRefusal(tc.pkg, "1.0", nil, false); (got == "") != tc.allowed {
+			t.Errorf("allow %q, image %q: refusal %q (%s), want allowed=%v", tc.entries, tc.pkg, got, detail, tc.allowed)
+		}
+	}
+	for _, entry := range []string{"airbyte/source-file:*", "airbyte/source-file@latest", "airbyte/source-file:0.5.0", "AIRBYTE/SOURCE-FILE", "docker.io/airbyte/source-file@sha256:" + hex64} {
+		cfg := &Config{SyncDeniedImages: entry}
+		if got, _ := cfg.connectorPolicyRefusal("airbyte/source-file", "0.5.0", nil, false); got != deniedImageRefusal {
+			t.Errorf("deny entry %q did not deny airbyte/source-file: %q", entry, got)
+		}
+	}
+	if got, _ := (&Config{SyncDeniedImages: "localhost:5000/x"}).connectorPolicyRefusal("localhost:5000/x", "1", nil, false); got != deniedImageRefusal {
+		t.Errorf("a deny entry with a registry port lost its port: %q", got)
+	}
+}
+
+// Independent review, F1: the local-storage check matches airbyte/source-file on any registry.
+func TestLocalStorageRefusedOnMirrors(t *testing.T) {
+	local := json.RawMessage(`{"provider":{"storage":"local"},"url":"/proc/self/environ"}`)
+	cfg := &Config{}
+	for _, pkg := range []string{"mirror.gcr.io/airbyte/source-file", "registry.hub.docker.com/airbyte/source-file", "localhost:5000/airbyte/source-file-secure"} {
+		if got, _ := cfg.connectorPolicyRefusal(pkg, "0.5.0", local, true); got != localStorageRefusal {
+			t.Errorf("%s with local storage: refusal %q", pkg, got)
+		}
+	}
+	if got, _ := cfg.connectorPolicyRefusal("mirror.gcr.io/other/source-file", "0.5.0", local, true); got != "" {
+		t.Errorf("a different namespace was treated as source-file: %q", got)
+	}
+}
+
+// Independent review, F2 and the deny-only case: configuration that does not do what it appears to is reported.
+func TestConnectorPolicyWarnings(t *testing.T) {
+	prod := &Config{SyncAllowedImagePrefixes: "airbyte/,jitsucom/,gcr.io/linear-public-registry/linear-airbyte-source",
+		SyncDeniedImages: "airbyte/source-declarative-manifest,airbyte/source-file,airbyte/source-file-secure,airbyte/source-rss,airbyte/source-scaffold-source-http,airbyte/source-python-http-tutorial"}
+	if w := prod.connectorPolicyWarnings(); len(w) != 0 {
+		t.Fatalf("prod configuration produced warnings: %v", w)
+	}
+	bad := &Config{SyncAllowedImagePrefixes: "BuildRegistry/,airbyte/x:1,airbyte/", SyncDeniedImages: "airbyte/source-file/,Bad Entry"}
+	if w := bad.connectorPolicyWarnings(); len(w) != 4 {
+		t.Fatalf("want 4 warnings (ambiguous prefix, tagged entry, two unparsable denials), got %d: %v", len(w), w)
+	}
+	denyOnly := &Config{SyncDeniedImages: "airbyte/source-file"}
+	if w := denyOnly.connectorPolicyWarnings(); len(w) != 1 || !strings.Contains(w[0], "not a security boundary") {
+		t.Fatalf("deny list without an allowlist: %v", w)
 	}
 }

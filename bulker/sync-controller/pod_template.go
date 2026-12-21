@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/distribution/reference"
 	"os"
 	"regexp"
 	"strconv"
@@ -272,15 +273,18 @@ func (c *Config) syncFastShutdownEnabled(syncID string) bool {
 // sourceImageAllowed reports whether a connector image may be started. With SYNC_ALLOWED_IMAGE_PREFIXES unset every
 // image is allowed.
 func (c *Config) sourceImageAllowed(pkg string) bool {
+	// One meaning everywhere: the same rules connectorPolicyRefusal applies (see imageAllowed).
 	if strings.TrimSpace(c.SyncAllowedImagePrefixes) == "" {
 		return true
 	}
-	for _, prefix := range strings.Split(c.SyncAllowedImagePrefixes, ",") {
-		if prefix = strings.TrimSpace(prefix); prefix != "" && strings.HasPrefix(pkg, prefix) {
-			return true
-		}
+	named, err := reference.ParseNormalizedNamed(strings.ToLower(strings.TrimSpace(pkg)))
+	if err != nil {
+		return false
 	}
-	return false
+	if named, err = canonicalizeNamed(named); err != nil {
+		return false
+	}
+	return c.imageAllowed(named)
 }
 
 // buildSyncPodTemplate is the single source of truth for the autonomous

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/distribution/reference"
@@ -192,50 +193,119 @@ func (c *Config) connectorPolicyRefusal(pkg, ver string, credentials json.RawMes
 	return "", ""
 }
 
-// imageAllowed applies the SYNC_ALLOWED_IMAGE_PREFIXES prefixes, normalised, to every spelling of the canonical
-// repository. An empty setting allows any image; a setting with no usable prefix allows none.
+// imageAllowed applies SYNC_ALLOWED_IMAGE_PREFIXES with the console's semantics (webapps/console/lib/server/
+// connector-images.ts), so the two gates never disagree on the same setting: an entry ending in "/" grants a
+// namespace (matched as a prefix against every spelling of the canonical repository), and any other entry grants
+// exactly one repository. An empty setting allows any image; a setting with no usable entry allows none.
 func (c *Config) imageAllowed(named reference.Named) bool {
 	if strings.TrimSpace(c.SyncAllowedImagePrefixes) == "" {
 		return true
 	}
 	forms := imageNameForms(named)
-	for _, prefix := range strings.Split(c.SyncAllowedImagePrefixes, ",") {
-		if prefix = normalizePolicyPrefix(prefix); prefix == "" {
+	for _, entry := range strings.Split(c.SyncAllowedImagePrefixes, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
 			continue
 		}
-		for _, form := range forms {
-			if strings.HasPrefix(form, prefix) {
-				return true
+		if strings.HasSuffix(entry, "/") {
+			prefix := normalizePolicyPrefix(entry)
+			if prefix == "" {
+				continue
 			}
+			for _, form := range forms {
+				if strings.HasPrefix(form, prefix) {
+					return true
+				}
+			}
+			continue
+		}
+		if repo, ok := allowedRepository(entry); ok && repo.Name() == named.Name() {
+			return true
 		}
 	}
 	return false
 }
 
-// imageDenied reports whether the canonical repository is on SYNC_DENIED_IMAGES. Each entry is parsed and
-// canonicalised like an image, so "alpine", "library/alpine", "docker.io/library/alpine" and
-// "registry-1.docker.io/library/alpine" all name the same repository (any tag on an entry is ignored). Matching is
-// exact: a sibling repository (airbyte/source-file-x) is not denied by an entry for airbyte/source-file; list it
-// explicitly. An entry that does not parse is compared, lowercased, to the repository's spellings.
+// allowedRepository parses an allowlist entry that names one repository. An entry with a tag or digest is not a
+// repository and grants nothing, as in the console.
+func allowedRepository(entry string) (reference.Named, bool) {
+	named, err := reference.ParseNormalizedNamed(strings.ToLower(strings.TrimSpace(entry)))
+	if err != nil {
+		return nil, false
+	}
+	if _, tagged := named.(reference.Tagged); tagged {
+		return nil, false
+	}
+	if _, digested := named.(reference.Digested); digested {
+		return nil, false
+	}
+	canonical, err := canonicalizeNamed(named)
+	return canonical, err == nil
+}
+
+// imageDenied reports whether the canonical repository is on SYNC_DENIED_IMAGES. Entries are read like the
+// console reads them: a denial applies to every version, so "@digest" and a trailing ":tag" are dropped (a registry
+// port is kept), then the entry is parsed and canonicalised like an image. "alpine", "library/alpine:3",
+// "docker.io/library/alpine@latest" and "registry-1.docker.io/library/alpine" all deny the same repository. Matching
+// is exact: a sibling repository (airbyte/source-file-x) is not denied by an entry for airbyte/source-file; list it
+// explicitly. An entry that still does not parse is ignored and reported by connectorPolicyWarnings.
 func (c *Config) imageDenied(named reference.Named) bool {
 	for _, entry := range strings.Split(c.SyncDeniedImages, ",") {
-		entry = strings.ToLower(strings.TrimSpace(entry))
-		if entry == "" {
-			continue
-		}
-		if parsed, err := reference.ParseNormalizedNamed(entry); err == nil {
-			if canonical, err := canonicalizeNamed(parsed); err == nil && canonical.Name() == named.Name() {
-				return true
-			}
-			continue
-		}
-		for _, form := range imageNameForms(named) {
-			if entry == form {
-				return true
-			}
+		if denied, ok := deniedRepository(entry); ok && denied.Name() == named.Name() {
+			return true
 		}
 	}
 	return false
+}
+
+var trailingTag = regexp.MustCompile(`:[^/]+$`)
+
+// deniedRepository parses a deny-list entry the way the console's deniedRepository does.
+func deniedRepository(entry string) (reference.Named, bool) {
+	entry = strings.ToLower(strings.TrimSpace(entry))
+	entry, _, _ = strings.Cut(entry, "@")
+	entry = trailingTag.ReplaceAllString(entry, "")
+	if entry == "" {
+		return nil, false
+	}
+	named, err := reference.ParseNormalizedNamed(entry)
+	if err != nil {
+		return nil, false
+	}
+	canonical, err := canonicalizeNamed(named)
+	return canonical, err == nil
+}
+
+// connectorPolicyWarnings lists configuration that does not do what it appears to; syncctl logs it at startup.
+func (c *Config) connectorPolicyWarnings() []string {
+	var warnings []string
+	allowSet := strings.TrimSpace(c.SyncAllowedImagePrefixes) != ""
+	for _, entry := range strings.Split(c.SyncAllowedImagePrefixes, ",") {
+		entry = strings.TrimSpace(entry)
+		switch {
+		case entry == "":
+		case strings.HasSuffix(entry, "/") && normalizePolicyPrefix(entry) == "":
+			warnings = append(warnings, fmt.Sprintf("SYNC_ALLOWED_IMAGE_PREFIXES entry %q is ignored: its registry host is ambiguous", entry))
+		case !strings.HasSuffix(entry, "/"):
+			if _, ok := allowedRepository(entry); !ok {
+				warnings = append(warnings, fmt.Sprintf("SYNC_ALLOWED_IMAGE_PREFIXES entry %q is ignored: it is neither a namespace ending in \"/\" nor a repository without a tag", entry))
+			}
+		}
+	}
+	denySet := false
+	for _, entry := range strings.Split(c.SyncDeniedImages, ",") {
+		if strings.TrimSpace(entry) == "" {
+			continue
+		}
+		denySet = true
+		if _, ok := deniedRepository(entry); !ok {
+			warnings = append(warnings, fmt.Sprintf("SYNC_DENIED_IMAGES entry %q is ignored: it is not a repository", strings.TrimSpace(entry)))
+		}
+	}
+	if denySet && !allowSet {
+		warnings = append(warnings, "SYNC_DENIED_IMAGES is set without SYNC_ALLOWED_IMAGE_PREFIXES: any image not listed can still run, including a copy of a denied connector under another name, so the deny list and the source config checks are not a security boundary on their own")
+	}
+	return warnings
 }
 
 // sourceImageDenied reports whether a package name is on SYNC_DENIED_IMAGES, ignoring case and surrounding spaces.
@@ -254,7 +324,12 @@ func (c *Config) sourceImageDenied(pkg string) bool {
 // image policies: they cannot tell storage "local" from "HTTPS", since both run the same image. An unreadable or
 // absent storage is allowed, so a malformed config fails in the connector as it did before.
 func sourceConfigRefusal(repo string, credentials json.RawMessage) string {
-	if !strings.HasPrefix(repo, sourceFilePackagePrefix) {
+	// Match the repository path on any registry: mirror.gcr.io/airbyte/source-file serves the same connector.
+	path := repo
+	if first, rest, found := strings.Cut(repo, "/"); found && (strings.ContainsAny(first, ".:") || first == "localhost") {
+		path = rest
+	}
+	if !strings.HasPrefix(path, sourceFilePackagePrefix) {
 		return ""
 	}
 	storage, ok := sourceFileStorage(credentials)
