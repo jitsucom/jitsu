@@ -742,6 +742,14 @@ export async function verifyAccess(user: SessionUser, workspaceId: string) {
       workspaceId = w.id;
     }
   }
+  return verifyAccessById(user, workspaceId);
+}
+
+// For a stored workspace ID, never reinterpret the value as another workspace's slug.
+export async function verifyAccessById(user: SessionUser, workspaceId: string) {
+  if (isAdminServiceAccount(user)) {
+    return;
+  }
   assertTokenWorkspaceScope(user, workspaceId);
   const userId = requireDefined(user.internalId, `internalId is not defined`);
   if ((await db.prisma().workspaceAccess.count({ where: { userId, workspaceId } })) === 0) {

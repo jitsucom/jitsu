@@ -155,6 +155,134 @@ describe("SyncService", () => {
     expect(res.tasks[syncB.id].task_id).toBe("b-1");
   });
 
+  it("dispatches preflight with the authorized workspace ID even for slug routes and conflicting config", async () => {
+    const { user, workspace } = await seedWorkspace();
+    const { workspace: other } = await seedWorkspace();
+    const sync = await seedSync(workspace.id);
+    const calls: string[][] = [];
+    const capture = ({ request }: { request: Request }) => {
+      const url = new URL(request.url);
+      calls.push([url.pathname, ...url.searchParams.getAll("workspaceId")]);
+      return HttpResponse.json({ ok: true });
+    };
+    server.use(
+      http.post("http://syncctl.test.local/check", capture),
+      http.post("http://syncctl.test.local/discover", capture),
+      http.get("http://syncctl.test.local/spec", capture)
+    );
+    const service = svc();
+    const slug = workspace.slug!;
+    const saved = await service.triggerSourceCheck(user, slug, { serviceId: sync.fromId });
+    expect(saved.pending).toBe(true);
+    expect((await service.getSourceCheckResult(user, slug, saved.storageKey)).pending).toBe(true);
+    const inline = await service.triggerSourceCheck(user, workspace.id, {
+      config: { ...PKG, workspaceId: other.id, credentials: {} },
+      storageKey: `${workspace.id}_inline_test`,
+    });
+    expect(inline.pending).toBe(true);
+    expect((await service.discoverStreams(user, slug, { serviceId: sync.fromId, force: true })).pending).toBe(true);
+    expect((await service.getConnectorSpec(user, slug, { ...PKG, force: true })).pending).toBe(true);
+    await expect(service.getConnectorSpec(user, other.id, { ...PKG, force: true })).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(calls).toEqual([
+      ["/check", workspace.id],
+      ["/check", workspace.id],
+      ["/discover", workspace.id],
+      ["/spec", workspace.id],
+    ]);
+  });
+
+  it.each(["cuid", "legacy"])("prefers an exact %s workspace ID over a colliding slug", async kind => {
+    const { user, workspace } = await seedWorkspace();
+    const other = await seedWorkspace();
+    const prisma = deps().prisma;
+    const id = kind === "cuid" ? workspace.id : `legacy-${workspace.id}`;
+    if (kind === "legacy") {
+      await prisma.workspace.create({
+        data: { id, name: "Legacy workspace", workspaceAccess: { create: { userId: user.internalId! } } },
+      });
+    }
+    await prisma.workspace.update({ where: { id: other.workspace.id }, data: { slug: id } });
+    const dispatched: (string | null)[] = [];
+    server.use(
+      http.get("http://syncctl.test.local/spec", ({ request }) => {
+        dispatched.push(new URL(request.url).searchParams.get("workspaceId"));
+        return HttpResponse.json({ ok: true });
+      })
+    );
+    const service = svc();
+    expect((await service.getConnectorSpec(user, id, { ...PKG, force: true })).pending).toBe(true);
+    await expect(service.getConnectorSpec(other.user, id, { ...PKG, force: true })).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(dispatched).toEqual([id]);
+
+    // Only active IDs take precedence. Check membership again against the slug owner.
+    await prisma.workspace.update({ where: { id }, data: { deleted: true } });
+    await expect(service.getConnectorSpec(user, id, { ...PKG, force: true })).rejects.toMatchObject({
+      status: 403,
+    });
+    expect((await service.getConnectorSpec(other.user, id, { ...PKG, force: true })).pending).toBe(true);
+    expect(dispatched).toEqual([id, other.workspace.id]);
+
+    await prisma.workspace.update({ where: { id: other.workspace.id }, data: { deleted: true } });
+    await expect(service.getConnectorSpec(other.user, id, { ...PKG, force: true })).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(dispatched).toHaveLength(2);
+  });
+
+  it("resolves a CUID-shaped slug before an admin requests a spec", async () => {
+    const { user, workspace } = await seedWorkspace({ admin: true, member: false });
+    const slug = `c${workspace.id.slice(1, 24)}-`;
+    await deps().prisma.workspace.update({ where: { id: workspace.id }, data: { slug } });
+    let dispatched: string | null = null;
+    server.use(
+      http.get("http://syncctl.test.local/spec", ({ request }) => {
+        dispatched = new URL(request.url).searchParams.get("workspaceId");
+        return HttpResponse.json({ ok: true });
+      })
+    );
+    expect((await svc().getConnectorSpec(user, slug, { ...PKG, force: true })).pending).toBe(true);
+    expect(dispatched).toBe(workspace.id);
+  });
+
+  it("scopes check results to the permanent workspace ID when a slug is reassigned", async () => {
+    const { user, workspace } = await seedWorkspace();
+    const next = await seedWorkspace();
+    const sync = await seedSync(workspace.id);
+    const slug = workspace.slug!;
+    const editorKey = `${slug}_service_hash`;
+    const key = `${workspace.id}_service_hash`;
+    let dispatched: string | null = null;
+    server.use(
+      http.post("http://syncctl.test.local/check", ({ request }) => {
+        dispatched = new URL(request.url).searchParams.get("storageKey");
+        return HttpResponse.json({ ok: true });
+      })
+    );
+    const service = svc();
+    const result = await service.triggerSourceCheck(user, slug, {
+      config: { ...PKG, id: sync.fromId, credentials: { token: MASKED_SECRET } },
+      storageKey: editorKey,
+    });
+    expect(result).toMatchObject({ pending: true, storageKey: key });
+    expect(dispatched).toBe(key);
+    const prisma = deps().prisma;
+    await prisma.source_check.createMany({
+      data: [
+        { ...PKG, key, status: "FAILED", description: "private error" },
+        { ...PKG, key: editorKey, status: "FAILED", description: "old slug error" },
+      ],
+    });
+    expect((await service.getSourceCheckResult(user, slug, editorKey)).error).toBe("private error");
+    await prisma.workspace.update({ where: { id: workspace.id }, data: { slug: null } });
+    await prisma.workspace.update({ where: { id: next.workspace.id }, data: { slug } });
+    expect((await service.getSourceCheckResult(next.user, slug, editorKey)).pending).toBe(true);
+    expect((await service.getSourceCheckResult(next.user, slug, key)).error).toMatch(/doesn't belong/);
+  });
+
   it("triggerSourceCheck with a caller config unmasks secrets from the stored object", async () => {
     const { user, workspace } = await seedWorkspace();
     const stored = await deps().prisma.configurationObject.create({
