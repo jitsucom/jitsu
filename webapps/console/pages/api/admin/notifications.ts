@@ -1652,7 +1652,7 @@ export async function sendEmailNotification(
   };
 }
 
-function fillNotificationProps(
+export function fillNotificationProps(
   channel: NotificationChannel,
   entity: StatusChangeEntity,
   statusChanges: StatusChange[],
@@ -1665,6 +1665,10 @@ function fillNotificationProps(
     try {
       extraPayload = JSON.parse(lastStatus.description.substring(_J_PREF.length));
     } catch (e) {}
+  }
+  // The stored metadata may parse to null or a non-object; the spread below tolerates that, field access would not.
+  if (!extraPayload || typeof extraPayload !== "object") {
+    extraPayload = {};
   }
   for (const k of ["description", "incidentDetails"]) {
     if (typeof extraPayload[k] === "string") {

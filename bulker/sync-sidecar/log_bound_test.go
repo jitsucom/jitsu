@@ -39,3 +39,27 @@ func TestLogLinesAreBoundedOnTheClickhousePath(t *testing.T) {
 		t.Fatalf("short line changed: %q", sink.messages[1])
 	}
 }
+
+func TestStreamStatErrorIsBoundedButTheStatsAreKept(t *testing.T) {
+	const marker = "MARKER-PAST-THE-CAP"
+	st := &StreamStat{EventsCount: 7, BytesProcessed: 70, Status: "FAILED", Error: strings.Repeat("e", 3_000_000) + marker}
+	got := boundedStat(st)
+	if got.EventsCount != 7 || got.BytesProcessed != 70 || got.Status != "FAILED" {
+		t.Fatalf("stats changed: %+v", *got)
+	}
+	if strings.Contains(got.Error, marker) || len(got.Error) > db.MaxStoredTextBytes {
+		t.Fatalf("error kept %d bytes, marker kept=%v", len(got.Error), strings.Contains(got.Error, marker))
+	}
+	if len(st.Error) < 3_000_000 {
+		t.Fatal("the original stat was modified")
+	}
+	if boundedStat(nil) != nil {
+		t.Fatal("nil stat")
+	}
+}
+
+func TestCatalogWithoutPayloadDoesNotPanic(t *testing.T) {
+	if _, ok := catalogStreams(nil); ok {
+		t.Fatal("a missing catalog has no streams")
+	}
+}

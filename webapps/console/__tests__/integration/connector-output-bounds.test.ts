@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { deps, seedWorkspace } from "./support/harness";
 import { SyncService } from "../../lib/server/sync-service";
 import { MAX_CONNECTOR_TEXT_BYTES, MAX_LOG_LINE_BYTES } from "../../lib/server/bounded-text";
+import { fillNotificationProps } from "../../pages/api/admin/notifications";
 
 // Rows written before the sync controller and sidecar bounded connector output on write can hold megabytes.
 // Every read path in the sync service returns them bounded, with the text past the cap dropped.
@@ -17,7 +18,7 @@ function expectBounded(text: string | undefined | null, max: number) {
   expect(text).toBeTruthy();
   expect(text).not.toContain(MARKER);
   expect(text).toContain("[truncated");
-  expect(Buffer.byteLength(text!)).toBeLessThanOrEqual(max + 64);
+  expect(Buffer.byteLength(text!)).toBeLessThanOrEqual(max);
 }
 
 async function seedSync(workspaceId: string) {
@@ -72,27 +73,36 @@ describe("connector output returned by the sync service is bounded", () => {
     expectBounded(res.error, MAX_CONNECTOR_TEXT_BYTES);
   });
 
-  it("task error and description in the task list and the latest-task map", async () => {
+  it("task error, and each stream error inside the statistics JSON, in the task list and latest-task map", async () => {
     const { user, workspace } = await seedWorkspace();
     const sync = await seedSync(workspace.id);
+    const stats: Record<string, any> = {};
+    for (let i = 0; i < 60; i++) stats[`stream_${i}`] = { events: i, bytes: i * 10, status: "SUCCESS" };
+    stats.stream_0 = { events: 0, bytes: 0, status: "FAILED", error: huge() };
+    const statsJson = JSON.stringify(stats);
     await deps().prisma.source_task.create({
       data: {
         sync_id: sync.id,
         task_id: `task-${Date.now()}`,
         ...PKG,
-        status: "FAILED",
+        status: "PARTIAL",
         started_at: new Date(),
         error: huge(),
-        description: huge(),
+        description: statsJson,
       },
     });
+    const check = (task: any) => {
+      expectBounded(task.error, MAX_CONNECTOR_TEXT_BYTES);
+      const stats = JSON.parse(task.description);
+      expect(Object.keys(stats)).toHaveLength(60);
+      expect(stats.stream_5).toEqual({ events: 5, bytes: 50, status: "SUCCESS" });
+      expectBounded(stats.stream_0.error, MAX_CONNECTOR_TEXT_BYTES);
+    };
     const list = await svc().listSyncTasks(user, workspace.id, {});
     expect(list.tasks).toHaveLength(1);
-    expectBounded(list.tasks[0].error, MAX_CONNECTOR_TEXT_BYTES);
-    expectBounded(list.tasks[0].description, MAX_CONNECTOR_TEXT_BYTES);
+    check(list.tasks[0]);
     const latest = await svc().latestSyncTasks(user, workspace.id, [sync.id]);
-    expectBounded(latest.tasks[sync.id].error, MAX_CONNECTOR_TEXT_BYTES);
-    expectBounded(latest.tasks[sync.id].description, MAX_CONNECTOR_TEXT_BYTES);
+    check(latest.tasks[sync.id]);
   });
 
   it("task log lines from ClickHouse and from the Postgres copy", async () => {
@@ -119,5 +129,39 @@ describe("connector output returned by the sync service is bounded", () => {
     const pg = await svc().getSyncLogs(user, workspace.id, { syncId: sync.id, taskId: "task-pg-big" });
     expect(pg.logs).toHaveLength(1);
     expectBounded(pg.logs[0].message, MAX_LOG_LINE_BYTES);
+  });
+});
+
+describe("sync failure alerts", () => {
+  const entity = {
+    type: "sync",
+    actorId: "sync-1",
+    slug: "ws",
+    workspaceName: "WS",
+    fromName: "src",
+    toName: "dst",
+  } as any;
+  const channel = { name: "alerts", recurringAlertsPeriodHours: 24 } as any;
+  const status = (description: string) =>
+    ({ status: "FAILED", description, timestamp: new Date(), startedAt: new Date(), queueSize: 0 } as any);
+
+  it("renders when the stored metadata parses to null", () => {
+    const props: any = fillNotificationProps(channel, entity, [status("_j:null")], "https://example.test");
+    expect(props.status).toBe("FAILED");
+  });
+
+  it("bounds the error text an alert carries", () => {
+    // The last status carries the alert metadata.
+    const props: any = fillNotificationProps(
+      channel,
+      entity,
+      [status(huge()), status(`_j:${JSON.stringify({ description: huge(), incidentDetails: huge() })}`)],
+      "https://example.test"
+    );
+    expectBounded(props.description, MAX_CONNECTOR_TEXT_BYTES);
+    expectBounded(props.incidentDetails, MAX_CONNECTOR_TEXT_BYTES);
+    // Without metadata, the details are built from each status's own (bounded) description.
+    const plain: any = fillNotificationProps(channel, entity, [status(huge()), status(huge())], "https://example.test");
+    expectBounded(plain.incidentDetails, (MAX_CONNECTOR_TEXT_BYTES + 100) * 2);
   });
 });

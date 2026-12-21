@@ -152,7 +152,7 @@ func (s *ReadSideCar) Run() {
 			statusMap := jsonorder.NewOrderedMap[string, any](0)
 			s.catalog.ForEach(func(streamName string, _ *Stream) {
 				if stream, ok := s.processedStreams[streamName]; ok {
-					statusMap.Set(streamName, stream.StreamStat)
+					statusMap.Set(streamName, boundedStat(stream.StreamStat))
 				} else {
 					if timeExceeded {
 						statusMap.Set(streamName, &StreamStat{Status: "TIME_EXCEEDED"})
@@ -930,7 +930,7 @@ func (s *ReadSideCar) updateRunningStatus() {
 	statusMap := jsonorder.NewOrderedMap[string, any](0)
 	s.catalog.ForEach(func(streamName string, _ *Stream) {
 		if stream, ok := s.processedStreams[streamName]; ok {
-			statusMap.Set(streamName, stream.StreamStat)
+			statusMap.Set(streamName, boundedStat(stream.StreamStat))
 		} else {
 			statusMap.Set(streamName, &StreamStat{Status: "PENDING"})
 		}
@@ -1043,6 +1043,17 @@ type StreamStat struct {
 	BytesProcessed int    `json:"bytes"`
 	Status         string `json:"status"`
 	Error          string `json:"error,omitempty"`
+}
+
+// boundedStat returns a copy of st whose Error (connector text) is bounded, for the per-stream statistics JSON
+// stored in source_task.description. The JSON itself is never cut, so the console can still parse it.
+func boundedStat(st *StreamStat) *StreamStat {
+	if st == nil {
+		return nil
+	}
+	c := *st
+	c.Error, _ = utils.TruncateUTF8(c.Error, db.MaxStoredTextBytes)
+	return &c
 }
 
 type ActiveStream struct {

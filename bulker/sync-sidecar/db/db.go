@@ -10,7 +10,9 @@ import (
 
 // Connector output can be tens of megabytes and is shown to whoever ran the task (check, discover and spec
 // results, task history, the log viewer, alerts). Every free-text value written below is bounded here, the single
-// place both the sidecar and the sync controller store it through.
+// place both the sidecar and the sync controller store it through. The one exception is source_task.description,
+// which holds the per-stream statistics as JSON read by the console: its connector text (each stream's error) is
+// bounded where the JSON is built (sidecar read.go), so the JSON stays valid.
 const (
 	// MaxStoredTextBytes bounds a stored status, error or description.
 	MaxStoredTextBytes = 2048
@@ -166,7 +168,7 @@ func UpsertState(dbpool *pgxpool.Pool, syncId, stream string, state any, timesta
 }
 
 func UpsertTaskDescriptionAndError(dbpool *pgxpool.Pool, syncId, taskId, packageName, packageVersion string, startedAt time.Time, status, description, error string) error {
-	return execTimeout(dbpool, upsertTaskDescriptionAndErrorSQL, syncId, taskId, packageName, packageVersion, startedAt, time.Now(), status, boundText(description), boundText(error))
+	return execTimeout(dbpool, upsertTaskDescriptionAndErrorSQL, syncId, taskId, packageName, packageVersion, startedAt, time.Now(), status, description, boundText(error))
 }
 
 func UpsertTaskError(dbpool *pgxpool.Pool, syncId, taskId, packageName, packageVersion string, startedAt time.Time, status, error string) error {

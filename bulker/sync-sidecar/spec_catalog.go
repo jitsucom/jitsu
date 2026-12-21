@@ -136,7 +136,8 @@ func (s *SpecCatalogSideCar) processCatalog(catalog *jsonorder.OrderedMap[string
 	catalogJson, _ := jsonorder.Marshal(catalog)
 	// The catalog is stored whole below; the task log gets a summary, not the connector's full output.
 	streams := 0
-	if list, ok := catalog.Get("streams"); ok {
+	// A CATALOG message may carry no payload; Get would dereference a nil map.
+	if list, ok := catalogStreams(catalog); ok {
 		if arr, ok := list.([]any); ok {
 			streams = len(arr)
 		}
@@ -173,4 +174,11 @@ func (s *SpecCatalogSideCar) sendStatus(command string, status string, descripti
 			}
 		}
 	}
+}
+
+func catalogStreams(catalog *jsonorder.OrderedMap[string, any]) (any, bool) {
+	if catalog == nil {
+		return nil, false
+	}
+	return catalog.Get("streams")
 }
