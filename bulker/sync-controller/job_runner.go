@@ -480,6 +480,13 @@ func (j *JobRunner) CreatePod(pc PodCtx) TaskStatus {
 		j.sendStatus(&ts)
 		return ts
 	}
+	if refusal := pc.sourceConfigRefusal(); refusal != "" {
+		j.Errorf("refusing to start %s: %s", podName, refusal)
+		ts.Status = StatusCreateFailed
+		ts.Error = refusal
+		j.sendStatus(&ts)
+		return ts
+	}
 
 	// Create per-Pod Secret with serviceConfig.json + destinationConfig.json
 	// when the task needs them. oauth-refresh / load-catalog-state read from
