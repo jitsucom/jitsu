@@ -5,7 +5,30 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jitsucom/bulker/jitsubase/utils"
 )
+
+// Connector output can be tens of megabytes and is shown to whoever ran the task (check, discover and spec
+// results, task history, the log viewer, alerts). Every free-text value written below is bounded here, the single
+// place both the sidecar and the sync controller store it through.
+const (
+	// MaxStoredTextBytes bounds a stored status, error or description.
+	MaxStoredTextBytes = 2048
+	// MaxLogLineBytes bounds one task-log line.
+	MaxLogLineBytes = 4096
+)
+
+func boundText(s string) string {
+	s, _ = utils.TruncateUTF8(s, MaxStoredTextBytes)
+	return s
+}
+
+// BoundLogLine bounds one task-log line. Exported for the sidecar's ClickHouse log path, which does not go
+// through InsertTaskLog.
+func BoundLogLine(s string) string {
+	s, _ = utils.TruncateUTF8(s, MaxLogLineBytes)
+	return s
+}
 
 // defaultExecTimeout caps every short metadata write end-to-end (pool wait +
 // connect + write + ack + server execution). The pool's statement_timeout
@@ -119,23 +142,23 @@ WHERE t.sync_id    = c.sync_id
 )
 
 func UpsertSpec(dbpool *pgxpool.Pool, packageName, packageVersion, specs any, timestamp time.Time, error string) error {
-	return execTimeout(dbpool, upsertSpecSQL, packageName, packageVersion, specs, timestamp, error)
+	return execTimeout(dbpool, upsertSpecSQL, packageName, packageVersion, specs, timestamp, boundText(error))
 }
 
 func InsertSpecError(dbpool *pgxpool.Pool, packageName, packageVersion string, timestamp time.Time, error string) error {
-	return execTimeout(dbpool, insertSpecErrorSQL, packageName, packageVersion, timestamp, error)
+	return execTimeout(dbpool, insertSpecErrorSQL, packageName, packageVersion, timestamp, boundText(error))
 }
 
 func UpsertCatalogStatus(dbpool *pgxpool.Pool, packageName, packageVersion, storageKey string, timestamp time.Time, status, description string) error {
-	return execTimeout(dbpool, upsertCatalogStatusSQL, packageName, packageVersion, storageKey, timestamp, status, description)
+	return execTimeout(dbpool, upsertCatalogStatusSQL, packageName, packageVersion, storageKey, timestamp, status, boundText(description))
 }
 
 func UpsertRunningCatalogStatus(dbpool *pgxpool.Pool, packageName, packageVersion, storageKey string, timestamp time.Time, status, description string) error {
-	return execTimeout(dbpool, upsertRunningCatalogStatusSQL, packageName, packageVersion, storageKey, timestamp, status, description)
+	return execTimeout(dbpool, upsertRunningCatalogStatusSQL, packageName, packageVersion, storageKey, timestamp, status, boundText(description))
 }
 
 func UpsertCatalogSuccess(dbpool *pgxpool.Pool, packageName, packageVersion, storageKey string, catalog any, timestamp time.Time, status, description string) error {
-	return execTimeout(dbpool, upsertCatalogSuccessSQL, packageName, packageVersion, storageKey, catalog, timestamp, status, description)
+	return execTimeout(dbpool, upsertCatalogSuccessSQL, packageName, packageVersion, storageKey, catalog, timestamp, status, boundText(description))
 }
 
 func UpsertState(dbpool *pgxpool.Pool, syncId, stream string, state any, timestamp time.Time) error {
@@ -143,15 +166,15 @@ func UpsertState(dbpool *pgxpool.Pool, syncId, stream string, state any, timesta
 }
 
 func UpsertTaskDescriptionAndError(dbpool *pgxpool.Pool, syncId, taskId, packageName, packageVersion string, startedAt time.Time, status, description, error string) error {
-	return execTimeout(dbpool, upsertTaskDescriptionAndErrorSQL, syncId, taskId, packageName, packageVersion, startedAt, time.Now(), status, description, error)
+	return execTimeout(dbpool, upsertTaskDescriptionAndErrorSQL, syncId, taskId, packageName, packageVersion, startedAt, time.Now(), status, boundText(description), boundText(error))
 }
 
 func UpsertTaskError(dbpool *pgxpool.Pool, syncId, taskId, packageName, packageVersion string, startedAt time.Time, status, error string) error {
-	return execTimeout(dbpool, upsertTaskErrorSQL, syncId, taskId, packageName, packageVersion, startedAt, time.Now(), status, error)
+	return execTimeout(dbpool, upsertTaskErrorSQL, syncId, taskId, packageName, packageVersion, startedAt, time.Now(), status, boundText(error))
 }
 
 func UpsertRunningTask(dbpool *pgxpool.Pool, syncId, taskId, packageName, packageVersion string, startedAt time.Time, status, error, startedBy string) error {
-	return execTimeout(dbpool, upsertRunningTaskSQL, syncId, taskId, packageName, packageVersion, startedAt, time.Now(), status, error, startedBy)
+	return execTimeout(dbpool, upsertRunningTaskSQL, syncId, taskId, packageName, packageVersion, startedAt, time.Now(), status, boundText(error), startedBy)
 }
 
 func UpdateRunningTaskDate(dbpool *pgxpool.Pool, taskId string) error {
@@ -167,15 +190,15 @@ func UpdateRunningTaskStatus(dbpool *pgxpool.Pool, taskId, status string) error 
 }
 
 func UpsertCheck(dbpool *pgxpool.Pool, packageName, packageVersion, storageKey, status, description string, timestamp time.Time) error {
-	return execTimeout(dbpool, upsertCheckSQL, packageName, packageVersion, storageKey, status, description, timestamp)
+	return execTimeout(dbpool, upsertCheckSQL, packageName, packageVersion, storageKey, status, boundText(description), timestamp)
 }
 
 func InsertCheckError(dbpool *pgxpool.Pool, packageName, packageVersion, storageKey, status, description string, timestamp time.Time) error {
-	return execTimeout(dbpool, insertCheckErrorSQL, packageName, packageVersion, storageKey, status, description, timestamp)
+	return execTimeout(dbpool, insertCheckErrorSQL, packageName, packageVersion, storageKey, status, boundText(description), timestamp)
 }
 
 func InsertTaskLog(dbpool *pgxpool.Pool, id, level, logger, message, syncId, taskId string, timestamp time.Time) error {
-	return execTimeout(dbpool, insertIntoTaskLog, id, level, logger, message, syncId, taskId, timestamp)
+	return execTimeout(dbpool, insertIntoTaskLog, id, level, logger, BoundLogLine(message), syncId, taskId, timestamp)
 }
 
 func CloseStaleTasks(dbpool *pgxpool.Pool, timestamp time.Time) error {

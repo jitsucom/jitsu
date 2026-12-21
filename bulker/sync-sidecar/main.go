@@ -292,6 +292,8 @@ func (s *AbstractSideCar) checkJsonRow(json string) bool {
 }
 
 func (s *AbstractSideCar) _log(logger, level, message string) {
+	// Bound every line before it reaches stdout, PostgreSQL or ClickHouse: it often carries connector output.
+	message = db.BoundLogLine(message)
 	if shouldLog(strings.ToUpper(level), s.logLevel) {
 		fmt.Printf("%s : %s\n", level, message)
 	}
