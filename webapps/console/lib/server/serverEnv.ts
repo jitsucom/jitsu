@@ -68,6 +68,9 @@ const ServerEnvSchema = ClientEnvSchema.extend({
 
   // Enable/disable syncs feature globally
   SYNCS_ENABLED: z.string().default("false").transform(isTruish),
+  // Comma-separated namespaces (trailing slash) or full repositories. Denials override grants.
+  SYNC_ALLOWED_IMAGE_PREFIXES: z.string().optional(),
+  SYNC_DENIED_IMAGES: z.string().optional(),
 
   // Segment/RudderStack migration analyzer entry points (JITSU-131)
   MIGRATION_WIZARD_ENABLED: z.string().default("false").transform(isTruish),

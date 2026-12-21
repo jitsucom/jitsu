@@ -37,6 +37,7 @@ function onPlan(planId: string, extra: Record<string, any> = {}) {
 
 beforeEach(() => {
   vi.stubEnv("EE_CONNECTION", "http://ee.test.local/");
+  vi.stubEnv("SYNC_ALLOWED_IMAGE_PREFIXES", "airbyte/");
   // Callers without an incoming request (the MCP server, background jobs) take
   // the serviceTokenHeaders() branch in fetchPlan, and that throws when this is
   // unset — which the gate would report as a 503 "plan unverified".

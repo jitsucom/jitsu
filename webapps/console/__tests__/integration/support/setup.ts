@@ -89,6 +89,8 @@ process.env.CONSOLE_ENABLE_AUDIT_LOG = "true";
 process.env.JITSU_DISABLE_ANONYMOUS_TELEMETRY = "1";
 delete process.env.JITSU_PRODUCT_TELEMETRY_HOST;
 delete process.env.EE_CONNECTION; // isEEAvailable() → false, EE quota checks skipped
+delete process.env.SYNC_ALLOWED_IMAGE_PREFIXES;
+delete process.env.SYNC_DENIED_IMAGES;
 // Fake hosts for external services — every request to them must have an MSW handler
 process.env.SYNCCTL_URL = "http://syncctl.test.local";
 process.env.BULKER_URL = "http://bulker.test.local";

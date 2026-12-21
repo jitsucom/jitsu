@@ -14,6 +14,7 @@ import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal 
 import { withSchemaDefaults } from "../schema/config-objects";
 import { scheduleSync, ScheduleSyncResult, syncError } from "./sync";
 import { getServerEnv } from "./serverEnv";
+import { assertConnectorImageAllowed } from "./connector-images";
 import { getServerLog } from "./log";
 
 dayjs.extend(utc);
@@ -96,6 +97,7 @@ export class SyncService {
       throw new ApiError(`service with id ${serviceId} not found in the workspace`, { status: 404 });
     }
     const service = { ...(row.config as any), ...row } as any;
+    assertConnectorImageAllowed(service);
     const h = juavaHash("md5", stableHash(service.credentials));
     return { service, storageKey: `${workspaceId}_${service.id}_${h}` };
   }
@@ -280,6 +282,7 @@ export class SyncService {
     opts: { package: string; version: string; force?: boolean }
   ): Promise<SyncOpResult> {
     await verifyAccess(user, workspaceId);
+    assertConnectorImageAllowed(opts);
     const { url, authHeaders } = this.syncctl();
     try {
       const res = await this.pgPool.query(
@@ -408,6 +411,7 @@ export class SyncService {
         return { ok: false, error: "storageKey doesn't belong to the current workspace" };
       }
       source = opts.config;
+      assertConnectorImageAllowed(source);
       const existingId = source.cloneId || source.id;
       // The id goes on to syncctl (credential lookup by id), so it must not belong to another workspace, whatever the
       // type or deleted state of that object: this check is independent of the lookup used to restore secrets below.

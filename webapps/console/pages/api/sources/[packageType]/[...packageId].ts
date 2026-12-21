@@ -1,5 +1,7 @@
 import { createRoute } from "../../../../lib/api";
 import { db } from "../../../../lib/server/db";
+import { connectorImagePolicy } from "../../../../lib/server/connector-images";
+import { ApiError } from "../../../../lib/shared/errors";
 import pick from "lodash/pick";
 import { externalSources, jitsuSources, SourceType } from "../index";
 import { getLog } from "juava";
@@ -16,6 +18,7 @@ export default createRoute()
     const packageId = Array.isArray(req.query.packageId)
       ? req.query.packageId.join("/")
       : (req.query.packageId as string);
+    if (!connectorImagePolicy().allowsPackage(packageId)) throw new ApiError("Connector not found", { status: 404 });
     getLog().atInfo().log(`packageType: ${packageType}, packageId: ${packageId}`);
     const jitsuSource = jitsuSources[packageId];
     if (jitsuSource) {

@@ -30,6 +30,8 @@ import {
   removeMaskedValues,
 } from "./secrets";
 import { db } from "../server/db";
+import { isEEAvailable } from "../server/ee";
+import { assertConnectorImageAllowed } from "../server/connector-images";
 import { ConfigApiDeleteOptions } from "../useApi";
 import pick from "lodash/pick";
 
@@ -403,6 +405,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       return merged;
     },
     inputFilter: async (obj: ServiceConfig) => {
+      assertConnectorImageAllowed(obj);
       // Remove masked values
       const secretPaths = await getServiceSecretPaths(obj.package, obj.version);
       return removeMaskedValues(obj, secretPaths);
@@ -413,6 +416,12 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
   },
   "custom-image": {
     schema: ConnectorImageConfig,
+    inputFilter: async obj => {
+      if (isEEAvailable()) {
+        throw new ApiError("Custom connector images are disabled.", { status: 403 });
+      }
+      return obj;
+    },
   },
   domain: {
     schema: WorkspaceDomain,

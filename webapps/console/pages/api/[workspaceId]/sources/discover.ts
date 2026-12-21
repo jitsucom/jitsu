@@ -42,7 +42,7 @@ export const route = createRoute()
     } catch (e) {
       // The service 404s on an unknown service; this route has always answered
       // 200 { ok: false, error } and the pollers expect that.
-      if (e instanceof ApiError) {
+      if (e instanceof ApiError && e.status === 404) {
         return { ok: false, error: e.message };
       }
       throw e;

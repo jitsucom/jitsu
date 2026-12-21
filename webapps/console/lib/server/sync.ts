@@ -11,6 +11,8 @@ import { randomUUID } from "crypto";
 import omit from "lodash/omit";
 import { clickhouse } from "./clickhouse";
 import { getServerEnv } from "./serverEnv";
+import { assertConnectorImageAllowed } from "./connector-images";
+import { ApiError } from "../shared/errors";
 
 const serverEnv = getServerEnv();
 
@@ -248,6 +250,8 @@ export async function scheduleSync({
       };
     }
     const serviceConfig = service.config as any;
+    // Reject before cancelling a running task, checking quota or clearing full-sync state.
+    assertConnectorImageAllowed(serviceConfig);
     // Manual triggers still admission-gate on a pre-existing RUNNING row to
     // avoid double-starting a sync (the scheduled bearer path skips this
     // because syncctl handles the already-running case itself).
@@ -365,6 +369,7 @@ export async function scheduleSync({
       logs: `${appBase}/api/${workspaceId}/sources/logs?taskId=${taskId}&syncId=${syncIdOrModel}`,
     };
   } catch (e: any) {
+    if (e instanceof ApiError) throw e;
     return syncError(log, `Error running sync`, e, false, `sync: ${syncIdOrModel} workspace: ${workspaceId}`);
   }
 }

@@ -28,6 +28,7 @@ function onPlan(planId: string, extra: Record<string, any> = {}) {
 
 beforeEach(() => {
   vi.stubEnv("EE_CONNECTION", "http://ee.test.local/");
+  vi.stubEnv("SYNC_ALLOWED_IMAGE_PREFIXES", "airbyte/");
   vi.stubEnv("EE_API_SERVICE_TOKEN", "test-service-token");
   // INGMGR_URL is set for the whole file (see above), so the stream inputFilter
   // in the postStream tests now reaches ingress too. Without a default handler
@@ -357,4 +358,31 @@ describe("the stream test endpoint cannot bypass plan or role gates", () => {
     expect(res.statusCode).toBe(403);
     expect(ingressCalls).toBe(0);
   });
+});
+
+it("forwards image policy refusals from discovery but keeps missing-service polling compatible", async () => {
+  const { user, workspace } = await seedWorkspace();
+  const workspaceId = workspace.id;
+  vi.stubEnv("SYNC_DENIED_IMAGES", "airbyte/source-file");
+  const { id } = await deps().prisma.configurationObject.create({
+    data: { workspaceId, type: "service", config: { package: "airbyte/source-file", version: "1", credentials: {} } },
+  });
+  const handler = (await import("../../pages/api/[workspaceId]/sources/discover")).default;
+  const bearer = await apiKeyFor(user.internalId);
+  async function discover(serviceId: string) {
+    const res = makeRes();
+    await handler(
+      {
+        method: "GET",
+        url: `/api/${workspaceId}/sources/discover`,
+        headers: { authorization: `Bearer ${bearer}` },
+        query: { workspaceId, serviceId },
+        socket: {},
+      } as any,
+      res
+    );
+    return res;
+  }
+  expect((await discover(id)).statusCode).toBe(403);
+  expect(await discover("missing")).toMatchObject({ statusCode: 200, body: { ok: false } });
 });

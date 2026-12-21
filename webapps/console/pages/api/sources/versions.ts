@@ -2,6 +2,8 @@ import { createRoute } from "../../../lib/api";
 import { z } from "zod";
 import { rpc } from "juava";
 import { db } from "../../../lib/server/db";
+import { connectorImagePolicy } from "../../../lib/server/connector-images";
+import { ApiError } from "../../../lib/shared/errors";
 import { externalSources, jitsuSources } from "./index";
 
 export default createRoute()
@@ -15,6 +17,7 @@ export default createRoute()
   .handler(async ({ req, query }) => {
     const type = query.type || "airbyte";
     const packageId = query.package;
+    if (!connectorImagePolicy().allowsPackage(packageId)) throw new ApiError("Connector not found", { status: 404 });
     if (type !== "airbyte") {
       throw new Error(`Only airbyte is supported, not ${type}`);
     }
