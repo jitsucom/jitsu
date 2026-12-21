@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
@@ -41,6 +42,11 @@ func tokenPodVariants() map[string]v1.PodTemplateSpec {
 	return pods
 }
 
+// isRead reports whether a variant name from tokenPodVariants is a read Pod.
+func isRead(name string) bool {
+	return strings.SplitN(name, "/", 2)[0] == "read"
+}
+
 func allContainers(pod v1.PodTemplateSpec) []v1.Container {
 	return append(append([]v1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...)
 }
@@ -66,7 +72,8 @@ func TestOnlySidecarContainersMountServiceAccountToken(t *testing.T) {
 	sidecarImage := reverseTestConfig().SidecarImage
 	for name, pod := range tokenPodVariants() {
 		for _, c := range allContainers(pod) {
-			wants := c.Name == "admission" || c.Name == "sidecar"
+			// Only read Pods call the Kubernetes API (lease acquire, renew, release).
+			wants := isRead(name) && (c.Name == "admission" || c.Name == "sidecar")
 			if got := mountsToken(c); got != wants {
 				t.Errorf("%s: container %q token mount = %t, want %t", name, c.Name, got, wants)
 			}
@@ -112,6 +119,12 @@ func TestServiceAccountTokenVolumeMatchesTheAutomountedOne(t *testing.T) {
 				vols = append(vols, v)
 			}
 		}
+		if !isRead(name) {
+			if len(vols) != 0 {
+				t.Errorf("%s: spec/check/discover Pods use no Kubernetes API and must get no token volume, got %d", name, len(vols))
+			}
+			continue
+		}
 		if len(vols) != 1 || vols[0].Projected == nil {
 			t.Fatalf("%s: want exactly one projected %q volume, got %d", name, serviceAccountTokenVolumeName, len(vols))
 		}
@@ -139,5 +152,43 @@ func TestServiceAccountTokenVolumeMatchesTheAutomountedOne(t *testing.T) {
 		if len(files) != 3 {
 			t.Errorf("%s: projected files = %v, want token, ca.crt and namespace", name, files)
 		}
+	}
+}
+
+// Every container that mounts the token must have the volume in its Pod,
+// or Kubernetes rejects the Pod.
+func TestEveryTokenMountHasItsVolume(t *testing.T) {
+	for name, pod := range tokenPodVariants() {
+		hasVolume := false
+		for _, v := range pod.Spec.Volumes {
+			hasVolume = hasVolume || v.Name == serviceAccountTokenVolumeName
+		}
+		for _, c := range allContainers(pod) {
+			if mountsToken(c) && !hasVolume {
+				t.Errorf("%s: container %q mounts %q but the Pod has no such volume", name, c.Name, serviceAccountTokenVolumeName)
+			}
+		}
+	}
+}
+
+func TestReadPodsStillMountTheToken(t *testing.T) {
+	reads := 0
+	for name, pod := range tokenPodVariants() {
+		if !isRead(name) {
+			continue
+		}
+		reads++
+		mounted := map[string]bool{}
+		for _, c := range allContainers(pod) {
+			if mountsToken(c) {
+				mounted[c.Name] = true
+			}
+		}
+		if !mounted["admission"] || !mounted["sidecar"] {
+			t.Errorf("%s: read Pods need the token in admission and sidecar for the lease, got %v", name, mounted)
+		}
+	}
+	if reads == 0 {
+		t.Fatal("no read variants; the test is not checking anything")
 	}
 }

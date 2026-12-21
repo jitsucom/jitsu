@@ -167,6 +167,13 @@ func (c *PodCtx) needsLeaseRenewal() bool {
 	return c.TaskType == "read"
 }
 
+// needsKubernetesAPI reports whether any container of the Pod calls the
+// Kubernetes API: admission acquires the lease, the sidecar renews and
+// releases it. Only then does the Pod get a ServiceAccount token.
+func (c *PodCtx) needsKubernetesAPI() bool {
+	return c.needsAdmission() || c.needsLeaseRenewal()
+}
+
 // needsLoadCatalogState reports whether the load-catalog-state init runs.
 // Only read consumes catalog+state files.
 func (c *PodCtx) needsLoadCatalogState() bool {
@@ -545,7 +552,9 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 	volumes := []v1.Volume{
 		{Name: "shared", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}},
 		{Name: "pipes", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}},
-		serviceAccountTokenVolume(),
+	}
+	if pc.needsKubernetesAPI() {
+		volumes = append(volumes, serviceAccountTokenVolume())
 	}
 	if pc.needsConfigSecret() && secretName != "" {
 		volumes = append(volumes, v1.Volume{
@@ -558,7 +567,10 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 	// task; read uses the source connector for streaming records via pipes.
 	// In all cases the sidecar reads pipes and persists results.
 	sourceVolumeMounts := []v1.VolumeMount{sharedMount, pipesMount}
-	sidecarVolumeMounts := []v1.VolumeMount{sharedMount, pipesMount, serviceAccountTokenMount}
+	sidecarVolumeMounts := []v1.VolumeMount{sharedMount, pipesMount}
+	if pc.needsLeaseRenewal() {
+		sidecarVolumeMounts = append(sidecarVolumeMounts, serviceAccountTokenMount)
+	}
 
 	sourceCommand := pc.sourceCommand()
 	if sourceCommand != "" && c.syncFastShutdownEnabled(syncID) {
@@ -667,7 +679,8 @@ func envOrEmpty(name string) string {
 // The sync pod does not automount its ServiceAccount token: Kubernetes would
 // put it in every container, connector images included, where any file-reading
 // connector could return it. Only admission (lease acquire) and the sidecar
-// (lease renew/release) call the Kubernetes API, so only they mount it.
+// of a read (lease renew/release) call the Kubernetes API, so only they mount
+// it, and spec/check/discover Pods get no token at all.
 const (
 	serviceAccountTokenVolumeName = "sa-token"
 	serviceAccountTokenPath       = "/var/run/secrets/kubernetes.io/serviceaccount"
