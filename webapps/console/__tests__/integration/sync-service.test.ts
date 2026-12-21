@@ -217,6 +217,20 @@ describe("SyncService", () => {
       status: 403,
     });
     expect(dispatched).toEqual([id]);
+
+    // Only active IDs take precedence. Check membership again against the slug owner.
+    await prisma.workspace.update({ where: { id }, data: { deleted: true } });
+    await expect(service.getConnectorSpec(user, id, { ...PKG, force: true })).rejects.toMatchObject({
+      status: 403,
+    });
+    expect((await service.getConnectorSpec(other.user, id, { ...PKG, force: true })).pending).toBe(true);
+    expect(dispatched).toEqual([id, other.workspace.id]);
+
+    await prisma.workspace.update({ where: { id: other.workspace.id }, data: { deleted: true } });
+    await expect(service.getConnectorSpec(other.user, id, { ...PKG, force: true })).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(dispatched).toHaveLength(2);
   });
 
   it("resolves a CUID-shaped slug before an admin requests a spec", async () => {

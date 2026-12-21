@@ -87,13 +87,13 @@ export class SyncService {
   }
 
   private async preflightWorkspaceId(user: SessionUser, route: string): Promise<string> {
-    // Legacy slugs can collide with IDs. Only try a slug on an ID miss,
+    // Legacy slugs can collide with IDs. Prefer an active ID,
     // and never fall back to a different tenant after an access denial.
-    const select = { id: true, deleted: true };
+    const select = { id: true };
     const workspace =
-      (await this.prisma.workspace.findUnique({ where: { id: route }, select })) ??
-      (await this.prisma.workspace.findUnique({ where: { slug: route }, select }));
-    if (!workspace || workspace.deleted) throw new ApiError("Workspace access denied", { status: 403 });
+      (await this.prisma.workspace.findUnique({ where: { id: route, deleted: false }, select })) ??
+      (await this.prisma.workspace.findUnique({ where: { slug: route, deleted: false }, select }));
+    if (!workspace) throw new ApiError("Workspace access denied", { status: 403 });
     await verifyAccessById(user, workspace.id);
     return workspace.id;
   }
