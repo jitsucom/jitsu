@@ -517,6 +517,11 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		labelManagedBy:  managedByValue,
 		labelAppName:    appLabel,
 	}
+	// The controller chooses the task type. The source payload must never
+	// grant a spec pod the private database access required by checks.
+	if pc.Inline != nil {
+		labels["jitsu.com/sync-task"] = pc.TaskType
+	}
 	if syncID != "" {
 		labels[labelSyncID] = syncID
 	}

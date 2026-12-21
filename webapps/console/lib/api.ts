@@ -733,26 +733,35 @@ function limitToTokenRole(user: SessionUser, granted: WorkspaceRoleWithPermissio
 }
 
 export async function verifyAccess(user: SessionUser, workspaceId: string) {
-  if (isAdminServiceAccount(user)) {
-    return;
+  if (!isAdminServiceAccount(user)) {
+    await verifyAccessAndGetWorkspaceId(user, workspaceId);
   }
+}
+
+// Keep the authorized ID and the ID used for downstream access decisions identical,
+// even when the route was addressed by slug.
+export async function verifyAccessAndGetWorkspaceId(user: SessionUser, workspaceId: string): Promise<string> {
   if (!looksLikeCuid(workspaceId)) {
     const w = await db.prisma().workspace.findFirst({ where: { slug: workspaceId } });
     if (w) {
       workspaceId = w.id;
     }
   }
+  if (isAdminServiceAccount(user)) {
+    return workspaceId;
+  }
   assertTokenWorkspaceScope(user, workspaceId);
   const userId = requireDefined(user.internalId, `internalId is not defined`);
   if ((await db.prisma().workspaceAccess.count({ where: { userId, workspaceId } })) === 0) {
     if ((await db.prisma().userProfile.findFirst({ where: { id: user.internalId } }))?.admin) {
-      return;
+      return workspaceId;
     }
     throw new ApiError(`User ${userId} doesn't have access to workspace ${workspaceId}`, {
       status: 403,
       responseObject: { workspaceId, userId },
     });
   }
+  return workspaceId;
 }
 
 /**

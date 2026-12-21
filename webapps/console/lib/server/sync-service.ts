@@ -8,7 +8,7 @@ import { hash as juavaHash, requireDefined, rpc } from "juava";
 import stableHash from "stable-hash";
 import { SessionUser } from "../schema";
 import { source_taskDbModel } from "../../prisma/schema";
-import { verifyAccess } from "../api";
+import { verifyAccess, verifyAccessAndGetWorkspaceId } from "../api";
 import { ApiError } from "../shared/errors";
 import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal } from "../schema/secrets";
 import { withSchemaDefaults } from "../schema/config-objects";
@@ -30,6 +30,14 @@ export interface SyncServiceDeps {
 const TASKS_LIMIT = 50;
 const LOGS_DEFAULT_LIMIT = 200;
 const LOGS_MAX_LIMIT = 5000;
+
+// A slug can be reassigned. Accept a route-prefixed editor key, but only
+// dispatch and query keys scoped to the authorized, immutable workspace ID.
+function sourceCheckKey(key: string, route: string, workspaceId: string): string | undefined {
+  if (key.startsWith(`${workspaceId}_`)) return key;
+  if (key.startsWith(`${route}_`)) return workspaceId + key.slice(route.length);
+  return undefined;
+}
 
 export type SyncOpResult = { ok: boolean; error?: string; pending?: boolean; [key: string]: any };
 
@@ -281,7 +289,7 @@ export class SyncService {
     workspaceId: string,
     opts: { package: string; version: string; force?: boolean }
   ): Promise<SyncOpResult> {
-    await verifyAccess(user, workspaceId);
+    const authorizedWorkspaceId = await verifyAccessAndGetWorkspaceId(user, workspaceId);
     assertConnectorImageAllowed(opts);
     const { url, authHeaders } = this.syncctl();
     try {
@@ -306,7 +314,7 @@ export class SyncService {
         const checkRes = await rpc(url + "/spec", {
           method: "GET",
           headers: { "Content-Type": "application/json", ...authHeaders },
-          query: { package: opts.package, version: opts.version },
+          query: { workspaceId: authorizedWorkspaceId, package: opts.package, version: opts.version },
         });
         if (!checkRes.ok) {
           return { ok: false, error: checkRes.error ?? "unknown error" };
@@ -331,10 +339,10 @@ export class SyncService {
     workspaceId: string,
     opts: { serviceId: string; refresh?: boolean; force?: boolean }
   ): Promise<SyncOpResult> {
-    await verifyAccess(user, workspaceId);
+    const authorizedWorkspaceId = await verifyAccessAndGetWorkspaceId(user, workspaceId);
     const { url, authHeaders } = this.syncctl();
     try {
-      const { service, storageKey } = await this.getServiceWithStorageKey(workspaceId, opts.serviceId);
+      const { service, storageKey } = await this.getServiceWithStorageKey(authorizedWorkspaceId, opts.serviceId);
       if (!opts.force) {
         const cached = await this.catalogFromDb({ storageKey, package: service.package, version: service.version });
         if (cached && (cached.pending || !opts.refresh)) {
@@ -347,7 +355,7 @@ export class SyncService {
         // oauth-refresh init container handles Nango refresh inside the Pod.
         body: { source: service },
         headers: { "Content-Type": "application/json", ...authHeaders },
-        query: { package: service.package, version: service.version, storageKey },
+        query: { workspaceId: authorizedWorkspaceId, package: service.package, version: service.version, storageKey },
       });
       if (!discoverQueryRes.ok) {
         return { ok: false, error: discoverQueryRes.error ?? "unknown error" };
@@ -400,16 +408,17 @@ export class SyncService {
     workspaceId: string,
     opts: { serviceId?: string; config?: any; storageKey?: string }
   ): Promise<SyncOpResult> {
-    await verifyAccess(user, workspaceId);
+    const authorizedWorkspaceId = await verifyAccessAndGetWorkspaceId(user, workspaceId);
     const { url, authHeaders } = this.syncctl();
     let source: any;
     let storageKey: string;
     if (opts.config) {
-      storageKey = requireDefined(opts.storageKey, "`storageKey` is required when `config` is provided");
-      // Exact-segment prefix — see getSourceCheckResult.
-      if (!storageKey.startsWith(`${workspaceId}_`)) {
+      const editorKey = requireDefined(opts.storageKey, "`storageKey` is required when `config` is provided");
+      const key = sourceCheckKey(editorKey, workspaceId, authorizedWorkspaceId);
+      if (!key) {
         return { ok: false, error: "storageKey doesn't belong to the current workspace" };
       }
+      storageKey = key;
       source = opts.config;
       assertConnectorImageAllowed(source);
       const existingId = source.cloneId || source.id;
@@ -420,7 +429,7 @@ export class SyncService {
       const found = ids.length
         ? await this.prisma.configurationObject.findMany({ where: { id: { in: ids as string[] } } })
         : [];
-      if (found.some(o => o.workspaceId !== workspaceId)) {
+      if (found.some(o => o.workspaceId !== authorizedWorkspaceId)) {
         return { ok: false, error: "invalid service id" };
       }
       const named = found.find(o => o.id === existingId);
@@ -444,14 +453,14 @@ export class SyncService {
       }
     } else {
       const serviceId = requireDefined(opts.serviceId, "either `config` or `serviceId` must be provided");
-      ({ service: source, storageKey } = await this.getServiceWithStorageKey(workspaceId, serviceId));
+      ({ service: source, storageKey } = await this.getServiceWithStorageKey(authorizedWorkspaceId, serviceId));
     }
     try {
       const checkRes = await rpc(url + "/check", {
         method: "POST",
         body: { source },
         headers: { "Content-Type": "application/json", ...authHeaders },
-        query: { package: source.package, version: source.version, storageKey },
+        query: { workspaceId: authorizedWorkspaceId, package: source.package, version: source.version, storageKey },
       });
       if (!checkRes.ok) {
         return { ok: false, error: checkRes.error ?? "unknown error" };
@@ -464,15 +473,14 @@ export class SyncService {
 
   /** Backs `sources/check.ts` GET: SUCCESS → ok, row with error → error, no row yet → pending. */
   async getSourceCheckResult(user: SessionUser, workspaceId: string, storageKey: string): Promise<SyncOpResult> {
-    await verifyAccess(user, workspaceId);
-    // Exact-segment prefix: a bare startsWith(workspaceId) would let workspace "ws1"
-    // poll keys of "ws10". Keys are always `${workspaceId}_${serviceId}_${hash}`.
-    if (!storageKey.startsWith(`${workspaceId}_`)) {
+    const authorizedWorkspaceId = await verifyAccessAndGetWorkspaceId(user, workspaceId);
+    const key = sourceCheckKey(storageKey, workspaceId, authorizedWorkspaceId);
+    if (!key) {
       return { ok: false, error: "storageKey doesn't belong to the current workspace" };
     }
     try {
       const res = await this.pgPool.query(`select status, description from newjitsu.source_check where key = $1`, [
-        storageKey,
+        key,
       ]);
       if (res.rowCount === 1) {
         return res.rows[0].status === "SUCCESS" ? { ok: true } : { ok: false, error: res.rows[0].description };
