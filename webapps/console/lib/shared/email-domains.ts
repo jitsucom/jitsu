@@ -9,8 +9,6 @@ export const publicEmailDomains = [
   "yandex.ru",
   "protonmail.com",
   "protonmail.me",
-  "proton.me",
-  "pm.me",
   "icloud.com",
   "hey.com",
 ];
