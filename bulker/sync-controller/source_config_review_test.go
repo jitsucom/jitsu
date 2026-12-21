@@ -260,3 +260,64 @@ func TestPeriodicReconcileNeedsAFreshExport(t *testing.T) {
 		}
 	}
 }
+
+// Review round 3, P1: the inline wrapper's credentials are read with the exact key the sidecar reads.
+func TestInlineCredentialsReadLikeTheSidecar(t *testing.T) {
+	cfg := &Config{}
+	cases := []struct {
+		name, wrapper string
+		refused       bool
+	}{
+		{"exact local, decoy Credentials HTTPS", `{"credentials":{"provider":{"storage":"local"}},"Credentials":{"provider":{"storage":"HTTPS"}}}`, true},
+		{"decoy first, exact local last", `{"CREDENTIALS":{"provider":{"storage":"HTTPS"}},"credentials":{"provider":{"storage":"local"}}}`, true},
+		{"duplicate exact key: last wins, as in the sidecar", `{"credentials":{"provider":{"storage":"HTTPS"}},"credentials":{"provider":{"storage":"local"}}}`, true},
+		{"only a case-variant key: the sidecar passes no credentials", `{"Credentials":{"provider":{"storage":"local"}}}`, false},
+		{"plain HTTPS", `{"credentials":{"provider":{"storage":"HTTPS"}}}`, false},
+	}
+	for _, tc := range cases {
+		pc := PodCtx{TaskType: "check", Inline: &InlinePayload{Package: "airbyte/source-file", Version: "0.6.3", Source: json.RawMessage(tc.wrapper)}}
+		got, _ := cfg.connectorPolicyRefusal("airbyte/source-file", "0.6.3", pc.sourceCredentials(), true)
+		if (got == localStorageRefusal) != tc.refused {
+			t.Errorf("%s: refusal %q, want refused=%v", tc.name, got, tc.refused)
+		}
+	}
+	client := fake.NewClientset()
+	rc := reverseTestConfig()
+	runner := &JobRunner{Service: appbase.NewServiceBase("test"), config: rc, namespace: "default", clientset: client, taskStatusCh: make(chan *TaskStatus, 1)}
+	st := runner.CreatePod(PodCtx{TaskType: "check", Inline: &InlinePayload{Package: "airbyte/source-file", Version: "0.6.3",
+		Source: json.RawMessage(cases[0].wrapper)}})
+	<-runner.taskStatusCh
+	if st.Error != localStorageRefusal || len(client.Actions()) != 0 {
+		t.Fatalf("decoy wrapper: error %q, %d API actions", st.Error, len(client.Actions()))
+	}
+}
+
+// Review round 3, P1: a registry host in any letter case names the same repository to every policy.
+func TestRegistryHostCaseIsNormalized(t *testing.T) {
+	for _, tc := range []struct{ pkg, repo string }{
+		{"DOCKER.IO/airbyte/source-file", "airbyte/source-file"},
+		{"Docker.io/airbyte/source-file", "airbyte/source-file"},
+		{"Index.Docker.IO/library/alpine", "alpine"},
+		{"GCR.IO/linear-public-registry/linear-airbyte-source", "gcr.io/linear-public-registry/linear-airbyte-source"},
+	} {
+		if repo, err := connectorRepository(tc.pkg, "1.0"); err != nil || repo != tc.repo {
+			t.Errorf("%s: got %q, %v; want %q", tc.pkg, repo, err, tc.repo)
+		}
+	}
+	deny := &Config{SyncDeniedImages: "airbyte/source-file"}
+	for _, pkg := range []string{"DOCKER.IO/airbyte/source-file", "Docker.io/airbyte/source-file", "INDEX.DOCKER.IO/airbyte/source-file"} {
+		if got, _ := deny.connectorPolicyRefusal(pkg, "0.6.3", nil, false); got != deniedImageRefusal {
+			t.Errorf("deny list missed %s: refusal %q", pkg, got)
+		}
+	}
+	allow := &Config{SyncAllowedImagePrefixes: "airbyte/,gcr.io/linear-public-registry/linear-airbyte-source"}
+	for _, pkg := range []string{"DOCKER.IO/airbyte/source-postgres", "GCR.IO/linear-public-registry/linear-airbyte-source"} {
+		if got, detail := allow.connectorPolicyRefusal(pkg, "1.0", nil, false); got != "" {
+			t.Errorf("allowlist refused %s: %s", pkg, detail)
+		}
+	}
+	// A mixed-case host must not turn a digest reference into an accepted one.
+	if _, err := parseConnectorReference("DOCKER.IO/airbyte/source-file@sha256", hex64); err == nil {
+		t.Error("mixed-case host with a digest was accepted")
+	}
+}

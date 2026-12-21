@@ -36,6 +36,18 @@ func parseConnectorReference(pkg, ver string) (reference.Named, error) {
 	if err != nil {
 		return nil, fmt.Errorf("image %q is not a valid reference: %v", pkg+":"+ver, err)
 	}
+	// Registry hostnames are case-insensitive, so "DOCKER.IO/airbyte/x" pulls the same image as "airbyte/x". Lowercase
+	// the host and parse again, which also applies Docker Hub normalisation, before any policy looks at the name.
+	if domain := reference.Domain(named); domain != strings.ToLower(domain) {
+		suffix := ":" + ver
+		if digested, ok := named.(reference.Digested); ok {
+			suffix = "@" + digested.Digest().String()
+		}
+		named, err = reference.ParseNormalizedNamed(strings.ToLower(domain) + "/" + reference.Path(named) + suffix)
+		if err != nil {
+			return nil, fmt.Errorf("image %q is not a valid reference: %v", pkg+":"+ver, err)
+		}
+	}
 	if _, digested := named.(reference.Digested); digested {
 		return nil, fmt.Errorf("image %q uses a digest; connectors must be referenced by tag", pkg+":"+ver)
 	}
@@ -187,9 +199,13 @@ func (c *PodCtx) sourceCredentials() json.RawMessage {
 		return c.Entry.Source.Credentials
 	}
 	if c.Inline != nil && len(c.Inline.Source) > 0 {
-		var wrapper SyncSourceConfig
+		// The inline wrapper is forwarded to the Pod byte for byte, and the sidecar reads it into a map and takes the
+		// exact "credentials" key (sync-sidecar/oauth.go). Read it the same way: a struct decode would fold key case,
+		// so {"credentials": <local>, "Credentials": <HTTPS>} would show the policy HTTPS while the connector gets
+		// local. With duplicate exact keys the last one wins, in both readers.
+		var wrapper map[string]json.RawMessage
 		if json.Unmarshal(c.Inline.Source, &wrapper) == nil {
-			return wrapper.Credentials
+			return wrapper["credentials"]
 		}
 	}
 	return nil
