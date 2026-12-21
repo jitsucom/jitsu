@@ -13,6 +13,33 @@ const sourceFilePackagePrefix = "airbyte/source-file"
 
 const localStorageRefusal = "local file storage is not allowed for this connector"
 
+const deniedImageRefusal = "connector image is blocked"
+
+// sourceImageDenied reports whether pkg is on SYNC_DENIED_IMAGES. Matching is exact after normalisation, so a
+// sibling repository (airbyte/source-file-x) is not denied by an entry for airbyte/source-file; list it explicitly.
+func (c *Config) sourceImageDenied(pkg string) bool {
+	if strings.TrimSpace(c.SyncDeniedImages) == "" {
+		return false
+	}
+	normalized := normalizeImageName(pkg)
+	for _, denied := range strings.Split(c.SyncDeniedImages, ",") {
+		if denied = normalizeImageName(denied); denied != "" && denied == normalized {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeImageName lowercases, trims and drops the default Docker Hub registry host, so "docker.io/airbyte/x" and
+// "airbyte/x" name the same image. Docker repository names are lowercase, so case folding loses nothing.
+func normalizeImageName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	for _, host := range []string{"index.docker.io/", "docker.io/"} {
+		name = strings.TrimPrefix(name, host)
+	}
+	return name
+}
+
 // sourceConfigRefusal returns a non-empty reason when a source's configuration must not be run. It complements
 // sourceImageAllowed: the image allowlist cannot tell storage "local" from "HTTPS", since both run the same image.
 // An unreadable or absent storage is allowed, so a malformed config fails in the connector as it did before.

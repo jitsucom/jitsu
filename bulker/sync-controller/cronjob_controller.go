@@ -173,6 +173,11 @@ func (c *CronJobController) reconcile() {
 			c.Errorf("sync %s: image %q is not allowed by SYNC_ALLOWED_IMAGE_PREFIXES, no CronJob", s.ID, s.Source.Package)
 			continue
 		}
+		if !c.reverse && c.config.sourceImageDenied(s.Source.Package) {
+			// left out of the desired set, so an existing CronJob for it is deleted too
+			c.Errorf("sync %s: image %q is denied by SYNC_DENIED_IMAGES, no CronJob", s.ID, s.Source.Package)
+			continue
+		}
 		if refusal := sourceConfigRefusal(s.Source.Package, s.Source.Credentials); !c.reverse && refusal != "" {
 			// left out of the desired set, so an existing CronJob for it is deleted too
 			c.Errorf("sync %s: %s, no CronJob", s.ID, refusal)

@@ -106,3 +106,71 @@ func TestReconcileDropsLocalStorageScheduleAndRestoresHTTPS(t *testing.T) {
 		t.Fatalf("HTTPS schedule has no CronJob: %v", err)
 	}
 }
+
+// The list Sahil gave on 21 Dec 2026.
+const testDeniedImages = "airbyte/source-declarative-manifest,airbyte/source-file,airbyte/source-file-secure," +
+	"airbyte/source-rss,airbyte/source-scaffold-source-http,airbyte/source-python-http-tutorial"
+
+func TestSourceImageDenied(t *testing.T) {
+	cases := []struct {
+		denied string
+		pkg    string
+		want   bool
+	}{
+		{"", "airbyte/source-file", false},
+		{testDeniedImages, "airbyte/source-declarative-manifest", true},
+		{testDeniedImages, "airbyte/source-file", true},
+		{testDeniedImages, "airbyte/source-file-secure", true},
+		{testDeniedImages, "airbyte/source-rss", true},
+		{testDeniedImages, "airbyte/source-scaffold-source-http", true},
+		{testDeniedImages, "airbyte/source-python-http-tutorial", true},
+		{testDeniedImages, " Airbyte/Source-File ", true},
+		{testDeniedImages, "docker.io/airbyte/source-file", true},
+		{testDeniedImages, "index.docker.io/airbyte/source-rss", true},
+		{testDeniedImages, "airbyte/source-postgres", false},
+		{testDeniedImages, "airbyte/source-file-v2", false}, // exact match: siblings must be listed themselves
+		{testDeniedImages, "airbyte/source-fil", false},
+		{" , ,", "airbyte/source-file", false},
+	}
+	for _, tc := range cases {
+		cfg := &Config{SyncDeniedImages: tc.denied}
+		if got := cfg.sourceImageDenied(tc.pkg); got != tc.want {
+			t.Errorf("denied %q, image %q: got %v, want %v", tc.denied, tc.pkg, got, tc.want)
+		}
+	}
+}
+
+func TestDeniedImageCreatesNoResourcesForAnyTask(t *testing.T) {
+	client := fake.NewClientset()
+	cfg := reverseTestConfig()
+	cfg.SyncAllowedImagePrefixes = "airbyte/,jitsucom/"
+	cfg.SyncDeniedImages = testDeniedImages
+	runner := &JobRunner{Service: appbase.NewServiceBase("test"), config: cfg, namespace: "default", clientset: client, taskStatusCh: make(chan *TaskStatus, 1)}
+	// spec included: a denied image must never run, whatever the task.
+	for _, task := range []string{"spec", "check", "discover", "read"} {
+		status := runner.CreatePod(PodCtx{TaskType: task, Inline: &InlinePayload{Package: "airbyte/source-declarative-manifest", Version: "6.0.0", Source: json.RawMessage(`{"credentials":{}}`)}})
+		if status.Status != StatusCreateFailed || status.Error != deniedImageRefusal {
+			t.Fatalf("%s: status %q error %q", task, status.Status, status.Error)
+		}
+		<-runner.taskStatusCh
+	}
+	if len(client.Actions()) != 0 {
+		t.Fatal("denied image created a pod or secret")
+	}
+}
+
+func TestReconcileDropsDeniedImageSchedule(t *testing.T) {
+	client := fake.NewClientset()
+	cfg := reverseTestConfig()
+	entry := &SyncEntry{ID: "rss", Schedule: "0 * * * *", Timezone: "Etc/UTC", Source: SyncSourceConfig{Package: "airbyte/source-rss", Version: "1"}}
+	ctl := &CronJobController{Service: appbase.NewServiceBase("test"), config: cfg, clientset: client, repo: testRepository{data: &SyncsData{Syncs: []*SyncEntry{entry}}}}
+	ctl.reconcile()
+	if _, err := client.BatchV1().CronJobs("default").Get(context.Background(), cronJobName(entry.ID), metav1.GetOptions{}); err != nil {
+		t.Fatalf("schedule missing before the deny list: %v", err)
+	}
+	cfg.SyncDeniedImages = testDeniedImages
+	ctl.reconcile()
+	if _, err := client.BatchV1().CronJobs("default").Get(context.Background(), cronJobName(entry.ID), metav1.GetOptions{}); !errors.IsNotFound(err) {
+		t.Fatalf("denied image kept its CronJob: %v", err)
+	}
+}

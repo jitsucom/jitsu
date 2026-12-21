@@ -62,6 +62,12 @@ type Config struct {
 	// custom images, but syncctl is the component that actually starts the container, so the check lives here too.
 	SyncAllowedImagePrefixes string `mapstructure:"SYNC_ALLOWED_IMAGE_PREFIXES"`
 
+	// SyncDeniedImages lists connector packages that must never be started, comma separated and matched exactly
+	// (ignoring case, surrounding spaces and a docker.io/ or index.docker.io/ prefix), e.g.
+	// "airbyte/source-file,airbyte/source-declarative-manifest". It applies to every task type, spec included, and
+	// overrides SyncAllowedImagePrefixes: an image inside an allowed namespace can still be denied. Empty denies nothing.
+	SyncDeniedImages string `mapstructure:"SYNC_DENIED_IMAGES"`
+
 	// SyncFastShutdownIDs enables sentinel-based connector termination for these sync IDs (comma separated).
 	// Empty retains controller cleanup only; "*" enables it for all tasks, including inline checks.
 	// This never changes process isolation: containers always have separate PID namespaces.
