@@ -79,9 +79,15 @@ func canonicalizeNamed(named reference.Named) (reference.Named, error) {
 }
 
 // connectorImage is the image reference syncctl gives the Pod: the canonical reference in familiar form
-// ("airbyte/source-file:0.6.3", "gcr.io/org/repo:1.0").
+// ("airbyte/source-file:0.6.3", "gcr.io/org/repo:1.0") when that short form parses back to the same reference, and
+// the fully qualified form otherwise. Shortening drops "docker.io/", so a Docker Hub path whose first component looks
+// like a hostname ("docker.io/evil.example/x") would otherwise be read by the runtime as registry "evil.example".
 func connectorImage(named reference.Named) string {
-	return reference.FamiliarString(named)
+	short := reference.FamiliarString(named)
+	if again, err := reference.ParseNormalizedNamed(short); err == nil && again.String() == named.String() {
+		return short
+	}
+	return named.String()
 }
 
 // connectorRepository returns the repository of a connector reference in familiar form ("airbyte/source-file",
@@ -107,14 +113,26 @@ func imageNameForms(named reference.Named) []string {
 	if forms[0] == forms[1] {
 		forms = forms[1:]
 	}
+	if strings.HasPrefix(path, "library/") {
+		// An official image may also be written with its host and short name ("docker.io/alpine").
+		forms = append(forms, "docker.io/"+reference.FamiliarName(named))
+	}
 	return forms
 }
 
 // normalizePolicyPrefix brings an allowlist prefix to the canonical spelling: lowercased (registry hosts are
 // case-insensitive and repository paths are lowercase by definition), with Docker Hub's other hosts folded into
-// docker.io. "GCR.IO/org/" therefore matches gcr.io/org/repo.
+// docker.io. "GCR.IO/org/" therefore matches gcr.io/org/repo. An entry whose first segment is an uppercase
+// single-label host ("BuildRegistry/") is ignored: it named a registry that canonicalizeNamed now refuses, and
+// lowercasing it would instead grant the public Docker Hub namespace "buildregistry/". Normalising must never widen
+// what an entry allows.
 func normalizePolicyPrefix(prefix string) string {
-	prefix = strings.ToLower(strings.TrimSpace(prefix))
+	prefix = strings.TrimSpace(prefix)
+	first, _, _ := strings.Cut(prefix, "/")
+	if first != strings.ToLower(first) && !strings.ContainsAny(first, ".:") && !strings.EqualFold(first, "localhost") {
+		return ""
+	}
+	prefix = strings.ToLower(prefix)
 	for _, host := range []string{"registry-1.docker.io/", "index.docker.io/"} {
 		if strings.HasPrefix(prefix, host) {
 			return "docker.io/" + strings.TrimPrefix(prefix, host)

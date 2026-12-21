@@ -337,3 +337,62 @@ func TestInlineSecretCarriesTheCheckedCredentials(t *testing.T) {
 		t.Fatal("a non-object inline config was accepted")
 	}
 }
+
+// Review round 5, P1: the Pod's image string parses back to the reference the policies approved.
+func TestPodImageRoundTrips(t *testing.T) {
+	for _, tc := range []struct{ pkg, image string }{
+		{"airbyte/source-postgres", "airbyte/source-postgres:1.0"},
+		{"docker.io/library/alpine", "alpine:1.0"},
+		{"gcr.io/org/repo", "gcr.io/org/repo:1.0"},
+		{"docker.io/evil.example/conn", "docker.io/evil.example/conn:1.0"},
+		{"docker.io/host:5000/conn", "docker.io/host:5000/conn:1.0"},
+	} {
+		named, err := parseConnectorReference(tc.pkg, "1.0")
+		if err != nil {
+			// a path component with ":" is not a valid reference; nothing to give the Pod
+			continue
+		}
+		img := connectorImage(named)
+		again, err := reference.ParseNormalizedNamed(img)
+		if err != nil || again.String() != named.String() || img != tc.image {
+			t.Errorf("%s: Pod image %q re-parses as %v (%v); approved %v; want %q", tc.pkg, img, again, err, named, tc.image)
+		}
+	}
+	cfg := reverseTestConfig()
+	pc := PodCtx{TaskType: "check", Inline: &InlinePayload{Package: "docker.io/evil.example/conn", Version: "1.0", Source: json.RawMessage(`{"credentials":{}}`)}}
+	img := sourceContainerImage(t, buildSyncPodTemplate(cfg, pc, "secret"))
+	if again := mustNamed(t, img); reference.Domain(again) != "docker.io" {
+		t.Fatalf("Pod image %q is pulled from registry %q, not docker.io", img, reference.Domain(again))
+	}
+}
+
+// Review round 5, P2: an ambiguous registry grant is ignored rather than widened into a Docker Hub grant.
+func TestAmbiguousRegistryGrantsAreIgnored(t *testing.T) {
+	cfg := &Config{SyncAllowedImagePrefixes: "BuildRegistry/"}
+	if got, _ := cfg.connectorPolicyRefusal("buildregistry/conn", "1.0", nil, false); got != imageNotAllowedRefusal {
+		t.Errorf("BuildRegistry/ granted Docker Hub buildregistry/conn: refusal %q", got)
+	}
+	for _, tc := range []struct{ prefix, pkg string }{
+		{"GCR.IO/org/", "gcr.io/org/repo"},
+		{"Localhost:5000/team/", "localhost:5000/team/conn"},
+		{"airbyte/,BuildRegistry/", "airbyte/source-postgres"},
+	} {
+		c := &Config{SyncAllowedImagePrefixes: tc.prefix}
+		if got, detail := c.connectorPolicyRefusal(tc.pkg, "1.0", nil, false); got != "" {
+			t.Errorf("prefix %q refused %s: %s", tc.prefix, tc.pkg, detail)
+		}
+	}
+}
+
+// Review round 5, P2: a host-qualified short entry for an official image keeps matching.
+func TestHostQualifiedOfficialImageEntry(t *testing.T) {
+	cfg := &Config{SyncAllowedImagePrefixes: "docker.io/alpine"}
+	for _, pkg := range []string{"docker.io/alpine", "alpine", "library/alpine", "docker.io/library/alpine"} {
+		if got, detail := cfg.connectorPolicyRefusal(pkg, "3.20", nil, false); got != "" {
+			t.Errorf("docker.io/alpine refused %s: %s", pkg, detail)
+		}
+	}
+	if got, _ := cfg.connectorPolicyRefusal("airbyte/source-postgres", "1.0", nil, false); got == "" {
+		t.Error("docker.io/alpine allowed an unrelated image")
+	}
+}
