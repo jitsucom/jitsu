@@ -16,8 +16,17 @@ func TestSyncAdmissionExtraCA(t *testing.T) {
 							t.Fatal("CA trust must be limited to admission")
 						}
 						found = true
-						if len(container.VolumeMounts) != 1 || !container.VolumeMounts[0].ReadOnly {
-							t.Fatal("admission needs a read-only CA mount")
+						caMounts := 0
+						for _, mount := range container.VolumeMounts {
+							if mount.Name == "extra-ca" {
+								caMounts++
+								if !mount.ReadOnly {
+									t.Fatal("admission needs a read-only CA mount")
+								}
+							}
+						}
+						if caMounts != 1 {
+							t.Fatal("admission needs exactly one CA mount")
 						}
 					}
 				}

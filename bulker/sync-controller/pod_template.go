@@ -167,6 +167,13 @@ func (c *PodCtx) needsLeaseRenewal() bool {
 	return c.TaskType == "read"
 }
 
+// needsKubernetesAPI reports whether any container of the Pod calls the
+// Kubernetes API: admission acquires the lease, the sidecar renews and
+// releases it. Only then does the Pod get a ServiceAccount token.
+func (c *PodCtx) needsKubernetesAPI() bool {
+	return c.needsAdmission() || c.needsLeaseRenewal()
+}
+
 // needsLoadCatalogState reports whether the load-catalog-state init runs.
 // Only read consumes catalog+state files.
 func (c *PodCtx) needsLoadCatalogState() bool {
@@ -381,11 +388,12 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 			v1.EnvVar{Name: "STARTED_BY", Value: startedBy},
 		)
 		initContainers = append(initContainers, v1.Container{
-			Name:      "admission",
-			Image:     c.SidecarImage,
-			Command:   []string{"/app/sidecar", "admission"},
-			Env:       admissionEnv,
-			Resources: smallResources(),
+			Name:         "admission",
+			Image:        c.SidecarImage,
+			Command:      []string{"/app/sidecar", "admission"},
+			Env:          admissionEnv,
+			VolumeMounts: []v1.VolumeMount{serviceAccountTokenMount},
+			Resources:    smallResources(),
 		})
 	}
 
@@ -545,6 +553,9 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		{Name: "shared", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}},
 		{Name: "pipes", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}},
 	}
+	if pc.needsKubernetesAPI() {
+		volumes = append(volumes, serviceAccountTokenVolume())
+	}
 	if pc.needsConfigSecret() && secretName != "" {
 		volumes = append(volumes, v1.Volume{
 			Name:         "config",
@@ -557,6 +568,9 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 	// In all cases the sidecar reads pipes and persists results.
 	sourceVolumeMounts := []v1.VolumeMount{sharedMount, pipesMount}
 	sidecarVolumeMounts := []v1.VolumeMount{sharedMount, pipesMount}
+	if pc.needsLeaseRenewal() {
+		sidecarVolumeMounts = append(sidecarVolumeMounts, serviceAccountTokenMount)
+	}
 
 	sourceCommand := pc.sourceCommand()
 	if sourceCommand != "" && c.syncFastShutdownEnabled(syncID) {
@@ -611,6 +625,7 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 			ShareProcessNamespace:         ptr.To(false),
 			TerminationGracePeriodSeconds: ptr.To(int64(c.ContainerGraceShutdownSeconds)),
 			ServiceAccountName:            c.PodsServiceAccount,
+			AutomountServiceAccountToken:  ptr.To(false),
 			NodeSelector:                  parseNodeSelector(c.KubernetesNodeSelector),
 			InitContainers:                initContainers,
 			Containers:                    containers,
@@ -659,4 +674,39 @@ func (c *PodCtx) taskDescriptor() TaskDescriptor {
 // of Config because these are deploy-time injected, not configured.
 func envOrEmpty(name string) string {
 	return os.Getenv(name)
+}
+
+// The sync pod does not automount its ServiceAccount token: Kubernetes would
+// put it in every container, connector images included, where any file-reading
+// connector could return it. Only admission (lease acquire) and the sidecar
+// of a read (lease renew/release) call the Kubernetes API, so only they mount
+// it, and spec/check/discover Pods get no token at all.
+const (
+	serviceAccountTokenVolumeName = "sa-token"
+	serviceAccountTokenPath       = "/var/run/secrets/kubernetes.io/serviceaccount"
+	// Must stay 3607, the value kubelet uses for the automounted token. The API
+	// server extends tokens requested with exactly this lifetime (GKE: to about a
+	// year), and the sidecar reads the token once and reuses it for runs that
+	// can last hours. Any other value would make lease renewal fail after it.
+	serviceAccountTokenExpirationSeconds = 3607
+)
+
+var serviceAccountTokenMount = v1.VolumeMount{Name: serviceAccountTokenVolumeName, MountPath: serviceAccountTokenPath, ReadOnly: true}
+
+// serviceAccountTokenVolume reproduces the automounted kube-api-access volume:
+// token, cluster CA and namespace at their usual file names.
+func serviceAccountTokenVolume() v1.Volume {
+	return v1.Volume{Name: serviceAccountTokenVolumeName, VolumeSource: v1.VolumeSource{Projected: &v1.ProjectedVolumeSource{
+		DefaultMode: ptr.To(int32(0o644)),
+		Sources: []v1.VolumeProjection{
+			{ServiceAccountToken: &v1.ServiceAccountTokenProjection{Path: "token", ExpirationSeconds: ptr.To(int64(serviceAccountTokenExpirationSeconds))}},
+			{ConfigMap: &v1.ConfigMapProjection{
+				LocalObjectReference: v1.LocalObjectReference{Name: "kube-root-ca.crt"},
+				Items:                []v1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}},
+			}},
+			{DownwardAPI: &v1.DownwardAPIProjection{Items: []v1.DownwardAPIVolumeFile{
+				{Path: "namespace", FieldRef: &v1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.namespace"}},
+			}}},
+		},
+	}}}
 }
