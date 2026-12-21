@@ -193,6 +193,32 @@ describe("SyncService", () => {
     ]);
   });
 
+  it.each(["cuid", "legacy"])("prefers an exact %s workspace ID over a colliding slug", async kind => {
+    const { user, workspace } = await seedWorkspace();
+    const other = await seedWorkspace();
+    const prisma = deps().prisma;
+    const id = kind === "cuid" ? workspace.id : `legacy-${workspace.id}`;
+    if (kind === "legacy") {
+      await prisma.workspace.create({
+        data: { id, name: "Legacy workspace", workspaceAccess: { create: { userId: user.internalId! } } },
+      });
+    }
+    await prisma.workspace.update({ where: { id: other.workspace.id }, data: { slug: id } });
+    const dispatched: (string | null)[] = [];
+    server.use(
+      http.get("http://syncctl.test.local/spec", ({ request }) => {
+        dispatched.push(new URL(request.url).searchParams.get("workspaceId"));
+        return HttpResponse.json({ ok: true });
+      })
+    );
+    const service = svc();
+    expect((await service.getConnectorSpec(user, id, { ...PKG, force: true })).pending).toBe(true);
+    await expect(service.getConnectorSpec(other.user, id, { ...PKG, force: true })).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(dispatched).toEqual([id]);
+  });
+
   it("resolves a CUID-shaped slug before an admin requests a spec", async () => {
     const { user, workspace } = await seedWorkspace({ admin: true, member: false });
     const slug = `c${workspace.id.slice(1, 24)}-`;

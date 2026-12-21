@@ -8,7 +8,7 @@ import { hash as juavaHash, requireDefined, rpc } from "juava";
 import stableHash from "stable-hash";
 import { SessionUser } from "../schema";
 import { source_taskDbModel } from "../../prisma/schema";
-import { verifyAccess } from "../api";
+import { verifyAccess, verifyAccessById } from "../api";
 import { ApiError } from "../shared/errors";
 import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal } from "../schema/secrets";
 import { withSchemaDefaults } from "../schema/config-objects";
@@ -87,14 +87,14 @@ export class SyncService {
   }
 
   private async preflightWorkspaceId(user: SessionUser, route: string): Promise<string> {
-    // Slugs can look like CUIDs. Resolve the stored ID before authorization
-    // and never forward a route string as a Kubernetes label.
-    const workspace = await this.prisma.workspace.findFirst({
-      where: { deleted: false, OR: [{ id: route }, { slug: route }] },
-      select: { id: true },
-    });
-    if (!workspace) throw new ApiError("Workspace access denied", { status: 403 });
-    await verifyAccess(user, workspace.id);
+    // Legacy slugs can collide with IDs. Only try a slug on an ID miss,
+    // and never fall back to a different tenant after an access denial.
+    const select = { id: true, deleted: true };
+    const workspace =
+      (await this.prisma.workspace.findUnique({ where: { id: route }, select })) ??
+      (await this.prisma.workspace.findUnique({ where: { slug: route }, select }));
+    if (!workspace || workspace.deleted) throw new ApiError("Workspace access denied", { status: 403 });
+    await verifyAccessById(user, workspace.id);
     return workspace.id;
   }
 

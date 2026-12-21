@@ -16,9 +16,9 @@ func TestPreflightPodLabels(t *testing.T) {
 	for _, tc := range []struct {
 		name, method, path, workspace, task, syncID string
 	}{
-		{"check", "POST", "/check?workspaceId=owner", "owner", "check", ""},
-		{"discover", "POST", "/discover?workspaceId=owner", "owner", "discover", ""},
-		{"spec", "GET", "/spec?workspaceId=owner", "owner", "spec", ""},
+		{"check", "POST", "/check?workspaceId=owner&version=1", "owner", "check", ""},
+		{"discover", "POST", "/discover?workspaceId=owner&version=1", "owner", "discover", ""},
+		{"spec", "GET", "/spec?workspaceId=owner&version=1", "owner", "spec", ""},
 		{"legacy check", "POST", "/check?version=1", "", "check", ""},
 		{"legacy discover", "POST", "/discover?version=1", "", "discover", ""},
 		{"bound discover", "POST", "/discover?syncId=sync&workspaceId=other", "owner", "", "sync"},
