@@ -114,7 +114,7 @@ spec:
             # Separating it from syncctl's own SA keeps the pod-side blast
             # radius tiny (no pod create/delete, no Secret read, no log access).
             {{- include "jitsu-dev.env" (dict "ctx" . "service" "syncctl"
-                  "extra" (merge (dict "HTTP_PORT" "3043" "PODS_SERVICE_ACCOUNT" "sync-pod") (ternary (dict "SSL_CERT_FILE" "/etc/jitsu-ca/ca.crt") (dict) (not (empty .Values.syncctlExtraCAConfigMap))))
+                  "extra" (merge (dict "HTTP_PORT" "3043" "PODS_SERVICE_ACCOUNT" "sync-pod" "PREFLIGHT_SERVICE_ACCOUNT" "sync-preflight") (ternary (dict "SSL_CERT_FILE" "/etc/jitsu-ca/ca.crt") (dict) (not (empty .Values.syncctlExtraCAConfigMap))))
                   "exclude" (list "KUBERNETES_NAMESPACE")) | nindent 12 }}
           volumeMounts:
             - name: build
@@ -268,4 +268,14 @@ subjects:
   - kind: ServiceAccount
     name: sync-pod
     namespace: {{ .Release.Namespace }}
+---
+# `sync-preflight` runs the sync Pods that never call the Kubernetes API (spec, check,
+# discover). It has no Role, RoleBinding or cloud identity, and no token is mounted.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sync-preflight
+  labels:
+    {{- include "jitsu-dev.labels" . | nindent 4 }}
+automountServiceAccountToken: false
 {{- end }}
