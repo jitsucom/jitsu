@@ -42,40 +42,32 @@ import (
 //	                                    {package, version, authorized, credentials}
 //	  destinationConfig.json          ← persisted destination config
 //
-//	/shared/                         (emptyDir, read-write)
+//	/destination-config/             (read Pods only: the same Secret, this one key,
+//	                                  mounted read-only into the sidecar alone)
+//	  destinationConfig.json          ← what the sidecar reads (DESTINATION_CONFIG_PATH)
+//
+//	/shared/                         (emptyDir, read-write; the source container mounts it)
 //	  config.json                     ← unwrapped airbyte config (this init writes it):
 //	                                    serviceConfig.credentials, with OAuth tokens
 //	                                    refreshed for OAuth-authorized services. This
 //	                                    is what the source connector reads via --config.
-//	  destinationConfig.json          ← copied from /config by this init
 //	  catalog.json                    ← written by load-catalog-state init
 //	  state.json                      ← written by load-catalog-state init
 //	  discover.jsonl                  ← (optional) written by discover init
 //
-// Downstream containers read everything from /shared (single CONFIGS_PATH
-// for the sidecar; source connector reads /shared/config.json directly).
+// The sidecar reads catalog and state from /shared (CONFIGS_PATH) and the
+// destination config from its own mount; the source reads /shared/config.json.
 const (
 	configInDir   = "/config"
 	configOutDir  = "/shared"
 	configInPath  = configInDir + "/serviceConfig.json"
 	configOutPath = configOutDir + "/config.json"
-	destInPath    = configInDir + "/destinationConfig.json"
-	destOutPath   = configOutDir + "/destinationConfig.json"
 	jitsuManaged  = "JITSU_MANAGED"
 )
 
 func runOAuthRefresh() {
-	// Always shuttle destinationConfig.json from the Secret mount to /shared
-	// so the sidecar can read everything from a single CONFIGS_PATH directory.
-	// Best-effort — if it's not present (rare misconfiguration), the sidecar
-	// will surface a clearer "destination config file ... doesn't exist" error.
-	if dest, err := os.ReadFile(destInPath); err != nil {
-		logging.Warnf("[oauth] reading %s: %v (sidecar will fail later)", destInPath, err)
-	} else if err := os.WriteFile(destOutPath, dest, 0o644); err != nil {
-		logging.Errorf("[oauth] writing %s: %v", destOutPath, err)
-		os.Exit(1)
-	}
-
+	// destinationConfig.json is not copied to /shared: the source container mounts /shared, and it must not read the
+	// destination's config. The sidecar reads it from its own mount (DESTINATION_CONFIG_PATH, set by the pod template).
 	in, err := os.ReadFile(configInPath)
 	if err != nil {
 		logging.Errorf("[oauth] reading %s: %v", configInPath, err)

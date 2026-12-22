@@ -154,6 +154,18 @@ func (c *PodCtx) needsConfigSecret() bool {
 	return c.TaskType != "spec"
 }
 
+// needsDestinationConfig reports whether the sidecar delivers to a destination and so needs its config.
+// Only read does; spec, check and discover never touch the destination.
+func (c *PodCtx) needsDestinationConfig() bool {
+	return c.TaskType == "read"
+}
+
+const (
+	destinationConfigVolumeName = "destination-config"
+	destinationConfigDir        = "/destination-config"
+	destinationConfigFile       = "destinationConfig.json"
+)
+
 // needsAdmission reports whether the admission init container (quota +
 // lease) should run. Only `read` gates on admission — spec/check/discover
 // are independent of per-sync leasing & quota.
@@ -400,8 +412,8 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 	if pc.needsOauthRefresh() {
 		// oauth-refresh: reads /config/serviceConfig.json, unwraps `credentials`
 		// (calling Nango first when authorized=true) and writes the airbyte
-		// config to /shared/config.json. Also copies /config/destinationConfig.json
-		// to /shared/destinationConfig.json when present.
+		// config to /shared/config.json. It does not copy destinationConfig.json:
+		// /shared is mounted by the source, so the sidecar reads it from its own mount.
 		oauthEnv := append([]v1.EnvVar{}, baseEnv...)
 		oauthEnv = append(oauthEnv,
 			v1.EnvVar{Name: "NANGO_API_HOST", Value: c.NangoAPIHost},
@@ -575,6 +587,19 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 	sidecarVolumeMounts := []v1.VolumeMount{sharedMount, pipesMount}
 	if pc.needsLeaseRenewal() {
 		sidecarVolumeMounts = append(sidecarVolumeMounts, serviceAccountTokenMount)
+	}
+	if pc.needsDestinationConfig() && secretName != "" {
+		// Only the sidecar delivers to the destination, so only the sidecar gets its config: one key of the per-Pod
+		// Secret, read-only. It is never copied to /shared, which the source container mounts.
+		volumes = append(volumes, v1.Volume{Name: destinationConfigVolumeName, VolumeSource: v1.VolumeSource{Secret: &v1.SecretVolumeSource{
+			SecretName: secretName,
+			Items:      []v1.KeyToPath{{Key: destinationConfigFile, Path: destinationConfigFile}},
+			// A Secret without the key (a misconfiguration) still starts the Pod; the sidecar then reports
+			// "destination config file ... doesn't exist", as it did before.
+			Optional: ptr.To(true),
+		}}})
+		sidecarVolumeMounts = append(sidecarVolumeMounts, v1.VolumeMount{Name: destinationConfigVolumeName, MountPath: destinationConfigDir, ReadOnly: true})
+		sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "DESTINATION_CONFIG_PATH", Value: destinationConfigDir + "/" + destinationConfigFile})
 	}
 
 	sourceCommand := pc.sourceCommand()

@@ -955,8 +955,8 @@ func (s *ReadSideCar) sendGoodStatus(status string, description, errMsg string, 
 	})
 }
 
-// configsPath returns the directory that holds catalog.json, state.json
-// and destinationConfig.json for the current run.
+// configsPath returns the directory that holds catalog.json and state.json
+// for the current run (and destinationConfig.json when DESTINATION_CONFIG_PATH is unset).
 //
 //   - Default ("/config")   : Secret mount used by the legacy reactive flow.
 //   - CONFIGS_PATH overrides : CronJob-driven runs set it to "/shared",
@@ -1013,8 +1013,18 @@ func (s *ReadSideCar) loadCatalog() error {
 	return nil
 }
 
+// destinationConfigPath returns where the sidecar reads the destination config. Sync Pods set DESTINATION_CONFIG_PATH
+// to a mount only the sidecar has, so the source container, which shares /shared, never sees the destination's
+// config. Without it, the file sits with catalog.json and state.json.
+func destinationConfigPath() string {
+	if p := os.Getenv("DESTINATION_CONFIG_PATH"); p != "" {
+		return p
+	}
+	return configsPath() + "/destinationConfig.json"
+}
+
 func (s *ReadSideCar) loadDestinationConfig() error {
-	destinationConfigPath := configsPath() + "/destinationConfig.json"
+	destinationConfigPath := destinationConfigPath()
 	if _, err := os.Stat(destinationConfigPath); os.IsNotExist(err) {
 		return fmt.Errorf("destination config file %s doesn't exist", destinationConfigPath)
 	}
