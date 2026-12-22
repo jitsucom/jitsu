@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"os/exec"
+	"slices"
 	"testing"
 
 	"github.com/jitsucom/bulker/jitsubase/appbase"
@@ -199,5 +201,51 @@ func TestInlineSyncDatabaseURLRemainsLiteral(t *testing.T) {
 	}
 	if checked != 2 {
 		t.Fatalf("checked %d database consumers", checked)
+	}
+}
+
+func TestAdmissionRejectsEmptySecretToken(t *testing.T) {
+	cfg := credentialTestConfig(t)
+	cfg.ConsoleURL = "http://console"
+	for _, cron := range []bool{false, true} {
+		pc := PodCtx{TaskType: "read", Cron: cron, Inline: &InlinePayload{Package: "airbyte/source-test", Version: "1"}}
+		command := func() []string {
+			for _, c := range buildSyncPodTemplate(cfg, pc, "job-config").Spec.InitContainers {
+				if c.Name == "admission" {
+					return c.Command
+				}
+			}
+			t.Fatal("missing admission container")
+			return nil
+		}
+		direct := []string{"/app/sidecar", "admission"}
+		args := command()
+		if len(args) < 5 || !slices.Equal(args[len(args)-2:], direct) {
+			t.Fatalf("expected guarded admission command, got %q", args)
+		}
+		// Stand in for the sidecar and verify that the guard forwards the subcommand.
+		args[len(args)-2] = "/bin/echo"
+		for _, token := range []string{"", "test-value"} {
+			cmd := exec.Command(args[0], args[1:]...)
+			cmd.Env = []string{"CONSOLE_TOKEN=" + token}
+			out, err := cmd.CombinedOutput()
+			if token == "" {
+				if err == nil || !bytes.Contains(out, []byte("CONSOLE_TOKEN")) {
+					t.Fatalf("empty token did not stop admission: %v %q", err, out)
+				}
+			} else if err != nil || string(out) != "admission\n" {
+				t.Fatalf("valid token did not reach admission: %v %q", err, out)
+			}
+		}
+		cfg.ConsoleURL = ""
+		if !slices.Equal(command(), direct) {
+			t.Fatal("unexpected guard without a Console URL")
+		}
+		cfg.ConsoleURL = "http://console"
+		cfg.SyncRuntimeSecret = ""
+		if !slices.Equal(command(), direct) {
+			t.Fatal("unexpected guard in inline mode")
+		}
+		cfg.SyncRuntimeSecret = "sync-runtime"
 	}
 }

@@ -409,10 +409,18 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 			v1.EnvVar{Name: "STARTED_BY", Value: startedBy},
 			c.syncCredential("CONSOLE_TOKEN", "SYNCCTL_CONSOLE_TOKEN", c.ConsoleToken),
 		)
+		admissionCommand := []string{"/app/sidecar", "admission"}
+		if c.SyncRuntimeSecret != "" && c.ConsoleURL != "" {
+			// A required Secret key can still be empty after rotation. Check the
+			// actual pod environment before the sidecar can skip quota admission.
+			admissionCommand = append([]string{"/bin/sh", "-c",
+				`: "${CONSOLE_TOKEN:?CONSOLE_TOKEN must be nonempty}"; exec "$@"`, "admission"},
+				admissionCommand...)
+		}
 		initContainers = append(initContainers, v1.Container{
 			Name:         "admission",
 			Image:        c.SidecarImage,
-			Command:      []string{"/app/sidecar", "admission"},
+			Command:      admissionCommand,
 			Env:          admissionEnv,
 			VolumeMounts: []v1.VolumeMount{serviceAccountTokenMount},
 			Resources:    smallResources(),

@@ -125,7 +125,7 @@ Request body:
 
 ### Kubernetes credentials for ordinary sync pods
 
-Set `SYNCCTL_SYNC_RUNTIME_SECRET` to a Secret in the sync pod namespace. Supply the same keys to the controller (for example, via its `envFrom`). The controller uses individual required `secretKeyRef` entries for configured credentials. Empty optional settings do not require keys. When the Console URL is set, admission requires the Console token key even if the controller did not load it. Verify the value is nonempty before deployment. Leaving this setting empty preserves inline values for existing installations. Use Secret references in production.
+Set `SYNCCTL_SYNC_RUNTIME_SECRET` to a Secret in the sync pod namespace. Supply the same keys to the controller (for example, via its `envFrom`). The controller uses individual required `secretKeyRef` entries for configured credentials. Empty optional settings do not require keys. With Secret references and a Console URL configured, admission requires a nonempty Console token. The init container checks the value at startup using `/bin/sh`, which custom sidecar images must provide. Leaving this setting empty preserves inline values for existing installations. Use Secret references in production.
 
 | Consumer | Keys in the Secret |
 | --- | --- |
