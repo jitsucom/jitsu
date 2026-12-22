@@ -142,6 +142,9 @@ func (c *Config) PostInit(settings *appbase.AppSettings) error {
 	if c.ReverseEnabled && (c.RepositoryBaseURL == "" || c.ReverseRuntimeSecret == "" || c.reverseServiceAccount() == "") {
 		return fmt.Errorf("reverse runs require repository, runtime Secret and pod service account")
 	}
+	if err := c.validatePreflightServiceAccount(); err != nil {
+		return err
+	}
 	if c.ReverseEnabled {
 		if err := c.initReversePodSettings(); err != nil {
 			return err
@@ -160,4 +163,18 @@ func (c *Config) syncPodServiceAccount(pc *PodCtx) string {
 		return c.PreflightServiceAccount
 	}
 	return c.PodsServiceAccount
+}
+
+// validatePreflightServiceAccount refuses a preflight account that Reverse ETL runner Pods also use: the runner's
+// account carries Lease permissions, which spec, check and discover Pods must not have. It checks the values syncctl
+// resolved, whatever set them.
+func (c *Config) validatePreflightServiceAccount() error {
+	preflight := c.PreflightServiceAccount
+	if !c.ReverseEnabled || preflight == "" || preflight == c.PodsServiceAccount {
+		return nil
+	}
+	if preflight == c.reverseServiceAccount() {
+		return fmt.Errorf("PREFLIGHT_SERVICE_ACCOUNT %q is also the Reverse ETL runner's service account; use a dedicated account", preflight)
+	}
+	return nil
 }

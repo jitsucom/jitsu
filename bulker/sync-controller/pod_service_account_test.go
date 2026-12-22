@@ -64,3 +64,27 @@ func TestPreflightServiceAccountFallsBackWhenUnset(t *testing.T) {
 		}
 	}
 }
+
+func TestPreflightServiceAccountMustDifferFromReverseRunner(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		reverse               bool
+		pods, preflight, retl string
+		wantErr               bool
+	}{
+		{name: "dedicated accounts", reverse: true, pods: "sync-pod", preflight: "sync-preflight", retl: "retl-runner"},
+		{name: "preflight is the runner account", reverse: true, pods: "sync-pod", preflight: "retl-runner", retl: "retl-runner", wantErr: true},
+		{name: "preflight is the runner fallback", reverse: true, pods: "sync-pod", preflight: "sync-pod", retl: ""},
+		{name: "runner falls back to pods, preflight separate", reverse: true, pods: "sync-pod", preflight: "sync-preflight", retl: ""},
+		{name: "preflight unset", reverse: true, pods: "sync-pod", preflight: "", retl: "sync-pod"},
+		{name: "reverse disabled", reverse: false, pods: "sync-pod", preflight: "retl-runner", retl: "retl-runner"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{ReverseEnabled: tc.reverse, PodsServiceAccount: tc.pods, PreflightServiceAccount: tc.preflight, ReverseServiceAccount: tc.retl}
+			err := cfg.validatePreflightServiceAccount()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("validatePreflightServiceAccount() = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
