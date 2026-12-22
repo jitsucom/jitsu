@@ -8,7 +8,7 @@ import { initTelemetry, withProductAnalytics } from "../../lib/server/telemetry"
 import { onUserCreated } from "../../lib/server/ee";
 import { getServerEnv } from "../../lib/server/serverEnv";
 import { isMaintenanceActive, isReadOnly } from "../../lib/server/maintenance";
-import { shouldRejectPersonalEmailSignup } from "../../lib/server/signup-restrictions";
+import { shouldRejectSignupEmail } from "../../lib/server/signup-restrictions";
 import { WORK_EMAIL_REQUIRED_MESSAGE } from "../../lib/shared/email-domains";
 
 const log = getServerLog("api/init-user");
@@ -76,7 +76,7 @@ export default createRoute()
         // profile (above) — so we never reject/delete a recovering user — i.e. a
         // genuinely new account is about to be created. The helper deletes the
         // orphaned Firebase account.
-        if (await shouldRejectPersonalEmailSignup(user)) {
+        if (await shouldRejectSignupEmail(user)) {
           throw new ApiError(WORK_EMAIL_REQUIRED_MESSAGE, {
             status: 403,
             responseObject: { code: "personal-email-rejected" },
