@@ -166,6 +166,10 @@ const (
 	destinationConfigFile       = "destinationConfig.json"
 )
 
+// sidecarImagePullPolicy is shared by every container that runs the sidecar image. oauth-refresh writes the
+// destination snapshot and the sidecar reads it, so with a mutable tag they must not run different cached versions.
+const sidecarImagePullPolicy = v1.PullAlways
+
 // destinationConfigPathEnv tells oauth-refresh where to write the destination config snapshot and the sidecar where
 // to read it. Without it (a template from before this variable), both use /shared/destinationConfig.json.
 var destinationConfigPathEnv = v1.EnvVar{Name: "DESTINATION_CONFIG_PATH", Value: destinationConfigDir + "/" + destinationConfigFile}
@@ -404,12 +408,13 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 			v1.EnvVar{Name: "STARTED_BY", Value: startedBy},
 		)
 		initContainers = append(initContainers, v1.Container{
-			Name:         "admission",
-			Image:        c.SidecarImage,
-			Command:      []string{"/app/sidecar", "admission"},
-			Env:          admissionEnv,
-			VolumeMounts: []v1.VolumeMount{serviceAccountTokenMount},
-			Resources:    smallResources(),
+			Name:            "admission",
+			Image:           c.SidecarImage,
+			ImagePullPolicy: sidecarImagePullPolicy,
+			Command:         []string{"/app/sidecar", "admission"},
+			Env:             admissionEnv,
+			VolumeMounts:    []v1.VolumeMount{serviceAccountTokenMount},
+			Resources:       smallResources(),
 		})
 	}
 
@@ -431,12 +436,13 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 			oauthMounts = append(oauthMounts, v1.VolumeMount{Name: destinationConfigVolumeName, MountPath: destinationConfigDir})
 		}
 		initContainers = append(initContainers, v1.Container{
-			Name:         "oauth-refresh",
-			Image:        c.SidecarImage,
-			Command:      []string{"/app/sidecar", "oauth-refresh"},
-			Env:          oauthEnv,
-			VolumeMounts: oauthMounts,
-			Resources:    smallResources(),
+			Name:            "oauth-refresh",
+			Image:           c.SidecarImage,
+			ImagePullPolicy: sidecarImagePullPolicy,
+			Command:         []string{"/app/sidecar", "oauth-refresh"},
+			Env:             oauthEnv,
+			VolumeMounts:    oauthMounts,
+			Resources:       smallResources(),
 		})
 	}
 
@@ -468,12 +474,13 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		}
 		loadEnv = append(loadEnv, v1.EnvVar{Name: "OPTIONS_JSON", Value: optionsJSON})
 		initContainers = append(initContainers, v1.Container{
-			Name:         "load-catalog-state",
-			Image:        c.SidecarImage,
-			Command:      []string{"/app/sidecar", "load-catalog-state"},
-			Env:          loadEnv,
-			VolumeMounts: []v1.VolumeMount{configMount, sharedMount},
-			Resources:    smallResources(),
+			Name:            "load-catalog-state",
+			Image:           c.SidecarImage,
+			ImagePullPolicy: sidecarImagePullPolicy,
+			Command:         []string{"/app/sidecar", "load-catalog-state"},
+			Env:             loadEnv,
+			VolumeMounts:    []v1.VolumeMount{configMount, sharedMount},
+			Resources:       smallResources(),
 		})
 	}
 
@@ -631,7 +638,7 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		{
 			Name:            "sidecar",
 			Image:           c.SidecarImage,
-			ImagePullPolicy: v1.PullAlways,
+			ImagePullPolicy: sidecarImagePullPolicy,
 			Env:             sidecarEnv,
 			VolumeMounts:    sidecarVolumeMounts,
 			Resources:       sidecarResources(),

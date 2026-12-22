@@ -110,3 +110,43 @@ func TestReadPodsSnapshotDestinationConfigForTheSidecarOnly(t *testing.T) {
 		}
 	}
 }
+
+// A check or discover bound to a saved sync (POST /discover?syncId=…) loads the sync, destination included. Only a
+// read may carry the destination config into its Pod Secret: oauth-refresh copies whatever the Secret holds, and
+// without DESTINATION_CONFIG_PATH it copies into /shared, which the connector mounts.
+func TestPodSecretCarriesDestinationConfigOnlyForReads(t *testing.T) {
+	runner := &JobRunner{config: reverseTestConfig(), namespace: "default"}
+	entry := &SyncEntry{ID: "sync-1", WorkspaceID: "ws-1", Destination: []byte(`{"id":"dst-1","destinationType":"postgres"}`)}
+	for _, taskType := range []string{"check", "discover", "read"} {
+		secret, err := runner.buildPodSecret("pod-config", PodCtx{TaskType: taskType, SyncID: entry.ID, Entry: entry})
+		if err != nil {
+			t.Fatalf("%s: buildPodSecret: %v", taskType, err)
+		}
+		_, has := secret.Data[destinationConfigFile]
+		if want := taskType == "read"; has != want {
+			t.Errorf("%s: Pod Secret has %s = %t, want %t", taskType, destinationConfigFile, has, want)
+		}
+	}
+}
+
+// oauth-refresh writes the destination snapshot and the sidecar reads it. With a mutable image tag, a node must not
+// run a cached old oauth-refresh next to a freshly pulled sidecar, so every container on the sidecar image shares
+// one pull policy.
+func TestSidecarImageContainersShareOnePullPolicy(t *testing.T) {
+	sidecarImage := reverseTestConfig().SidecarImage
+	for name, pod := range tokenPodVariants() {
+		var policies []string
+		for _, c := range allContainers(pod) {
+			if c.Image != sidecarImage {
+				continue
+			}
+			policies = append(policies, c.Name+"="+string(c.ImagePullPolicy))
+			if c.ImagePullPolicy != sidecarImagePullPolicy {
+				t.Errorf("%s: container %q on the sidecar image has pull policy %q, want %q", name, c.Name, c.ImagePullPolicy, sidecarImagePullPolicy)
+			}
+		}
+		if len(policies) < 2 && isRead(name) {
+			t.Errorf("%s: expected several sidecar-image containers in a read Pod, got %v", name, policies)
+		}
+	}
+}
