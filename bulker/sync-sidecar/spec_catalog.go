@@ -41,7 +41,7 @@ func (s *SpecCatalogSideCar) Run() {
 	s.log("Sidecar. command: %s, taskId: %s, package: %s:%s startedAt: %s", s.command, s.taskId, s.packageName, s.packageVersion, s.startedAt.Format(time.RFC3339))
 	var stdOutErrWaitGroup sync.WaitGroup
 
-	s.errPipe, _ = os.Open(s.stdErrPipeFile)
+	s.errPipe = s.openPipe(s.stdErrPipeFile)
 	defer s.errPipe.Close()
 	stdOutErrWaitGroup.Add(1)
 	// read from stderr
@@ -58,7 +58,7 @@ func (s *SpecCatalogSideCar) Run() {
 		}
 	}()
 
-	s.outPipe, _ = os.Open(s.stdOutPipeFile)
+	s.outPipe = s.openPipe(s.stdOutPipeFile)
 	defer s.outPipe.Close()
 	if s.cancelled.Load() {
 		return

@@ -155,7 +155,8 @@ func writeJSON(path string, v any) error {
 // such message is present. The output of `airbyte/source-X discover` mixes
 // log lines with the actual catalog message; we only care about the latter.
 func extractCatalogFromDiscover(path string) (any, error) {
-	f, err := os.Open(path)
+	// discover ran the connector, which could have left a symlink or a FIFO here.
+	f, err := openConnectorFile(path, connectorRegularFile)
 	if err != nil {
 		return nil, err
 	}

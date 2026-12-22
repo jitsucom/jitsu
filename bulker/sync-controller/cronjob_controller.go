@@ -350,8 +350,8 @@ func (c *CronJobController) deleteCronJob(syncID string) error {
 
 // upsertSecret creates or updates the per-CronJob Secret holding the source
 // config.json + destinationConfig.json that the Pod's containers consume.
-// File names match what sync-sidecar's ReadSideCar.loadDestinationConfig
-// expects at /config/destinationConfig.json.
+// oauth-refresh snapshots destinationConfig.json into a volume only the sidecar
+// reads (destinationConfigVolumeName); the source never sees it.
 func (c *CronJobController) upsertSecret(entry *SyncEntry) error {
 	name := c.secretName(entry.ID)
 	// /config/serviceConfig.json holds the Jitsu service config wrapper

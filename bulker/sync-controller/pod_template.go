@@ -154,6 +154,36 @@ func (c *PodCtx) needsConfigSecret() bool {
 	return c.TaskType != "spec"
 }
 
+// needsDestinationConfig reports whether the sidecar delivers to a destination and so needs its config.
+// Only read does; spec, check and discover never touch the destination.
+func (c *PodCtx) needsDestinationConfig() bool {
+	return c.TaskType == "read"
+}
+
+const (
+	destinationConfigVolumeName = "destination-config"
+	destinationConfigDir        = "/destination-config"
+	destinationConfigFile       = "destinationConfig.json"
+)
+
+const (
+	destinationGuardContainerName = "destination-guard"
+	// sharedDestinationConfigPath is where an oauth-refresh older than DESTINATION_CONFIG_PATH writes the destination
+	// config. In a Pod from this template, the file must never exist.
+	sharedDestinationConfigPath = "/shared/" + destinationConfigFile
+	// destinationGuardTerminationLog is Kubernetes' default termination message path, set explicitly because the
+	// guard writes to it: the task record copies a terminated container's message (accumulatePodStatus).
+	destinationGuardTerminationLog = "/dev/termination-log"
+)
+
+// sidecarImagePullPolicy is shared by every container that runs the sidecar image. oauth-refresh writes the
+// destination snapshot and the sidecar reads it, so with a mutable tag they must not run different cached versions.
+const sidecarImagePullPolicy = v1.PullAlways
+
+// destinationConfigPathEnv tells oauth-refresh where to write the destination config snapshot and the sidecar where
+// to read it. Without it (a template from before this variable), both use /shared/destinationConfig.json.
+var destinationConfigPathEnv = v1.EnvVar{Name: "DESTINATION_CONFIG_PATH", Value: destinationConfigDir + "/" + destinationConfigFile}
+
 // needsAdmission reports whether the admission init container (quota +
 // lease) should run. Only `read` gates on admission — spec/check/discover
 // are independent of per-sync leasing & quota.
@@ -388,33 +418,62 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 			v1.EnvVar{Name: "STARTED_BY", Value: startedBy},
 		)
 		initContainers = append(initContainers, v1.Container{
-			Name:         "admission",
-			Image:        c.SidecarImage,
-			Command:      []string{"/app/sidecar", "admission"},
-			Env:          admissionEnv,
-			VolumeMounts: []v1.VolumeMount{serviceAccountTokenMount},
-			Resources:    smallResources(),
+			Name:            "admission",
+			Image:           c.SidecarImage,
+			ImagePullPolicy: sidecarImagePullPolicy,
+			Command:         []string{"/app/sidecar", "admission"},
+			Env:             admissionEnv,
+			VolumeMounts:    []v1.VolumeMount{serviceAccountTokenMount},
+			Resources:       smallResources(),
 		})
 	}
 
 	if pc.needsOauthRefresh() {
 		// oauth-refresh: reads /config/serviceConfig.json, unwraps `credentials`
 		// (calling Nango first when authorized=true) and writes the airbyte
-		// config to /shared/config.json. Also copies /config/destinationConfig.json
-		// to /shared/destinationConfig.json when present.
+		// config to /shared/config.json. For reads it also snapshots
+		// destinationConfig.json into the private destination volume
+		// (DESTINATION_CONFIG_PATH), never into /shared, which the source mounts.
 		oauthEnv := append([]v1.EnvVar{}, baseEnv...)
 		oauthEnv = append(oauthEnv,
 			v1.EnvVar{Name: "NANGO_API_HOST", Value: c.NangoAPIHost},
 			v1.EnvVar{Name: "NANGO_SECRET_KEY", Value: c.NangoSecretKey},
 			v1.EnvVar{Name: "GOOGLE_ADS_DEVELOPER_TOKEN", Value: c.GoogleAdsDeveloperToken},
 		)
+		oauthMounts := []v1.VolumeMount{configMount, sharedMount}
+		if pc.needsDestinationConfig() {
+			oauthEnv = append(oauthEnv, destinationConfigPathEnv)
+			oauthMounts = append(oauthMounts, v1.VolumeMount{Name: destinationConfigVolumeName, MountPath: destinationConfigDir})
+		}
 		initContainers = append(initContainers, v1.Container{
-			Name:         "oauth-refresh",
-			Image:        c.SidecarImage,
-			Command:      []string{"/app/sidecar", "oauth-refresh"},
-			Env:          oauthEnv,
-			VolumeMounts: []v1.VolumeMount{configMount, sharedMount},
-			Resources:    smallResources(),
+			Name:            "oauth-refresh",
+			Image:           c.SidecarImage,
+			ImagePullPolicy: sidecarImagePullPolicy,
+			Command:         []string{"/app/sidecar", "oauth-refresh"},
+			Env:             oauthEnv,
+			VolumeMounts:    oauthMounts,
+			Resources:       smallResources(),
+		})
+	}
+
+	if pc.needsDestinationConfig() {
+		// destination-guard: fail the Pod, before any container runs the connector image, if the destination config
+		// was written to /shared. Only an oauth-refresh from a sidecar image older than this template does that (it
+		// ignores DESTINATION_CONFIG_PATH). Failing closed turns that version mismatch into a visible error instead
+		// of a sync that succeeds while the connector can read the destination's credentials.
+		// It runs on the sidecar image, which already sees /shared, and mounts /shared read-only: the check needs no
+		// other image or write access next to the source's credentials. The message goes to the termination log too,
+		// which the task record keeps after the Pod is deleted.
+		initContainers = append(initContainers, v1.Container{
+			Name:            destinationGuardContainerName,
+			Image:           c.SidecarImage,
+			ImagePullPolicy: sidecarImagePullPolicy,
+			Command: []string{"sh", "-c", fmt.Sprintf(
+				`if [ -e %[1]s ]; then msg="ERROR: %[1]s exists: the sidecar image (%[2]s) is older than syncctl and does not support DESTINATION_CONFIG_PATH. Update the sidecar image."; echo "$msg" >&2; echo "$msg" > %[3]s; exit 1; fi`,
+				sharedDestinationConfigPath, c.SidecarImage, destinationGuardTerminationLog)},
+			TerminationMessagePath: destinationGuardTerminationLog,
+			VolumeMounts:           []v1.VolumeMount{{Name: sharedMount.Name, MountPath: sharedMount.MountPath, ReadOnly: true}},
+			Resources:              smallResources(),
 		})
 	}
 
@@ -446,12 +505,13 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		}
 		loadEnv = append(loadEnv, v1.EnvVar{Name: "OPTIONS_JSON", Value: optionsJSON})
 		initContainers = append(initContainers, v1.Container{
-			Name:         "load-catalog-state",
-			Image:        c.SidecarImage,
-			Command:      []string{"/app/sidecar", "load-catalog-state"},
-			Env:          loadEnv,
-			VolumeMounts: []v1.VolumeMount{configMount, sharedMount},
-			Resources:    smallResources(),
+			Name:            "load-catalog-state",
+			Image:           c.SidecarImage,
+			ImagePullPolicy: sidecarImagePullPolicy,
+			Command:         []string{"/app/sidecar", "load-catalog-state"},
+			Env:             loadEnv,
+			VolumeMounts:    []v1.VolumeMount{configMount, sharedMount},
+			Resources:       smallResources(),
 		})
 	}
 
@@ -576,6 +636,14 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 	if pc.needsLeaseRenewal() {
 		sidecarVolumeMounts = append(sidecarVolumeMounts, serviceAccountTokenMount)
 	}
+	if pc.needsDestinationConfig() {
+		// A private snapshot of the destination config: oauth-refresh copies it from the Secret at Pod start, and only
+		// the sidecar reads it. An emptyDir, not the Secret itself, so an in-place Secret update during the run cannot
+		// change the destination of a read that has already started. The source and discover containers never mount it.
+		volumes = append(volumes, v1.Volume{Name: destinationConfigVolumeName, VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}})
+		sidecarVolumeMounts = append(sidecarVolumeMounts, v1.VolumeMount{Name: destinationConfigVolumeName, MountPath: destinationConfigDir, ReadOnly: true})
+		sidecarEnv = append(sidecarEnv, destinationConfigPathEnv)
+	}
 
 	sourceCommand := pc.sourceCommand()
 	if sourceCommand != "" && c.syncFastShutdownEnabled(syncID) {
@@ -601,7 +669,7 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		{
 			Name:            "sidecar",
 			Image:           c.SidecarImage,
-			ImagePullPolicy: v1.PullAlways,
+			ImagePullPolicy: sidecarImagePullPolicy,
 			Env:             sidecarEnv,
 			VolumeMounts:    sidecarVolumeMounts,
 			Resources:       sidecarResources(),
