@@ -183,10 +183,10 @@ describe("SyncService", () => {
     );
     expect((await service.getConnectorSpec(user, workspace.id, pkg)).pending).toBe(true);
     expect(calls).toBe(3);
-    await deps().pgPool.query("update newjitsu.source_spec set error = 'pending' where package = $1 and version = $2", [
-      pkg.package,
-      pkg.version,
-    ]);
+    await deps().pgPool.query(
+      "update newjitsu.source_spec set error = 'pending', timestamp = now() where package = $1 and version = $2",
+      [pkg.package, pkg.version]
+    );
     expect((await service.getConnectorSpec(user, workspace.id, pkg)).pending).toBe(true);
     expect(calls).toBe(3);
   });
@@ -210,6 +210,31 @@ describe("SyncService", () => {
       args
     );
     expect(result.rows[0].error).toBe("pending:syncctl:new");
+  });
+
+  it.each([false, true])("preserves a spec completed before a late inline response (force=%s)", async force => {
+    const { user, workspace } = await seedWorkspace();
+    const pkg = { ...PKG, version: force ? "1.2.5" : "1.2.6" };
+    const args = [pkg.package, pkg.version];
+    const writeSpec = (name: string) =>
+      deps().pgPool.query(
+        `insert into newjitsu.source_spec (package, version, timestamp, specs) values ($1, $2, now(), $3)
+         on conflict (package,version) do update set specs = excluded.specs`,
+        [...args, JSON.stringify({ name })]
+      );
+    if (force) await writeSpec("previous");
+    let receivedForce: string | null = null;
+    server.use(
+      http.get("http://syncctl.test.local/spec", async ({ request }) => {
+        receivedForce = new URL(request.url).searchParams.get("force");
+        await writeSpec("completed");
+        return HttpResponse.json({ ok: true });
+      })
+    );
+    const service = svc();
+    expect((await service.getConnectorSpec(user, workspace.id, { ...pkg, force })).pending).toBe(true);
+    expect(receivedForce).toBe(String(force));
+    expect((await service.getConnectorSpec(user, workspace.id, pkg)).specs).toEqual({ name: "completed" });
   });
 
   it("dispatches preflight with the authorized workspace ID even for slug routes and conflicting config", async () => {

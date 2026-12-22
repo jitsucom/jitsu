@@ -46,7 +46,7 @@ func TestClearPendingSpec(t *testing.T) {
 		t.Fatalf("rows left=%d, targeted pending=%d", total, pending)
 	}
 	rejected := errors.New("pod rejected")
-	if err := DispatchSpec(pool, "success", "1", "rejected", func(context.Context) error { return rejected }); !errors.Is(err, rejected) {
+	if err := DispatchSpec(pool, "success", "1", "rejected", true, func(context.Context) error { return rejected }); !errors.Is(err, rejected) {
 		t.Fatalf("dispatch error: %v", err)
 	}
 	var valid bool
@@ -54,10 +54,18 @@ func TestClearPendingSpec(t *testing.T) {
 		t.Fatalf("failed dispatch lost previous spec: %v", err)
 	}
 	for _, pod := range []string{"old", "new"} {
-		if err := DispatchSpec(pool, "success", "1", pod, func(context.Context) error { return nil }); err != nil {
+		if err := DispatchSpec(pool, "success", "1", pod, true, func(context.Context) error { return nil }); err != nil {
 			t.Fatal(err)
 		}
 	}
+	assertCached := func() {
+		t.Helper()
+		err := DispatchSpec(pool, "success", "1", "duplicate", false, func(context.Context) error { return rejected })
+		if !errors.Is(err, ErrSpecCached) {
+			t.Fatalf("unexpected duplicate dispatch: %v", err)
+		}
+	}
+	assertCached()
 	// Older inline pods and the controller can finish after a forced
 	// refresh has reserved a marker. Neither may claim its result.
 	if err := InsertSpecError(pool, "success", "1", time.Now(), "late inline failure"); err != nil {
@@ -78,9 +86,10 @@ func TestClearPendingSpec(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT specs->>'pod' FROM source_spec WHERE package='success'`).Scan(&winner); err != nil || winner != "new" {
 		t.Fatalf("overlapping refresh: %s, %v", winner, err)
 	}
+	assertCached()
 	// A fast completion starts before the dispatch callback has returned.
 	complete := make(chan error, 1)
-	if err := DispatchSpec(pool, "fast", "1", "pod", func(context.Context) error {
+	if err := DispatchSpec(pool, "fast", "1", "pod", false, func(context.Context) error {
 		go func() {
 			complete <- FinishPendingSpec(pool, "fast", "1", "pod", nil, time.Now(), "connector returned no spec")
 		}()
@@ -100,7 +109,7 @@ func TestClearPendingSpec(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT error FROM source_spec WHERE package='fast'`).Scan(&message); err != nil || message != "connector returned no spec" {
 		t.Fatalf("lost early completion: %q, %v", message, err)
 	}
-	if err := DispatchSpec(pool, "invalid", "1", "pod", func(context.Context) error { return nil }); err != nil {
+	if err := DispatchSpec(pool, "invalid", "1", "pod", false, func(context.Context) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if err := FinishPendingSpec(pool, "invalid", "1", "pod", `{"value":"\u0000"}`, time.Now(), ""); err != nil {

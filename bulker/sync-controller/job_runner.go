@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"regexp"
@@ -561,12 +562,13 @@ func (j *JobRunner) CreatePod(pc PodCtx) TaskStatus {
 	}
 	if pc.TaskType == "spec" && j.config.SyncRuntimeSecret != "" {
 		pod.Annotations["specMarker"] = db.SpecPendingMarker(podName)
-		err := db.DispatchSpec(j.dbpool, pkg, ver, podName, func(ctx context.Context) error {
-			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			_, err := j.clientset.CoreV1().Pods(j.namespace).Create(ctx, pod, metav1.CreateOptions{})
-			return err
+		err := db.DispatchSpec(j.dbpool, pkg, ver, podName, pc.ForceSpec, func(ctx context.Context) error {
+			return j.createSpecPod(ctx, pod)
 		})
+		if errors.Is(err, db.ErrSpecCached) {
+			ts.Status, ts.PodName = StatusAlreadyCreated, ""
+			return ts
+		}
 		if err != nil {
 			j.Errorf("Cannot dispatch spec for %s: %v", podName, err)
 			ts.Status, ts.Error = StatusCreateFailed, "could not schedule connector spec"
@@ -591,6 +593,27 @@ func (j *JobRunner) CreatePod(pc PodCtx) TaskStatus {
 	}
 	j.sendStatus(&ts)
 	return ts
+}
+
+// A timed-out Create may have persisted the Pod. Reconcile by a unique
+// dispatch ID since an existing Pod can have the same short name.
+func (j *JobRunner) createSpecPod(ctx context.Context, pod *v1.Pod) error {
+	pods := j.clientset.CoreV1().Pods(j.namespace)
+	id := uuid.New()
+	pod.Annotations["specDispatchID"] = id
+	createCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err := pods.Create(createCtx, pod, metav1.CreateOptions{})
+	if err == nil {
+		return nil
+	}
+	checkCtx, cancelCheck := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelCheck()
+	existing, getErr := pods.Get(checkCtx, pod.Name, metav1.GetOptions{})
+	if getErr == nil && existing.Annotations["specDispatchID"] == id {
+		return nil
+	}
+	return err
 }
 
 // buildPodSecret produces the v1.Secret containing serviceConfig.json (and,

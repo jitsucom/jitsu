@@ -175,14 +175,25 @@ func withSpecLock(pool *pgxpool.Pool, pkg, version string, fn func(context.Conte
 	})
 }
 
+// ErrSpecCached indicates another dispatch won the cache miss.
+var ErrSpecCached = errors.New("spec already cached or in progress")
+
 // Roll back the reservation if Kubernetes rejects the Pod. A failed forced
 // refresh must leave the existing result or in-flight attempt intact.
-func DispatchSpec(pool *pgxpool.Pool, pkg, version, pod string, create func(context.Context) error) error {
+func DispatchSpec(pool *pgxpool.Pool, pkg, version, pod string, force bool, create func(context.Context) error) error {
 	return withSpecLock(pool, pkg, version, func(ctx context.Context, tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO source_spec (package,version,specs,timestamp,error)
+		// Recheck the cache under the lock. Only explicit refreshes and
+		// expired pending attempts may replace an existing row.
+		tag, err := tx.Exec(ctx, `INSERT INTO source_spec AS s (package,version,specs,timestamp,error)
 			VALUES ($1,$2,NULL,now(),$3) ON CONFLICT (package,version)
-			DO UPDATE SET specs=NULL,timestamp=now(),error=$3`, pkg, version, SpecPendingMarker(pod)); err != nil {
+			DO UPDATE SET specs=NULL,timestamp=now(),error=$3
+			WHERE $4 OR (s.specs IS NULL AND (s.error='pending' OR s.error LIKE 'pending:syncctl:%')
+			  AND s.timestamp < now() - interval '1 hour')`, pkg, version, SpecPendingMarker(pod), force)
+		if err != nil {
 			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrSpecCached
 		}
 		return create(ctx)
 	})

@@ -60,6 +60,7 @@ func (o SyncOptions) DeduplicateFlag() bool {
 //     {package, version, source config wrapper, destination config}.
 type PodCtx struct {
 	TaskType    string // spec / check / discover / read
+	ForceSpec   bool   // bypass the cache for an explicit refresh
 	WorkspaceID string
 	SyncID      string // required when Entry is set
 	TaskID      string // for cron read leave empty → field-ref to metadata.name

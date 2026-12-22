@@ -319,44 +319,61 @@ export class SyncService {
       // Allow another attempt if syncctl stopped between reserving the row
       // and creating the pod, or never received its terminal status.
       const res = await this.pgPool.query(
-        `select specs, error from newjitsu.source_spec where package = $1 and version = $2
-           and not (specs is null and coalesce(error, '') like 'pending:syncctl:%' and timestamp < now() - interval '1 hour')`,
+        `select specs, error, xmin::text as revision,
+                specs is null and (error = 'pending' or error like 'pending:syncctl:%')
+                  and timestamp < now() - interval '1 hour' as expired
+           from newjitsu.source_spec where package = $1 and version = $2`,
         [opts.package, opts.version]
       );
       let error;
+      const cached = res.rows[0];
       // force=true must re-fetch from the controller even when a cached spec
       // row exists — otherwise a tag rebuilt in place keeps serving stale specs.
-      if (res.rowCount === 1 && !opts.force) {
-        const specs = res.rows[0].specs;
+      if (cached && !cached.expired && !opts.force) {
+        const specs = cached.specs;
         if (specs) {
           return { ok: true, specs };
         }
-        error = boundText(res.rows[0].error) ?? "unknown error";
+        error = boundText(cached.error) ?? "unknown error";
         if (error === "pending" || error.startsWith("pending:syncctl:")) {
           return { ok: false, pending: true };
         }
       }
-      if (!res.rowCount || opts.force) {
+      if (!cached || cached.expired || opts.force) {
         const checkRes = await rpc(url + "/spec", {
           method: "GET",
           headers: { "Content-Type": "application/json", ...authHeaders },
-          query: { workspaceId: authorizedWorkspaceId, package: opts.package, version: opts.version },
+          query: {
+            workspaceId: authorizedWorkspaceId,
+            package: opts.package,
+            version: opts.version,
+            force: String(!!opts.force),
+          },
         });
         if (!checkRes.ok) {
           return { ok: false, error: boundText(checkRes.error) ?? "unknown error" };
         }
         // A controller advertising a marker already recorded it before
         // dispatch. A fast pod may even have finished before this response.
-        if (checkRes.pendingMarker) {
+        if (checkRes.pendingMarker || checkRes.cached) {
           return { ok: false, pending: true };
         }
-        await this.pgPool.query(
-          `insert into newjitsu.source_spec as s (package, version, specs, timestamp, error)
-             values ($1, $2, null, $3, $4)
-             ON CONFLICT ON CONSTRAINT source_spec_pkey DO UPDATE SET specs = null, timestamp = $3, error = $4
-             WHERE coalesce(s.error, '') NOT LIKE 'pending:syncctl:%' OR s.timestamp < now() - interval '1 hour'`,
-          [opts.package, opts.version, new Date(), "pending"]
-        );
+        // Legacy controllers leave the pending write to Console. Only
+        // replace the row we actually observed before the RPC. A newer
+        // result or controller-owned attempt must survive a late response.
+        if (!cached) {
+          await this.pgPool.query(
+            `insert into newjitsu.source_spec (package, version, specs, timestamp, error)
+             values ($1, $2, null, now(), 'pending') on conflict (package, version) do nothing`,
+            [opts.package, opts.version]
+          );
+        } else if (cached.expired || !cached.error?.startsWith("pending:syncctl:")) {
+          await this.pgPool.query(
+            `update newjitsu.source_spec set specs = null, timestamp = now(), error = 'pending'
+             where package = $1 and version = $2 and xmin::text = $3`,
+            [opts.package, opts.version, cached.revision]
+          );
+        }
         return { ok: false, pending: true };
       }
       return error ? { ok: false, error } : { ok: false, pending: true };

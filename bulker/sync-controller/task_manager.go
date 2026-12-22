@@ -92,6 +92,7 @@ func (t *TaskManager) resolveSyncEntry(c *gin.Context, syncID string) (*SyncEntr
 func (t *TaskManager) SpecHandler(c *gin.Context) {
 	pc := PodCtx{
 		TaskType:    "spec",
+		ForceSpec:   c.DefaultQuery("force", "true") != "false", // older direct callers always requested a refresh
 		WorkspaceID: c.Query("workspaceId"),
 		Inline: &InlinePayload{
 			Package: c.Query("package"),
@@ -107,6 +108,10 @@ func (t *TaskManager) SpecHandler(c *gin.Context) {
 	// This lets Console roll out support first while older replicas still poll.
 	result := gin.H{"ok": true, "taskId": ts.PodName}
 	if t.jobRunner.config.SyncRuntimeSecret != "" {
+		if ts.Status == StatusAlreadyCreated {
+			c.JSON(http.StatusOK, gin.H{"ok": true, "cached": true})
+			return
+		}
 		result["pendingMarker"] = db.SpecPendingMarker(ts.PodName)
 	}
 	c.JSON(http.StatusOK, result)

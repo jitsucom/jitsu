@@ -11,8 +11,11 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 )
 
 func TestPreflightPodLabels(t *testing.T) {
@@ -58,7 +61,7 @@ func TestSpecPendingMarkerRequiresRuntimeSecret(t *testing.T) {
 	for _, secret := range []string{"", "sync-runtime"} {
 		cfg := reverseTestConfig()
 		cfg.SyncRuntimeSecret = secret
-		runner := &JobRunner{config: cfg, clientset: fake.NewClientset(), namespace: "default", taskStatusCh: make(chan *TaskStatus, 1)}
+		runner := &JobRunner{config: cfg, clientset: fake.NewClientset(), namespace: "default", taskStatusCh: make(chan *TaskStatus, 2)}
 		if secret != "" {
 			dsn := os.Getenv("SYNCCTL_TEST_DATABASE_URL")
 			if dsn == "" {
@@ -103,9 +106,42 @@ func TestSpecPendingMarkerRequiresRuntimeSecret(t *testing.T) {
 			if err != nil || pod.Annotations["specMarker"] != marker {
 				t.Fatalf("spec pod does not carry the dispatched marker: %v", err)
 			}
+			for _, force := range []string{"false", "true"} {
+				next := httptest.NewRecorder()
+				router.ServeHTTP(next, httptest.NewRequest("GET", "/spec?package=airbyte/source-test&version=1&force="+force, nil))
+				var reply struct {
+					OK     bool
+					Cached bool
+					TaskID string
+				}
+				if err := json.Unmarshal(next.Body.Bytes(), &reply); err != nil || !reply.OK || reply.Cached != (force == "false") || (reply.TaskID != "") != (force == "true") {
+					t.Fatalf("force=%s response %s", force, next.Body)
+				}
+			}
 		}
 		if result.Marker != want {
 			t.Errorf("marker %q, want %q", result.Marker, want)
+		}
+	}
+}
+
+func TestSpecCreateTimeout(t *testing.T) {
+	for _, persisted := range []bool{false, true} {
+		client := fake.NewClientset()
+		runner := &JobRunner{clientset: client, namespace: "default"}
+		pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "source-spec", Namespace: "default", Annotations: map[string]string{}}}
+		client.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			saved := a.(ktesting.CreateAction).GetObject().(*v1.Pod).DeepCopy()
+			if !persisted {
+				saved.Annotations["specDispatchID"] = "different-attempt"
+			}
+			if err := client.Tracker().Create(a.GetResource(), saved, a.GetNamespace()); err != nil {
+				t.Fatal(err)
+			}
+			return true, nil, context.DeadlineExceeded
+		})
+		if err := runner.createSpecPod(context.Background(), pod); (err == nil) != persisted {
+			t.Fatalf("persisted=%v, err=%v", persisted, err)
 		}
 	}
 }
