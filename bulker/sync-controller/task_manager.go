@@ -13,6 +13,7 @@ import (
 	"github.com/jitsucom/bulker/jitsubase/appbase"
 	"github.com/jitsucom/bulker/jitsubase/safego"
 	"github.com/jitsucom/bulker/sync-sidecar/db"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 type TaskManager struct {
@@ -363,6 +364,49 @@ func (t *TaskManager) listenTaskStatus() {
 	}
 }
 
+// Retire only abandoned attempts, including after a rollback to inline
+// credentials. Snapshot the candidates before listing Pods. If Kubernetes
+// is unavailable, leave all markers intact until the next sweep.
+func (t *TaskManager) cleanupOrphanedSpecs() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rows, err := t.dbpool.Query(ctx, `SELECT DISTINCT error FROM source_spec
+		WHERE specs IS NULL AND error LIKE 'pending:syncctl:%' AND timestamp < now() - interval '1 hour'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	stale := map[string]bool{}
+	for rows.Next() {
+		var marker string
+		if err := rows.Scan(&marker); err != nil {
+			return err
+		}
+		stale[marker] = true
+	}
+	if rows.Err() != nil || len(stale) == 0 {
+		return rows.Err()
+	}
+	j := t.jobRunner
+	pods, err := j.clientset.CoreV1().Pods(j.namespace).List(ctx, metav1.ListOptions{LabelSelector: k8sCreatorLabel + "=" + k8sCreatorLabelValue})
+	if err != nil {
+		return err
+	}
+	for _, pod := range pods.Items {
+		delete(stale, db.SpecPendingMarker(pod.Name))
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	markers := make([]string, 0, len(stale))
+	for marker := range stale {
+		markers = append(markers, marker)
+	}
+	_, err = t.dbpool.Exec(ctx, `DELETE FROM source_spec WHERE specs IS NULL
+		AND error = ANY($1::text[]) AND timestamp < now() - interval '1 hour'`, markers)
+	return err
+}
+
 // runRetentionSweeper performs the hourly source_task retention sweep on its
 // own goroutine. The global windowed DELETE can take a while; keeping it off
 // listenTaskStatus's select loop ensures status updates from the watcher
@@ -372,6 +416,9 @@ func (t *TaskManager) runRetentionSweeper() {
 	cleanupTicker := time.NewTicker(time.Hour)
 	defer cleanupTicker.Stop()
 	for {
+		if err := t.cleanupOrphanedSpecs(); err != nil {
+			t.Errorf("spec marker cleanup failed: %v", err)
+		}
 		select {
 		case <-t.closeCh:
 			return

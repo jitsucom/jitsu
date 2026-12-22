@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -36,15 +35,8 @@ func (s *SpecCatalogSideCar) Run() {
 	var err error
 	s.dbpool, err = pg.NewPGPool(s.databaseURL)
 	if s.specPod != "" {
-		// Pool creation parses the URL but connects lazily. Detect invalid
-		// credentials before opening the connector pipes as well.
-		if err != nil {
-			exitSpecDatabaseError()
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		err = s.dbpool.Ping(ctx)
-		cancel()
-		if err != nil {
+		// Check the actual reservation before opening the connector pipes.
+		if err != nil || db.VerifySpecReservation(s.dbpool, s.packageName, s.packageVersion, s.specPod) != nil {
 			exitSpecDatabaseError()
 		}
 	}

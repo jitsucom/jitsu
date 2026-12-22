@@ -106,6 +106,22 @@ func TestSpecPendingMarkerRequiresRuntimeSecret(t *testing.T) {
 			if err != nil || pod.Annotations["specMarker"] != marker {
 				t.Fatalf("spec pod does not carry the dispatched marker: %v", err)
 			}
+			ctx := context.Background()
+			manager.dbpool = runner.dbpool
+			if _, err := runner.dbpool.Exec(ctx, `UPDATE source_spec SET timestamp=now()-interval '2 hours';
+				INSERT INTO source_spec(package,version,error,timestamp) VALUES
+				('gone','1','pending:syncctl:missing',now()-interval '2 hours'),
+				('recent','1','pending:syncctl:new',now()),
+				('legacy','1','pending',now()-interval '2 hours')`); err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.cleanupOrphanedSpecs(); err != nil {
+				t.Fatal(err)
+			}
+			var kept, gone int
+			if err := runner.dbpool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE package='gone') FROM source_spec`).Scan(&kept, &gone); err != nil || kept != 3 || gone != 0 {
+				t.Fatalf("sweep: kept %d, missing pod markers %d, err %v", kept, gone, err)
+			}
 			for _, force := range []string{"false", "true"} {
 				next := httptest.NewRecorder()
 				router.ServeHTTP(next, httptest.NewRequest("GET", "/spec?package=airbyte/source-test&version=1&force="+force, nil))

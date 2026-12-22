@@ -58,6 +58,13 @@ func TestClearPendingSpec(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	other := syncTablesInOwnSchema(t, ctx, dsn, "other_"+uuid.NewString()[:8])
+	if err := VerifySpecReservation(pool, "success", "1", "new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifySpecReservation(other, "success", "1", "new"); err == nil {
+		t.Fatal("accepted another database without the reservation")
+	}
 	assertCached := func() {
 		t.Helper()
 		err := DispatchSpec(pool, "success", "1", "duplicate", false, func(context.Context) error { return rejected })

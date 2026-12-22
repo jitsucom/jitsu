@@ -316,12 +316,9 @@ export class SyncService {
     assertConnectorImageAllowed(opts);
     const { url, authHeaders } = this.syncctl();
     try {
-      // Allow another attempt if syncctl stopped between reserving the row
-      // and creating the pod, or never received its terminal status.
+      // Only syncctl can tell whether a pending attempt still has a live Pod.
       const res = await this.pgPool.query(
-        `select specs, error, xmin::text as revision,
-                specs is null and (error = 'pending' or error like 'pending:syncctl:%')
-                  and timestamp < now() - interval '1 hour' as expired
+        `select specs, error, xmin::text as revision
            from newjitsu.source_spec where package = $1 and version = $2`,
         [opts.package, opts.version]
       );
@@ -329,7 +326,7 @@ export class SyncService {
       const cached = res.rows[0];
       // force=true must re-fetch from the controller even when a cached spec
       // row exists — otherwise a tag rebuilt in place keeps serving stale specs.
-      if (cached && !cached.expired && !opts.force) {
+      if (cached && !opts.force) {
         const specs = cached.specs;
         if (specs) {
           return { ok: true, specs };
@@ -339,7 +336,7 @@ export class SyncService {
           return { ok: false, pending: true };
         }
       }
-      if (!cached || cached.expired || opts.force) {
+      if (!cached || opts.force) {
         const checkRes = await rpc(url + "/spec", {
           method: "GET",
           headers: { "Content-Type": "application/json", ...authHeaders },
@@ -367,7 +364,7 @@ export class SyncService {
              values ($1, $2, null, now(), 'pending') on conflict (package, version) do nothing`,
             [opts.package, opts.version]
           );
-        } else if (cached.expired || !cached.error?.startsWith("pending:syncctl:")) {
+        } else if (!cached.error?.startsWith("pending:syncctl:")) {
           await this.pgPool.query(
             `update newjitsu.source_spec set specs = null, timestamp = now(), error = 'pending'
              where package = $1 and version = $2 and xmin::text = $3`,

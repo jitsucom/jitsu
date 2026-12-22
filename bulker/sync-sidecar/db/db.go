@@ -182,13 +182,11 @@ var ErrSpecCached = errors.New("spec already cached or in progress")
 // refresh must leave the existing result or in-flight attempt intact.
 func DispatchSpec(pool *pgxpool.Pool, pkg, version, pod string, force bool, create func(context.Context) error) error {
 	return withSpecLock(pool, pkg, version, func(ctx context.Context, tx pgx.Tx) error {
-		// Recheck the cache under the lock. Only explicit refreshes and
-		// expired pending attempts may replace an existing row.
+		// Age alone cannot prove that the current Pod has stopped.
 		tag, err := tx.Exec(ctx, `INSERT INTO source_spec AS s (package,version,specs,timestamp,error)
 			VALUES ($1,$2,NULL,now(),$3) ON CONFLICT (package,version)
 			DO UPDATE SET specs=NULL,timestamp=now(),error=$3
-			WHERE $4 OR (s.specs IS NULL AND (s.error='pending' OR s.error LIKE 'pending:syncctl:%')
-			  AND s.timestamp < now() - interval '1 hour')`, pkg, version, SpecPendingMarker(pod), force)
+			WHERE $4::boolean`, pkg, version, SpecPendingMarker(pod), force)
 		if err != nil {
 			return err
 		}
@@ -196,6 +194,17 @@ func DispatchSpec(pool *pgxpool.Pool, pkg, version, pod string, force bool, crea
 			return ErrSpecCached
 		}
 		return create(ctx)
+	})
+}
+
+// VerifySpecReservation waits for dispatch to commit and checks that this
+// connection actually points at the controller's database. A ping alone can
+// succeed against another installation with an identical schema.
+func VerifySpecReservation(pool *pgxpool.Pool, pkg, version, pod string) error {
+	return withSpecLock(pool, pkg, version, func(ctx context.Context, tx pgx.Tx) error {
+		var found int
+		return tx.QueryRow(ctx, `SELECT 1 FROM source_spec WHERE package=$1 AND version=$2
+			AND specs IS NULL AND error=$3`, pkg, version, SpecPendingMarker(pod)).Scan(&found)
 	})
 }
 

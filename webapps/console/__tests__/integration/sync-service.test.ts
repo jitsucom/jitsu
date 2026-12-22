@@ -182,13 +182,13 @@ describe("SyncService", () => {
       [pkg.package, pkg.version]
     );
     expect((await service.getConnectorSpec(user, workspace.id, pkg)).pending).toBe(true);
-    expect(calls).toBe(3);
+    expect(calls).toBe(2);
     await deps().pgPool.query(
       "update newjitsu.source_spec set error = 'pending', timestamp = now() where package = $1 and version = $2",
       [pkg.package, pkg.version]
     );
     expect((await service.getConnectorSpec(user, workspace.id, pkg)).pending).toBe(true);
-    expect(calls).toBe(3);
+    expect(calls).toBe(2);
   });
 
   it("keeps a controller-owned spec marker when an inline response arrives late", async () => {
