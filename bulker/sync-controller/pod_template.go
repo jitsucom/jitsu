@@ -389,11 +389,13 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		// Console ships ServiceConfig with the service id, but only for
 		// inline payloads — spec runs (no Source) leave FROM_ID empty, which
 		// is fine because oauth-refresh isn't part of the spec init chain.
-		// Match the exact keys read by runOAuthRefresh.
-		var src map[string]json.RawMessage
+		var src struct {
+			ID         string `json:"id"`
+			Authorized bool   `json:"authorized"`
+		}
 		if err := json.Unmarshal(pc.Inline.Source, &src); err == nil {
-			_ = json.Unmarshal(src["id"], &fromID)
-			_ = json.Unmarshal(src["authorized"], &authorized)
+			fromID = src.ID
+			authorized = src.Authorized
 		}
 	}
 	startedBy := pc.startedByOrDefault()
