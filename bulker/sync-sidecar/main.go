@@ -194,7 +194,8 @@ func main() {
 		}
 		eventsLogService, err := eventslog.NewClickhouseEventsLog(eventsLogConfig)
 		if err != nil {
-			logging.Errorf("Unable to create clickhouse events log: %v", err)
+			// URL parser errors can include the full credential-bearing DSN.
+			logging.Errorf("Unable to create ClickHouse events log. Check the ClickHouse configuration.")
 		} else {
 			abstract.eventsLogService = eventsLogService
 		}

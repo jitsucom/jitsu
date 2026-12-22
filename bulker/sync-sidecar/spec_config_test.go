@@ -25,3 +25,19 @@ func TestSpecDatabaseConfigExit(t *testing.T) {
 		}
 	}
 }
+
+func TestMalformedClickHouseURLLog(t *testing.T) {
+	if os.Getenv("TEST_CLICKHOUSE_LOG") == "1" {
+		main()
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMalformedClickHouseURLLog$")
+	// An empty spec DB setting ends the child immediately after log initialization.
+	cmd.Env = []string{"TEST_CLICKHOUSE_LOG=1", "COMMAND=spec", "SPEC_POD_NAME=spec-test",
+		"CLICKHOUSE_URL=https://user:marker-pass@host:invalid/db"}
+	out, err := cmd.CombinedOutput()
+	exit, ok := err.(*exec.ExitError)
+	if !ok || exit.ExitCode() != db.SpecConfigExitCode || !bytes.Contains(out, []byte("Unable to create ClickHouse events log")) || bytes.Contains(out, []byte("marker-pass")) {
+		t.Fatalf("expected a sanitized ClickHouse startup error: %v %q", err, out)
+	}
+}

@@ -353,7 +353,8 @@ export class SyncService {
         await this.pgPool.query(
           `insert into newjitsu.source_spec as s (package, version, specs, timestamp, error)
              values ($1, $2, null, $3, $4)
-             ON CONFLICT ON CONSTRAINT source_spec_pkey DO UPDATE SET specs = null, timestamp = $3, error = $4`,
+             ON CONFLICT ON CONSTRAINT source_spec_pkey DO UPDATE SET specs = null, timestamp = $3, error = $4
+             WHERE coalesce(s.error, '') NOT LIKE 'pending:syncctl:%' OR s.timestamp < now() - interval '1 hour'`,
           [opts.package, opts.version, new Date(), "pending"]
         );
         return { ok: false, pending: true };

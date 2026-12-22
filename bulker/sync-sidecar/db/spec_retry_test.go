@@ -58,6 +58,14 @@ func TestClearPendingSpec(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Older inline pods and the controller can finish after a forced
+	// refresh has reserved a marker. Neither may claim its result.
+	if err := InsertSpecError(pool, "success", "1", time.Now(), "late inline failure"); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpsertSpec(pool, "success", "1", `{"pod":"late inline"}`, time.Now(), ""); err != nil {
+		t.Fatal(err)
+	}
 	for _, pod := range []string{"old", "new"} {
 		if err := FinishPendingSpec(pool, "success", "1", pod, `{"pod":"`+pod+`"}`, time.Now(), ""); err != nil {
 			t.Fatal(err)

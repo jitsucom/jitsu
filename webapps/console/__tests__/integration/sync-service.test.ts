@@ -191,6 +191,27 @@ describe("SyncService", () => {
     expect(calls).toBe(3);
   });
 
+  it("keeps a controller-owned spec marker when an inline response arrives late", async () => {
+    const { user, workspace } = await seedWorkspace();
+    const pkg = { ...PKG, version: "1.2.4" };
+    const args = [pkg.package, pkg.version];
+    server.use(
+      http.get("http://syncctl.test.local/spec", async () => {
+        await deps().pgPool.query(
+          "insert into newjitsu.source_spec (package, version, timestamp, error) values ($1, $2, now(), 'pending:syncctl:new')",
+          args
+        );
+        return HttpResponse.json({ ok: true });
+      })
+    );
+    expect((await svc().getConnectorSpec(user, workspace.id, pkg)).pending).toBe(true);
+    const result = await deps().pgPool.query(
+      "select error from newjitsu.source_spec where package = $1 and version = $2",
+      args
+    );
+    expect(result.rows[0].error).toBe("pending:syncctl:new");
+  });
+
   it("dispatches preflight with the authorized workspace ID even for slug routes and conflicting config", async () => {
     const { user, workspace } = await seedWorkspace();
     const { workspace: other } = await seedWorkspace();
