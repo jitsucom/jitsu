@@ -1,6 +1,6 @@
 import { Api, assertNotLimitedKey, inferUrl, nextJsApiHandler } from "../../../lib/api";
 import { ApiError } from "../../../lib/shared/errors";
-import { ApiKey } from "../../../lib/schema";
+import { ApiKey, inferTokenTypeFromId } from "../../../lib/schema";
 import { z } from "zod";
 import { db } from "../../../lib/server/db";
 import { hint, randomId } from "juava";
@@ -8,7 +8,7 @@ import { createHash } from "juava";
 import { mcpServer } from "../../../lib/server/mcp-server";
 import { WorkspaceRolesZodType } from "../../../lib/workspace-roles";
 import { assertCanCreateKey, resolveKeyWorkspace } from "../../../lib/server/key-creation";
-import { assertCliKeyExpiry, cliKeyExpiryLimit, CLI_KEY_TYPE } from "../../../lib/server/cli-key-lifetime";
+import { assertCliKeyExpiry, cliKeyExpiryLimit, CLI_KEY_TYPE } from "../../../lib/shared/cli-key-lifetime";
 
 const CreateKeyBody = z.object({
   name: z.string().optional(),
@@ -118,8 +118,9 @@ const api: Api = {
       if (Object.prototype.hasOwnProperty.call(body, "name")) data.name = body.name ?? null;
       if (Object.prototype.hasOwnProperty.call(body, "expiresAt")) {
         data.expiresAt = body.expiresAt ?? null;
-        // A CLI key cannot be made to never expire, or to outlive its maximum lifetime.
-        assertCliKeyExpiry(existing.type, existing.createdAt, data.expiresAt);
+        // A CLI key cannot be made to never expire, or to outlive its maximum lifetime. Older CLI keys have no stored
+        // type; resolve it from the id the same way authentication does.
+        assertCliKeyExpiry(existing.type ?? inferTokenTypeFromId(existing.id), existing.createdAt, data.expiresAt);
       }
       // MCP-aware update: a grant whose expiry is edited keeps its replay history in step with it (see oauth.ts).
       const updated = await mcpServer.updateUserApiTokenWithMcpHistory(query.id, data);

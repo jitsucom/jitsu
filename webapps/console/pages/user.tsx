@@ -6,6 +6,8 @@ import { useUser } from "../lib/context";
 import { get, useApi } from "../lib/useApi";
 import React, { useState } from "react";
 import { ApiKey, inferTokenTypeFromId } from "../lib/schema";
+import { CLI_KEY_MAX_LIFETIME_DAYS, CLI_KEY_TYPE, cliKeyExpiryLimit } from "../lib/shared/cli-key-lifetime";
+import { expiryEdit } from "../lib/key-expiry-edit";
 import { copyTextToClipboard, feedbackError, feedbackSuccess, confirmOp } from "../lib/ui";
 import { QueryResponse } from "../components/QueryResponse/QueryResponse";
 import { JitsuButton } from "../components/JitsuButton/JitsuButton";
@@ -204,6 +206,10 @@ const KeyModal: React.FC<KeyModalProps> = props => {
   // a Dayjs (specific date) or null (never expires).
   const initialEditDate = !isCreate && props.target.expiresAt ? dayjs(props.target.expiresAt) : null;
   const [editDate, setEditDate] = useState<Dayjs | null>(initialEditDate);
+  // A CLI key always expires, at most CLI_KEY_MAX_LIFETIME_DAYS after it was created; the API refuses anything else.
+  const isCliKey = !isCreate && effectiveType(props.target) === CLI_KEY_TYPE;
+  const cliLimit =
+    isCliKey && props.target.createdAt ? dayjs(cliKeyExpiryLimit(new Date(props.target.createdAt))) : undefined;
   const [loading, setLoading] = useState(false);
   const [workspaceId, setWorkspaceId] = useState<string | undefined>();
   const [role, setRole] = useState<KeyRole | undefined>();
@@ -224,10 +230,12 @@ const KeyModal: React.FC<KeyModalProps> = props => {
       } else {
         // Edit mode: same end-of-day snap as create. The DatePicker is
         // date-only; without this, choosing "today" would mark the key
-        // expired immediately.
+        // expired immediately. The expiry is sent only when the date was
+        // changed, so renaming a key never rewrites it. A CLI key's last
+        // allowed day is sent as its exact limit, not the end of that day.
         await props.onSubmit({
           name: name.trim() || null,
-          expiresAt: editDate ? editDate.endOf("day").toDate() : null,
+          ...expiryEdit(initialEditDate, editDate, cliLimit),
         });
       }
     } finally {
@@ -310,7 +318,13 @@ const KeyModal: React.FC<KeyModalProps> = props => {
           <Form.Item
             label="Expiration"
             help={
-              !isCreate ? (editDate ? "Leave blank to remove the expiration." : "Cleared — key will never expire.") : ""
+              isCliKey
+                ? `CLI keys expire at most ${CLI_KEY_MAX_LIFETIME_DAYS} days after they are created.`
+                : !isCreate
+                ? editDate
+                  ? "Leave blank to remove the expiration."
+                  : "Cleared — key will never expire."
+                : ""
             }
           >
             {isCreate ? (
@@ -319,9 +333,11 @@ const KeyModal: React.FC<KeyModalProps> = props => {
               <DatePicker
                 value={editDate}
                 onChange={setEditDate}
-                disabledDate={d => !!d && d.isBefore(dayjs().startOf("day"))}
+                disabledDate={d =>
+                  !!d && (d.isBefore(dayjs().startOf("day")) || (!!cliLimit && d.isAfter(cliLimit, "day")))
+                }
                 placeholder="Never"
-                allowClear
+                allowClear={!isCliKey}
               />
             )}
           </Form.Item>

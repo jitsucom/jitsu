@@ -4,7 +4,7 @@ import { db } from "../../../lib/server/db";
 import { hint, randomId } from "juava";
 import { createHash } from "juava";
 import { assertCanCreateKey } from "../../../lib/server/key-creation";
-import { cliKeyExpiryLimit, CLI_KEY_TYPE } from "../../../lib/server/cli-key-lifetime";
+import { cliKeyExpiryLimit, CLI_KEY_TYPE } from "../../../lib/shared/cli-key-lifetime";
 
 const api: Api = {
   url: inferUrl(__filename),

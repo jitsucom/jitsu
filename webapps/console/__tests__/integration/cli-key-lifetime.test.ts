@@ -3,7 +3,7 @@ import { createHash, randomId } from "juava";
 import { deps, seedWorkspace } from "./support/harness";
 import keysRoute from "../../pages/api/user/keys";
 import cliKeyRoute from "../../pages/api/user/cli-key";
-import { CLI_KEY_MAX_LIFETIME_DAYS } from "../../lib/server/cli-key-lifetime";
+import { CLI_KEY_MAX_LIFETIME_DAYS } from "../../lib/shared/cli-key-lifetime";
 
 // JITSU-377: a CLI key always expires, at most CLI_KEY_MAX_LIFETIME_DAYS after it was created, whichever path writes
 // it. The routes are called through their real handlers against a real database, as the signed-in user.
@@ -156,6 +156,35 @@ describe("editing a CLI key's expiry (PATCH /api/user/keys)", () => {
     const id = await storedKey(user.internalId, "api", new Date(), new Date(Date.now() + DAY));
     const res = await call(keysRoute, "PATCH", { expiresAt: null }, { id });
     expect(res.statusCode).toBe(200);
+    expect(await expiryOf(id)).toBeNull();
+  });
+});
+
+describe("editing an older CLI key stored without a type", () => {
+  // Older CLI keys have no stored type; authentication treats them as CLI keys by their jitsu-cli- id.
+  async function legacyKey(userId: string, createdAt: Date, expiresAt: Date | null) {
+    const id = `jitsu-cli-${randomId(22)}`;
+    await deps().prisma.userApiToken.create({
+      data: { id, hint: "x***", hash: createHash(randomId(24)), userId, type: null, createdAt, expiresAt },
+    });
+    return id;
+  }
+
+  it("holds it to the same limit: no clearing, no extending, renaming works", async () => {
+    const user = await signedIn();
+    const created = new Date(Date.now() - 10 * DAY);
+    const original = new Date(created.getTime() + MAX);
+    const id = await legacyKey(user.internalId, created, original);
+    expectCliRefusal(await call(keysRoute, "PATCH", { expiresAt: null }, { id }));
+    expectCliRefusal(await call(keysRoute, "PATCH", { expiresAt: iso(created.getTime() + MAX + DAY) }, { id }));
+    expect((await expiryOf(id))!.getTime()).toBe(original.getTime());
+    expect((await call(keysRoute, "PATCH", { name: "renamed" }, { id })).statusCode).toBe(200);
+  });
+
+  it("cannot be given an expiry on a key that has none and is past its limit", async () => {
+    const user = await signedIn();
+    const id = await legacyKey(user.internalId, new Date(Date.now() - 400 * DAY), null);
+    expectCliRefusal(await call(keysRoute, "PATCH", { expiresAt: iso(Date.now() + 30 * DAY) }, { id }));
     expect(await expiryOf(id)).toBeNull();
   });
 });
