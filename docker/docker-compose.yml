@@ -110,7 +110,10 @@ x-syncctl-env: &syncctl-env
   SYNCCTL_KUBERNETES_CLIENT_CONFIG: ${SYNCCTL_KUBERNETES_CLIENT_CONFIG:-}
   SYNCCTL_KUBERNETES_CONTEXT: ${SYNCCTL_KUBERNETES_CONTEXT:-}
   # The sidecar must be on the same release as syncctl: read Pods fail at destination-guard otherwise.
-  SYNCCTL_SIDECAR_IMAGE: ${SYNCCTL_SIDECAR_IMAGE:-jitsucom/sidecar:${RELEASE_TAG:-latest}}
+  # The syncctl command picks SYNCCTL_SIDECAR_IMAGE from the shell or docker/.env, then docker/.env.local, then this
+  # release tag. It is not set here directly: an environment key would override docker/.env.local.
+  SYNCCTL_RELEASE_TAG: ${RELEASE_TAG:-latest}
+  SYNCCTL_SIDECAR_IMAGE_FROM_SHELL: ${SYNCCTL_SIDECAR_IMAGE:-}
 
 # Environment files configuration
 x-env-files: &env-files
@@ -462,6 +465,7 @@ services:
           echo "Syncctl: SYNCCTL_KUBERNETES_CLIENT_CONFIG not set, skipping sync controller (this is normal if you don't need syncs)"
           exit 0
         fi
+        export SYNCCTL_SIDECAR_IMAGE="$${SYNCCTL_SIDECAR_IMAGE_FROM_SHELL:-$${SYNCCTL_SIDECAR_IMAGE:-jitsucom/sidecar:$${SYNCCTL_RELEASE_TAG:-latest}}}"
         exec /app/syncctl
     environment:
       <<: *syncctl-env
