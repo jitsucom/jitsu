@@ -1,8 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { deps, seedWorkspace } from "./support/harness";
 import { SyncService } from "../../lib/server/sync-service";
-import { MAX_CONNECTOR_TEXT_BYTES, MAX_LOG_LEVEL_BYTES, MAX_LOG_LINE_BYTES } from "../../lib/server/bounded-text";
-import { fillNotificationProps, partialSyncAlert } from "../../pages/api/admin/notifications";
+import {
+  boundText,
+  MAX_ALERT_TEXT_BYTES,
+  MAX_CONNECTOR_TEXT_BYTES,
+  MAX_LOG_LEVEL_BYTES,
+  MAX_LOG_LINE_BYTES,
+} from "../../lib/server/bounded-text";
+import { batchIncidentDetails, fillNotificationProps, partialSyncAlert } from "../../pages/api/admin/notifications";
 
 // Rows written before the sync controller and sidecar bounded connector output on write can hold megabytes.
 // Every read path in the sync service returns them bounded, with the text past the cap dropped.
@@ -162,8 +168,9 @@ describe("sync failure alerts", () => {
       [status(huge()), status(`_j:${JSON.stringify({ description: huge(), incidentDetails: huge() })}`)],
       "https://example.test"
     );
-    expectBounded(props.description, MAX_CONNECTOR_TEXT_BYTES);
-    expectBounded(props.incidentDetails, MAX_CONNECTOR_TEXT_BYTES);
+    // Alert payload fields are composed text, bounded at the alert limit (rows stored before the budget may be huge).
+    expectBounded(props.description, MAX_ALERT_TEXT_BYTES);
+    expectBounded(props.incidentDetails, MAX_ALERT_TEXT_BYTES);
     // Without metadata, the details are built from each status's own (bounded) description.
     const plain: any = fillNotificationProps(channel, entity, [status(huge()), status(huge())], "https://example.test");
     expectBounded(plain.incidentDetails, (MAX_CONNECTOR_TEXT_BYTES + 100) * 2);
@@ -187,5 +194,41 @@ describe("sync failure alerts", () => {
   it("never copies a raw connector error into a partial-sync alert", () => {
     const alert = partialSyncAlert(["users"], 0, huge());
     expectBounded(alert.description, MAX_CONNECTOR_TEXT_BYTES + 200);
+  });
+
+  it("budgets each part of a partial-sync alert, so nothing is cut again", () => {
+    const failed = Array.from({ length: 300 }, (_, i) => `${"s".repeat(300)}_${i}`);
+    const error = huge();
+    const alert = partialSyncAlert(failed, 5, error);
+    expect(Buffer.byteLength(alert.description)).toBeLessThanOrEqual(MAX_ALERT_TEXT_BYTES);
+    const props: any = fillNotificationProps(
+      channel,
+      entity,
+      [status(`_j:${JSON.stringify(alert)}`)],
+      "https://example.test"
+    );
+    // Unchanged by the alert's own bound: the stream list and the original truncation count survive.
+    expect(props.description).toBe(alert.description);
+    expect(props.description).toContain("Failed streams: ");
+    expect(props.description).toContain("and 280 more");
+    expect(props.description).toContain(boundText(error)!.split(" … ")[1]);
+    expect(props.description).not.toContain(MARKER);
+  });
+
+  it("keeps the latest error in a warehouse batch alert with many failed tables", () => {
+    const tables = Array.from({ length: 500 }, (_, i) => `${"t".repeat(100)}_${i}`);
+    const details = batchIncidentDetails("500 of 510 tables failed", tables, "invalid credentials");
+    expect(details).toContain("Latest error:\ninvalid credentials");
+    expect(details).toContain("and 480 more");
+    const props: any = fillNotificationProps(
+      channel,
+      entity,
+      [status(`_j:${JSON.stringify({ incidentDetails: details })}`)],
+      "https://example.test"
+    );
+    expect(props.incidentDetails).toBe(details);
+    const worst = batchIncidentDetails("x", tables, huge());
+    expect(Buffer.byteLength(worst)).toBeLessThanOrEqual(MAX_ALERT_TEXT_BYTES);
+    expect(worst).not.toContain(MARKER);
   });
 });

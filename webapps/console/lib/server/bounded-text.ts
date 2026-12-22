@@ -6,6 +6,11 @@
  */
 export const MAX_CONNECTOR_TEXT_BYTES = 2048;
 export const MAX_LOG_LINE_BYTES = 4096;
+/**
+ * Alert text composed by the console: a summary, a capped list of names, and one connector error bounded to
+ * MAX_CONNECTOR_TEXT_BYTES. Each part has its own budget, so a composed alert always fits and is never cut again.
+ */
+export const MAX_ALERT_TEXT_BYTES = 4096;
 /** Log levels are short words; rows stored before the sidecar normalized them may hold anything. */
 export const MAX_LOG_LEVEL_BYTES = 16;
 

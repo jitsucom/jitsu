@@ -321,11 +321,14 @@ func (s *AbstractSideCar) sendLog(logger, level string, message string) error {
 	return db.InsertTaskLog(s.dbpool, uuid.New().String(), level, logger, message, s.syncId, s.taskId, time.Now())
 }
 
-// normalizeLevel keeps only the known log levels. A connector log's level comes from the connector, so any other
-// value, of any size, is logged and stored as INFO instead of being passed through.
+// stderrLabels are the sidecar's own fixed labels for a connector's stderr; the log viewer highlights ERRSTD.
+var stderrLabels = map[string]bool{"ERRSTD": true, "STDERR": true}
+
+// normalizeLevel keeps only the known log levels and the sidecar's stderr labels. A connector log's level comes from
+// the connector, so any other value, of any size, is logged and stored as INFO instead of being passed through.
 func normalizeLevel(level string) string {
 	upper := strings.ToUpper(level)
-	if _, ok := logLevels[upper]; ok {
+	if _, ok := logLevels[upper]; ok || stderrLabels[upper] {
 		return upper
 	}
 	return "INFO"

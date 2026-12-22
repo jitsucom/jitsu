@@ -73,10 +73,12 @@ func TestConnectorLogLevelIsNormalized(t *testing.T) {
 	s.sourceLog(strings.Repeat("L", 3_000_000)+marker, "message")
 	s.sourceLog("warn", "message")
 	s.sourceLog("ERROR", "message")
-	if len(sink.levels) != 3 {
-		t.Fatalf("got %d log lines, want 3", len(sink.levels))
+	s.sourceLog("ERRSTD", "stderr line")
+	s._log("source", "STDERR", "stderr line")
+	if len(sink.levels) != 5 {
+		t.Fatalf("got %d log lines, want 5", len(sink.levels))
 	}
-	if want := []string{"INFO", "WARN", "ERROR"}; strings.Join(sink.levels, ",") != strings.Join(want, ",") {
+	if want := []string{"INFO", "WARN", "ERROR", "ERRSTD", "STDERR"}; strings.Join(sink.levels, ",") != strings.Join(want, ",") {
 		t.Fatalf("levels %.80q, want %v", sink.levels, want)
 	}
 }

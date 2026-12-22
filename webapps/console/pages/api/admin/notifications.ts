@@ -27,7 +27,7 @@ import pick from "lodash/pick";
 import ConnectionDeadLettered from "../../../emails/connection-dead-lettered";
 import { getServerEnv } from "../../../lib/server/serverEnv";
 import { isSlackWebhookUrl } from "../../../lib/shared/slack-webhook";
-import { boundText } from "../../../lib/server/bounded-text";
+import { boundText, MAX_ALERT_TEXT_BYTES, MAX_CONNECTOR_TEXT_BYTES } from "../../../lib/server/bounded-text";
 
 dayjs.extend(utc);
 
@@ -610,7 +610,10 @@ function computeBatchConnectionAggregate(
       // genuinely the most recent error, not whichever failed table happens to iterate first.
       if (ent.timestamp && (!latestFailureTimestamp || ent.timestamp > latestFailureTimestamp)) {
         latestFailureTimestamp = ent.timestamp;
-        latestFailureDescription = extractDescription(ent as unknown as StatusChange) ?? ent.description ?? undefined;
+        latestFailureDescription =
+          extractDescription(ent as unknown as StatusChange, MAX_CONNECTOR_TEXT_BYTES) ??
+          boundText(ent.description) ??
+          undefined;
       }
     }
     aggQueueSize += ent.queueSize || 0;
@@ -626,15 +629,19 @@ function computeBatchConnectionAggregate(
     aggIncidentDetails = `All ${perTableCount} table(s) succeeded.`;
   } else if (succeededCount === 0) {
     aggStatus = "FAILED";
-    aggIncidentDetails = `All ${perTableCount} table(s) failed: ${failedTableNames.join(", ")}.\n\nLatest error:\n${
-      latestFailureDescription ?? ""
-    }`;
+    aggIncidentDetails = batchIncidentDetails(
+      `All ${perTableCount} table(s) failed`,
+      failedTableNames,
+      latestFailureDescription
+    );
   } else {
     aggStatus = "PARTIAL";
     aggStreamsFailed = `${failedCount} of ${perTableCount}`;
-    aggIncidentDetails = `${aggStreamsFailed} tables failed: ${failedTableNames.join(", ")}.\n\nLatest error:\n${
-      latestFailureDescription ?? ""
-    }`;
+    aggIncidentDetails = batchIncidentDetails(
+      `${aggStreamsFailed} tables failed`,
+      failedTableNames,
+      latestFailureDescription
+    );
   }
   return {
     workspaceId: template.workspaceId!,
@@ -1647,6 +1654,12 @@ export async function sendEmailNotification(
 }
 
 const MAX_LISTED_STREAMS = 20;
+const MAX_LISTED_NAME_BYTES = 64;
+
+/** Warehouse batch alert details: the failed tables (capped), then the latest error (bounded once). */
+export function batchIncidentDetails(summary: string, failedTables: string[], latestError: string | null | undefined) {
+  return `${summary}: ${listStreams(failedTables)}.\n\nLatest error:\n${boundText(latestError) ?? ""}`;
+}
 
 /**
  * Alert text for a sync where some streams failed. The connector error comes first and the stream list is capped,
@@ -1663,9 +1676,9 @@ export function partialSyncAlert(failed: string[], succeededCount: number, error
   };
 }
 
-/** The first failed stream names, then a count of the rest; each name is bounded too. */
+/** The first failed names, then a count of the rest; each name is bounded too. At most ~1.4 KB. */
 export function listStreams(names: string[]): string {
-  const listed = names.slice(0, MAX_LISTED_STREAMS).map(n => boundText(n, 200));
+  const listed = names.slice(0, MAX_LISTED_STREAMS).map(n => boundText(n, MAX_LISTED_NAME_BYTES));
   const more = names.length - listed.length;
   return listed.join(", ") + (more > 0 ? ` and ${more} more` : "");
 }
@@ -1690,7 +1703,8 @@ export function fillNotificationProps(
   }
   for (const k of ["description", "incidentDetails"]) {
     if (typeof extraPayload[k] === "string") {
-      extraPayload[k] = boundText(extraPayload[k]);
+      // Composed alert text: each part is budgeted, so this only cuts text stored before that.
+      extraPayload[k] = boundText(extraPayload[k], MAX_ALERT_TEXT_BYTES);
     }
   }
   const details = [...statusChanges]
@@ -1737,14 +1751,19 @@ export function fillNotificationProps(
   } as ConnectionStatusNotificationProps;
 }
 
-function extractDescription(statusChange: StatusChange): string | null | undefined {
+// A JSON payload holds alert text the console composed (each part budgeted, up to MAX_ALERT_TEXT_BYTES); anything
+// else is a connector error stored as is, bounded to MAX_CONNECTOR_TEXT_BYTES.
+function extractDescription(
+  statusChange: StatusChange,
+  maxComposedBytes: number = MAX_ALERT_TEXT_BYTES
+): string | null | undefined {
   if (statusChange.description && statusChange.description.startsWith(_J_PREF)) {
     try {
       const extraPayload = JSON.parse(statusChange.description.substring(_J_PREF.length));
-      return boundText(extraPayload.description);
+      return boundText(extraPayload.description, maxComposedBytes);
     } catch (e) {}
   }
-  return boundText(statusChange.description);
+  return boundText(statusChange.description, MAX_CONNECTOR_TEXT_BYTES);
 }
 
 // Parse the _J_PREF-prefixed JSON payload from a description, if any. Returns the parsed object
