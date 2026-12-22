@@ -137,6 +137,16 @@ func (j *JobRunner) watchPodStatuses() {
 					j.cleanupReversePod(&pod)
 					continue
 				}
+				// The source may still be blocked opening the pipes. Do not wait
+				// for the whole Pod to fail before handling the sidecar exit.
+				if specDatabaseConfigFailed(taskStatus.TaskType, status) {
+					taskStatus.Status = StatusSpecConfigError
+					taskStatus.Error = "spec sidecar requires a nonempty DATABASE_URL"
+					j.Errorf("Pod %s: %s", pod.Name, taskStatus.Error)
+					j.cleanupPod(pod.Name)
+					j.sendStatus(&taskStatus)
+					continue
+				}
 				bytes, _ := json.Marshal(status)
 				j.Debugf("Pod %s Status %s:\n%s", pod.Name, status.Phase, string(bytes))
 				switch status.Phase {
@@ -256,6 +266,17 @@ func (j *JobRunner) cleanupPod(name string) {
 	_ = j.clientset.CoreV1().ConfigMaps(j.namespace).Delete(context.Background(), name+"-config", metav1.DeleteOptions{GracePeriodSeconds: &gracePeriodSeconds})
 }
 
+func specDatabaseConfigFailed(taskType string, status v1.PodStatus) bool {
+	if taskType == "spec" {
+		for _, c := range status.ContainerStatuses {
+			if c.Name == "sidecar" && c.State.Terminated != nil && c.State.Terminated.ExitCode == specConfigExitCode {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // A sidecar configuration error (for example, a missing runtime Secret key)
 // says nothing about the connector version. Classify it using the kubelet
 // reason, never error text supplied by a connector.
@@ -270,6 +291,10 @@ func initTimeoutStatus(taskType string, status v1.PodStatus) Status {
 	return StatusInitTimeout
 }
 
+// Retain the missing key name without forwarding arbitrary kubelet messages
+// or the Secret's namespace and name into user-visible task errors.
+var missingSecretKey = regexp.MustCompile(`^couldn't find key ([A-Za-z0-9_.-]{1,253}) in Secret `)
+
 func accumulatePodStatus(status v1.PodStatus) string {
 	stb := strings.Builder{}
 	//gather status from all containers
@@ -280,6 +305,12 @@ func accumulatePodStatus(status v1.PodStatus) string {
 		state := s.State
 		if state.Terminated != nil {
 			stb.WriteString(fmt.Sprintf("[%s] exit code %d message: %s. %s\n", s.Name, state.Terminated.ExitCode, state.Terminated.Reason, state.Terminated.Message))
+		} else if w := state.Waiting; w != nil && w.Reason == "CreateContainerConfigError" {
+			fmt.Fprintf(&stb, "[%s] %s", s.Name, w.Reason)
+			if match := missingSecretKey.FindStringSubmatch(w.Message); match != nil {
+				fmt.Fprintf(&stb, ": missing Secret key %s", match[1])
+			}
+			stb.WriteByte('\n')
 		} else if state.Running != nil {
 			stb.WriteString(fmt.Sprintf("[%s] running\n", s.Name))
 		}
