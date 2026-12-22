@@ -324,8 +324,7 @@ func (c *Config) sourceImageAllowed(pkg string) bool {
 }
 
 // syncCredential projects exactly one controller key into a trusted container.
-// Unconfigured optional credentials stay empty. For configured values the
-// reference is mandatory: a missing key must never fall back to plaintext.
+// Unconfigured optional credentials stay empty. Never fall back to plaintext.
 func (c *Config) syncCredential(name, key, value string) v1.EnvVar {
 	// A missing token after an envFrom refresh would silently disable quota checks.
 	required := name == "DATABASE_URL" || (name == "CONSOLE_TOKEN" && c.ConsoleURL != "")
@@ -339,6 +338,15 @@ func (c *Config) syncCredential(name, key, value string) v1.EnvVar {
 			Key:                  key,
 		},
 	}}
+}
+
+// Let the init container validate the key when it needs it. Otherwise
+// kubelet can wait for a missing key past the admission lease's expiry.
+func checkedByInit(env v1.EnvVar) v1.EnvVar {
+	if env.ValueFrom != nil {
+		env.ValueFrom.SecretKeyRef.Optional = ptr.To(true)
+	}
+	return env
 }
 
 func (c *Config) syncDatabaseEnv() v1.EnvVar {
@@ -417,6 +425,10 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		{Name: "DB_LOG_LEVEL", Value: c.DBLogLevel},
 	}
 
+	if c.SyncRuntimeSecret != "" {
+		baseEnv = append(baseEnv, v1.EnvVar{Name: "SYNC_RUNTIME_SECRET_ENABLED", Value: "true"})
+	}
+
 	// TASK_ID env: for cron reads the descriptor's TaskID is empty by design
 	// (each fire gets a unique pod-name TaskID); set via field-ref so the
 	// sidecar sees the same string watchPodStatuses derives from pod.Name.
@@ -472,13 +484,15 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		// destinationConfig.json into the private destination volume
 		// (DESTINATION_CONFIG_PATH), never into /shared, which the source mounts.
 		oauthEnv := append([]v1.EnvVar{}, baseEnv...)
-		if authorized && c.NangoAPIHost != "" && c.NangoSecretKey != "" {
+		// A scheduled Job can see a newer source Secret than its template.
+		// Let oauth-refresh decide from the mounted config at startup.
+		if (pc.Cron || authorized) && c.NangoAPIHost != "" && c.NangoSecretKey != "" {
 			oauthEnv = append(oauthEnv,
 				v1.EnvVar{Name: "NANGO_API_HOST", Value: c.NangoAPIHost},
-				c.syncCredential("NANGO_SECRET_KEY", "SYNCCTL_NANGO_SECRET_KEY", c.NangoSecretKey),
+				checkedByInit(c.syncCredential("NANGO_SECRET_KEY", "SYNCCTL_NANGO_SECRET_KEY", c.NangoSecretKey)),
 			)
 			if pkg == "airbyte/source-google-ads" {
-				oauthEnv = append(oauthEnv, c.syncCredential("GOOGLE_ADS_DEVELOPER_TOKEN", "SYNCCTL_GOOGLE_ADS_DEVELOPER_TOKEN", c.GoogleAdsDeveloperToken))
+				oauthEnv = append(oauthEnv, checkedByInit(c.syncCredential("GOOGLE_ADS_DEVELOPER_TOKEN", "SYNCCTL_GOOGLE_ADS_DEVELOPER_TOKEN", c.GoogleAdsDeveloperToken)))
 			}
 		}
 		oauthMounts := []v1.VolumeMount{configMount, sharedMount}
@@ -544,7 +558,7 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		} else if pc.Inline != nil {
 			optionsJSON = string(pc.Inline.Options)
 		}
-		loadEnv = append(loadEnv, v1.EnvVar{Name: "OPTIONS_JSON", Value: optionsJSON}, c.syncDatabaseEnv())
+		loadEnv = append(loadEnv, v1.EnvVar{Name: "OPTIONS_JSON", Value: optionsJSON}, checkedByInit(c.syncDatabaseEnv()))
 		initContainers = append(initContainers, v1.Container{
 			Name:            "load-catalog-state",
 			Image:           c.SidecarImage,
@@ -628,9 +642,6 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 
 	// Kubernetes expands earlier environment variables in later literal values.
 	// Keep credentials after all user-supplied options, including FUNCTIONS_ENV.
-	if c.SyncRuntimeSecret != "" {
-		sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "SYNC_RUNTIME_SECRET_ENABLED", Value: "true"})
-	}
 	sidecarEnv = append(sidecarEnv, c.syncDatabaseEnv())
 
 	taskDescriptor := pc.taskDescriptor()

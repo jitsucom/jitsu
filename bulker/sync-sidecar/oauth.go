@@ -125,6 +125,9 @@ func runOAuthRefresh() {
 	sourceID := requireEnv("FROM_ID")
 	nangoHost := os.Getenv("NANGO_API_HOST")
 	nangoKey := os.Getenv("NANGO_SECRET_KEY")
+	if nangoHost != "" && os.Getenv("SYNC_RUNTIME_SECRET_ENABLED") == "true" {
+		nangoKey = requireEnv("NANGO_SECRET_KEY")
+	}
 	if nangoHost == "" || nangoKey == "" {
 		logging.Warnf("[oauth] OAuth-authorized sync but NANGO_API_HOST/NANGO_SECRET_KEY not set — using stale tokens from Secret")
 		passCredentials(cfg, in)

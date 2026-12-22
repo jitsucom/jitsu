@@ -125,19 +125,19 @@ Request body:
 
 ### Kubernetes credentials for ordinary sync pods
 
-Set `SYNCCTL_SYNC_RUNTIME_SECRET` to a Secret in the sync pod namespace. Supply the same keys to the controller (for example, via its `envFrom`). The controller uses individual required `secretKeyRef` entries for configured credentials. Empty optional settings do not require keys. The database URL must be nonempty. With Secret references and a Console URL configured, admission requires a nonempty Console token. The init container checks the value at startup using `/bin/sh`, which custom sidecar images must provide. Leaving this setting empty preserves inline values for existing installations. Use Secret references in production.
+Set `SYNCCTL_SYNC_RUNTIME_SECRET` to a Secret in the sync pod namespace. Supply the same keys to the controller (for example, via its `envFrom`). The controller uses individual `secretKeyRef` entries for configured credentials. Empty optional settings do not require keys. The database URL must be nonempty. With Secret references and a Console URL configured, admission requires a nonempty Console token. The init container checks the value at startup using `/bin/sh`, which custom sidecar images must provide. Leaving this setting empty preserves inline values for existing installations. Use Secret references in production.
 
 | Consumer | Keys in the Secret |
 | --- | --- |
 | Sidecar and catalog/state loader | `SYNCCTL_SIDECAR_DATABASE_URL` if configured, otherwise `SYNCCTL_DATABASE_URL` |
 | Admission | `SYNCCTL_CONSOLE_TOKEN` |
-| Authorized sources with Nango configured | `SYNCCTL_NANGO_SECRET_KEY` and, for `airbyte/source-google-ads`, `SYNCCTL_GOOGLE_ADS_DEVELOPER_TOKEN` |
+| OAuth refresh with Nango configured | `SYNCCTL_NANGO_SECRET_KEY` and, for `airbyte/source-google-ads`, `SYNCCTL_GOOGLE_ADS_DEVELOPER_TOKEN` |
 | Sidecar with ClickHouse logging | `SYNCCTL_CLICKHOUSE_PASSWORD`, `SYNCCTL_CLICKHOUSE_URL` if configured |
 | Read sidecar with AWS credentials | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
 
 The source and discovery containers receive no platform Secret references. OAuth refresh still prepares the connector's own credentials in its configuration. Reverse ETL uses the separate `SYNCCTL_REVERSE_RUNTIME_SECRET`.
 
-Check the keys before enabling the setting. A missing referenced key prevents container startup. If a spec request fails during rotation, repair the Secret and force a spec refresh to replace the cached error.
+Check the keys before enabling the setting. The catalog loader requires the database URL at startup. Scheduled OAuth helpers decide whether credentials are needed from the mounted source configuration, so a missing OAuth key leaves password-based syncs running. These helpers validate their keys directly to avoid waiting past lease expiry. Other missing required keys block container startup. If a spec request fails during rotation, repair the Secret and force a spec refresh to replace the cached error.
 
 Reads using Secret references verify lease ownership at sidecar startup. If ownership cannot be confirmed, the read stops before processing records.
 

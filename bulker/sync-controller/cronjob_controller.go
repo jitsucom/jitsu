@@ -264,6 +264,7 @@ func (c *CronJobController) configHash(entry *SyncEntry) string {
 		Timezone    string          `json:"tz"`
 		SrcPkg      string          `json:"sp"`
 		SrcVer      string          `json:"sv"`
+		Authorized  bool            `json:"authorized,omitempty"`
 		SrcCfg      json.RawMessage `json:"sc"`
 		DestCfg     json.RawMessage `json:"dc"`
 		Options     json.RawMessage `json:"o"`
@@ -276,6 +277,7 @@ func (c *CronJobController) configHash(entry *SyncEntry) string {
 		Timezone:    entry.Timezone,
 		SrcPkg:      entry.Source.Package,
 		SrcVer:      entry.Source.Version,
+		Authorized:  entry.Source.Authorized,
 		SrcCfg:      entry.Source.Credentials,
 		DestCfg:     entry.Destination,
 		Options:     entry.Options,

@@ -91,8 +91,9 @@ func TestSyncRuntimeSecretScope(t *testing.T) {
 						}
 						sawCredential = true
 						ref := env.ValueFrom.SecretKeyRef
-						if ref.Name != cfg.SyncRuntimeSecret || (ref.Optional != nil && *ref.Optional) || env.Value != "" {
-							t.Errorf("expected a required reference for %s/%s", c.Name, env.Name)
+						initChecksKey := c.Name == "load-catalog-state" || c.Name == "oauth-refresh"
+						if ref.Name != cfg.SyncRuntimeSecret || (ref.Optional != nil && *ref.Optional) != initChecksKey || env.Value != "" {
+							t.Errorf("incorrect Secret reference for %s/%s", c.Name, env.Name)
 						}
 						got[c.Name+"/"+env.Name] = ref.Key
 					}
@@ -170,7 +171,22 @@ func TestSyncRuntimeSecretReconcilesExistingCronJobs(t *testing.T) {
 	}
 	entry.Source.Authorized = false
 	if hash == ctl.configHash(entry) {
-		t.Fatal("removing OAuth authorization must drop OAuth references from the schedule")
+		t.Fatal("authorization changes must reconcile the shared source Secret")
+	}
+	// A Job created before an authorization change can mount either config.
+	var keys []string
+	for _, c := range ctl.buildCronPodTemplate(entry).Spec.InitContainers {
+		if c.Name != "oauth-refresh" {
+			continue
+		}
+		for _, e := range c.Env {
+			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && e.ValueFrom.SecretKeyRef.Optional != nil && *e.ValueFrom.SecretKeyRef.Optional {
+				keys = append(keys, e.Name)
+			}
+		}
+	}
+	if !slices.Equal(keys, []string{"NANGO_SECRET_KEY", "GOOGLE_ADS_DEVELOPER_TOKEN"}) {
+		t.Fatalf("expected optional OAuth keys on a schedule, got %v", keys)
 	}
 	entry.Source.Authorized = true
 	cfg.DatabaseURL = "marker-rotated"
