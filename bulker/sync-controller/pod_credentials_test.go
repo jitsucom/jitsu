@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/jitsucom/bulker/jitsubase/appbase"
-	"github.com/jitsucom/bulker/sync-sidecar/db"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -105,11 +104,19 @@ func TestSyncRuntimeSecretScope(t *testing.T) {
 
 func TestSyncRuntimeSecretOverrides(t *testing.T) {
 	cfg := credentialTestConfig(t)
+	cfg.DatabaseURL = ""
+	pc := PodCtx{TaskType: "read", Inline: &InlinePayload{Package: "airbyte/source-test", Version: "1"}}
+	pod := buildSyncPodTemplate(cfg, pc, "job-config")
+	if ref := cfg.syncDatabaseEnv().ValueFrom; ref == nil || ref.SecretKeyRef == nil || ref.SecretKeyRef.Key != "SYNCCTL_DATABASE_URL" {
+		t.Fatal("database reference must remain required even with an empty controller value")
+	}
+	if v, _ := envValue(container(t, pod.Spec, "sidecar"), "REQUIRE_DATABASE_URL"); v != "true" {
+		t.Fatal("missing runtime check for empty database Secret")
+	}
 	cfg.SidecarDatabaseURL = "marker-sidecar-db"
 	cfg.ClickhouseURL = "marker-ch-url"
 	cfg.ClickhousePassword = ""
-	pc := PodCtx{TaskType: "read", Inline: &InlinePayload{Package: "airbyte/source-test", Version: "1"}}
-	pod := buildSyncPodTemplate(cfg, pc, "job-config")
+	pod = buildSyncPodTemplate(cfg, pc, "job-config")
 	assertNoInlineCredentials(t, pod)
 	refs := map[string]string{}
 	for _, c := range allContainers(pod) {
@@ -249,67 +256,6 @@ func TestAdmissionRejectsEmptySecretToken(t *testing.T) {
 			t.Fatal("unexpected guard in inline mode")
 		}
 		cfg.SyncRuntimeSecret = "sync-runtime"
-	}
-}
-
-func TestSpecSidecarConfigTimeoutCanRetry(t *testing.T) {
-	for _, tc := range []struct {
-		task, container, reason string
-		want                    Status
-	}{
-		{"spec", "sidecar", "CreateContainerConfigError", StatusSpecConfigError},
-		{"spec", "source", "CreateContainerConfigError", StatusInitTimeout},
-		{"spec", "sidecar", "ImagePullBackOff", StatusInitTimeout},
-		{"discover", "sidecar", "CreateContainerConfigError", StatusInitTimeout},
-		{"read", "sidecar", "CreateContainerConfigError", StatusInitTimeout},
-	} {
-		status := v1.PodStatus{ContainerStatuses: []v1.ContainerStatus{
-			{Name: "other"},
-			{Name: tc.container, State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: tc.reason}}},
-		}}
-		got := initTimeoutStatus(tc.task, status)
-		if got != tc.want {
-			t.Errorf("%s/%s/%s: got %s, want %s", tc.task, tc.container, tc.reason, got, tc.want)
-		}
-		if got == StatusSpecConfigError && failureCacheable(&TaskStatus{Status: got}) {
-			t.Error("transient sidecar configuration failure would be cached")
-		}
-	}
-}
-
-func TestSpecSidecarDatabaseFailureCanRetry(t *testing.T) {
-	cfg := credentialTestConfig(t)
-	managed := func(task string) bool {
-		pc := PodCtx{TaskType: task, Inline: &InlinePayload{Package: "airbyte/source-test", Version: "1"}}
-		for _, c := range buildSyncPodTemplate(cfg, pc, "job-config").Spec.Containers {
-			for _, env := range c.Env {
-				if env.Name == "SPEC_POD_NAME" {
-					if c.Name != "sidecar" || env.ValueFrom.FieldRef.FieldPath != "metadata.name" {
-						t.Fatal("spec attempt must come from the sidecar pod name")
-					}
-					return true
-				}
-			}
-		}
-		return false
-	}
-	if !managed("spec") || managed("read") {
-		t.Fatal("only spec uses managed attempts")
-	}
-	cfg.SyncRuntimeSecret = ""
-	if managed("spec") {
-		t.Fatal("unexpected managed attempt in inline mode")
-	}
-	status := v1.PodStatus{Phase: v1.PodRunning, ContainerStatuses: []v1.ContainerStatus{
-		{Name: "source", State: v1.ContainerState{Running: &v1.ContainerStateRunning{}}},
-		{Name: "sidecar", State: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{ExitCode: db.SpecConfigExitCode}}},
-	}}
-	if !specDatabaseConfigFailed("spec", status) || specDatabaseConfigFailed("read", status) {
-		t.Fatal("only spec failures can clear a pending spec")
-	}
-	status.ContainerStatuses[0].State, status.ContainerStatuses[1].State = status.ContainerStatuses[1].State, status.ContainerStatuses[0].State
-	if specDatabaseConfigFailed("spec", status) {
-		t.Fatal("a connector exit cannot signal a sidecar configuration error")
 	}
 }
 

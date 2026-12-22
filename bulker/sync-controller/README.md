@@ -125,7 +125,7 @@ Request body:
 
 ### Kubernetes credentials for ordinary sync pods
 
-Set `SYNCCTL_SYNC_RUNTIME_SECRET` to a Secret in the sync pod namespace. Supply the same keys to the controller (for example, via its `envFrom`). The controller uses individual required `secretKeyRef` entries for configured credentials. Empty optional settings do not require keys. With Secret references and a Console URL configured, admission requires a nonempty Console token. The init container checks the value at startup using `/bin/sh`, which custom sidecar images must provide. Leaving this setting empty preserves inline values for existing installations. Use Secret references in production.
+Set `SYNCCTL_SYNC_RUNTIME_SECRET` to a Secret in the sync pod namespace. Supply the same keys to the controller (for example, via its `envFrom`). The controller uses individual required `secretKeyRef` entries for configured credentials. Empty optional settings do not require keys. The database URL must be nonempty. With Secret references and a Console URL configured, admission requires a nonempty Console token. The init container checks the value at startup using `/bin/sh`, which custom sidecar images must provide. Leaving this setting empty preserves inline values for existing installations. Use Secret references in production.
 
 | Consumer | Keys in the Secret |
 | --- | --- |
@@ -137,9 +137,9 @@ Set `SYNCCTL_SYNC_RUNTIME_SECRET` to a Secret in the sync pod namespace. Supply 
 
 The source and discovery containers receive no platform Secret references. OAuth refresh still prepares the connector's own credentials in its configuration. Reverse ETL uses the separate `SYNCCTL_REVERSE_RUNTIME_SECRET`.
 
-Deploy Console support for per-attempt spec polling markers before enabling this setting. Use matching syncctl and sidecar versions. Let spec Pods running older sidecar binaries finish before enabling the setting. They cannot recognize the new markers. The controller reserves the spec attempt before Pod creation. Only that attempt can finish its pending row. If the sidecar cannot use the database or a Secret key is missing, syncctl marks the row retryable. Keeping the row prevents a late inline response from recreating a pending entry. At startup and hourly, syncctl releases pending attempts older than one hour only after verifying the Pod is gone. Keep the upgraded controller running when reverting to inline credentials until managed attempts have drained. The controller database role needs SELECT, INSERT and UPDATE on `source_spec`.
+Check the keys before enabling the setting. A missing referenced key prevents container startup. If a spec request fails during rotation, repair the Secret and force a spec refresh to replace the cached error.
 
-Check the keys before enabling the setting. A missing referenced key prevents container startup. The controller reconciles existing CronJob templates on the next pass. Jobs already created keep their old pod templates. Allow old jobs to finish and verify new pods before rotating credentials. Restart consumers that load updated values from the environment.
+The controller reconciles existing CronJob templates on the next pass. Jobs already created keep their old pod templates. Allow old jobs to finish and verify new pods before rotating credentials. Restart consumers that load updated values from the environment.
 
 ### Controller settings
 

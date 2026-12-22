@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"regexp"
@@ -20,7 +19,6 @@ import (
 	"github.com/jitsucom/bulker/jitsubase/types"
 	"github.com/jitsucom/bulker/jitsubase/utils"
 	"github.com/jitsucom/bulker/jitsubase/uuid"
-	"github.com/jitsucom/bulker/sync-sidecar/db"
 	"github.com/mitchellh/mapstructure"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -139,16 +137,6 @@ func (j *JobRunner) watchPodStatuses() {
 					j.cleanupReversePod(&pod)
 					continue
 				}
-				// The source may still be blocked opening the pipes. Do not wait
-				// for the whole Pod to fail before handling the sidecar exit.
-				if specDatabaseConfigFailed(taskStatus.TaskType, status) {
-					taskStatus.Status = StatusSpecConfigError
-					taskStatus.Error = "spec sidecar could not use its database configuration"
-					j.Errorf("Pod %s: %s", pod.Name, taskStatus.Error)
-					j.cleanupPod(pod.Name)
-					j.sendStatus(&taskStatus)
-					continue
-				}
 				bytes, _ := json.Marshal(status)
 				j.Debugf("Pod %s Status %s:\n%s", pod.Name, status.Phase, string(bytes))
 				switch status.Phase {
@@ -208,7 +196,7 @@ func (j *JobRunner) watchPodStatuses() {
 					}
 				case v1.PodPending:
 					if time.Now().Sub(taskStatus.StartedAtTime()) > time.Second*time.Duration(j.config.ContainerInitTimeoutSeconds) {
-						taskStatus.Status = initTimeoutStatus(taskStatus.TaskType, status)
+						taskStatus.Status = StatusInitTimeout
 						taskStatus.Error = accumulatePodStatus(status)
 						j.Errorf("Pod %s is pending for more than %d seconds. Deleting", pod.Name, j.config.ContainerInitTimeoutSeconds)
 						j.cleanupPod(pod.Name)
@@ -266,31 +254,6 @@ func (j *JobRunner) cleanupPod(name string) {
 	_ = j.clientset.CoreV1().Pods(j.namespace).Delete(context.Background(), name, metav1.DeleteOptions{GracePeriodSeconds: &gracePeriodSeconds})
 	_ = j.clientset.CoreV1().Secrets(j.namespace).Delete(context.Background(), name+"-config", metav1.DeleteOptions{GracePeriodSeconds: &gracePeriodSeconds})
 	_ = j.clientset.CoreV1().ConfigMaps(j.namespace).Delete(context.Background(), name+"-config", metav1.DeleteOptions{GracePeriodSeconds: &gracePeriodSeconds})
-}
-
-func specDatabaseConfigFailed(taskType string, status v1.PodStatus) bool {
-	if taskType == "spec" {
-		for _, c := range status.ContainerStatuses {
-			if c.Name == "sidecar" && c.State.Terminated != nil && c.State.Terminated.ExitCode == db.SpecConfigExitCode {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// A sidecar configuration error (for example, a missing runtime Secret key)
-// says nothing about the connector version. Classify it using the kubelet
-// reason, never error text supplied by a connector.
-func initTimeoutStatus(taskType string, status v1.PodStatus) Status {
-	if taskType == "spec" {
-		for _, c := range status.ContainerStatuses {
-			if c.Name == "sidecar" && c.State.Waiting != nil && c.State.Waiting.Reason == "CreateContainerConfigError" {
-				return StatusSpecConfigError
-			}
-		}
-	}
-	return StatusInitTimeout
 }
 
 // Retain the missing key name without forwarding arbitrary kubelet messages
@@ -554,44 +517,11 @@ func (j *JobRunner) CreatePod(pc PodCtx) TaskStatus {
 		}
 	}
 
-	// During rollback a managed attempt can outlive the credential setting.
-	// Infer ownership here so direct /spec callers also claim retries.
-	if pc.TaskType == "spec" && !pc.managedSpec(j.config) && j.dbpool != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		err := j.dbpool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM source_spec
-			WHERE package=$1 AND version=$2 AND specs IS NULL
-			  AND (error='retry:syncctl' OR error LIKE 'pending:syncctl:%'))`, pkg, ver).Scan(&pc.ReplaceManagedSpec)
-		if err != nil {
-			j.Errorf("Cannot check spec ownership for %s: %v", podName, err)
-			ts.Status, ts.Error = StatusCreateFailed, "could not check connector spec"
-			return ts
-		}
-	}
 	tpl := buildSyncPodTemplate(j.config, pc, secretName)
 	pod := &v1.Pod{
 		TypeMeta:   metav1.TypeMeta{Kind: "Pod"},
 		ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: j.namespace, Labels: tpl.ObjectMeta.Labels, Annotations: tpl.ObjectMeta.Annotations},
 		Spec:       tpl.Spec,
-	}
-	if pc.managedSpec(j.config) {
-		ts.SpecMarker = db.SpecPendingMarker(podName)
-		pod.Annotations["specMarker"] = ts.SpecMarker
-		err := db.DispatchSpec(j.dbpool, pkg, ver, podName, pc.ForceSpec, func(ctx context.Context) error {
-			return j.createSpecPod(ctx, pod)
-		})
-		if errors.Is(err, db.ErrSpecCached) {
-			ts.Status, ts.PodName = StatusAlreadyCreated, ""
-			return ts
-		}
-		if err != nil {
-			j.Errorf("Cannot dispatch spec for %s: %v", podName, err)
-			ts.Status, ts.Error = StatusCreateFailed, "could not schedule connector spec"
-			return ts
-		}
-		ts.Status = StatusCreated
-		j.sendStatus(&ts)
-		return ts
 	}
 	created, err := j.clientset.CoreV1().Pods(j.namespace).Create(context.Background(), pod, metav1.CreateOptions{})
 	if err != nil {
@@ -608,27 +538,6 @@ func (j *JobRunner) CreatePod(pc PodCtx) TaskStatus {
 	}
 	j.sendStatus(&ts)
 	return ts
-}
-
-// A timed-out Create may have persisted the Pod. Reconcile by a unique
-// dispatch ID since an existing Pod can have the same short name.
-func (j *JobRunner) createSpecPod(ctx context.Context, pod *v1.Pod) error {
-	pods := j.clientset.CoreV1().Pods(j.namespace)
-	id := uuid.New()
-	pod.Annotations["specDispatchID"] = id
-	createCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	_, err := pods.Create(createCtx, pod, metav1.CreateOptions{})
-	if err == nil {
-		return nil
-	}
-	checkCtx, cancelCheck := context.WithTimeout(ctx, 5*time.Second)
-	defer cancelCheck()
-	existing, getErr := pods.Get(checkCtx, pod.Name, metav1.GetOptions{})
-	if getErr == nil && existing.Annotations["specDispatchID"] == id {
-		return nil
-	}
-	return err
 }
 
 // buildPodSecret produces the v1.Secret containing serviceConfig.json (and,

@@ -200,6 +200,11 @@ func main() {
 			abstract.eventsLogService = eventsLogService
 		}
 	}
+	// An empty Secret key must not silently select pgx connection defaults.
+	if os.Getenv("REQUIRE_DATABASE_URL") == "true" && strings.TrimSpace(abstract.databaseURL) == "" {
+		logging.Errorf("DATABASE_URL must be nonempty")
+		os.Exit(2)
+	}
 	if command == "read" {
 		sidecar = &ReadSideCar{AbstractSideCar: abstract,
 			namespace:       os.Getenv("NAMESPACE"),

@@ -15,31 +15,11 @@ import (
 
 type SpecCatalogSideCar struct {
 	*AbstractSideCar
-	specPod string
-}
-
-// Do not log the DSN or driver error. The controller releases this attempt
-// for retry without caching a database failure as a connector error.
-func exitSpecDatabaseError() {
-	fmt.Fprintln(os.Stderr, "error - spec database unavailable")
-	os.Exit(db.SpecConfigExitCode)
 }
 
 func (s *SpecCatalogSideCar) Run() {
-	if s.command == "spec" {
-		s.specPod = os.Getenv("SPEC_POD_NAME")
-	}
-	if s.specPod != "" && strings.TrimSpace(s.databaseURL) == "" {
-		exitSpecDatabaseError()
-	}
 	var err error
 	s.dbpool, err = pg.NewPGPool(s.databaseURL)
-	if s.specPod != "" {
-		// Check the actual reservation before opening the connector pipes.
-		if err != nil || db.VerifySpecReservation(s.dbpool, s.packageName, s.packageVersion, s.specPod) != nil {
-			exitSpecDatabaseError()
-		}
-	}
 	if err != nil {
 		s.panic("Unable to create postgres connection pool: %v", err)
 	}
@@ -131,11 +111,8 @@ func (s *SpecCatalogSideCar) processSpec(spec *jsonorder.OrderedMap[string, any]
 	// ignore previous error messages since we got result
 	s.firstErr = nil
 	specJson, _ := jsonorder.Marshal(spec)
-	if s.specPod != "" {
-		if err := db.FinishPendingSpec(s.dbpool, s.packageName, s.packageVersion, s.specPod, string(specJson), s.startedAt, ""); err != nil {
-			exitSpecDatabaseError()
-		}
-	} else if err := db.UpsertSpec(s.dbpool, s.packageName, s.packageVersion, string(specJson), s.startedAt, ""); err != nil {
+	err := db.UpsertSpec(s.dbpool, s.packageName, s.packageVersion, string(specJson), s.startedAt, "")
+	if err != nil {
 		s.panic("error updating spec for %s:%s: %v", s.packageName, s.packageVersion, err)
 	}
 	// The spec is stored whole above; the task log gets a summary, not the connector's full output.
@@ -181,11 +158,8 @@ func (s *SpecCatalogSideCar) sendStatus(command string, status string, descripti
 	if status == "FAILED" {
 		switch command {
 		case "spec":
-			if s.specPod != "" {
-				if err := db.FinishPendingSpec(s.dbpool, s.packageName, s.packageVersion, s.specPod, nil, s.startedAt, description); err != nil {
-					exitSpecDatabaseError()
-				}
-			} else if err := db.InsertSpecError(s.dbpool, s.packageName, s.packageVersion, s.startedAt, description); err != nil {
+			err := db.InsertSpecError(s.dbpool, s.packageName, s.packageVersion, s.startedAt, description)
+			if err != nil {
 				s.panic("error updating specs: %v", err)
 			}
 		case "discover":

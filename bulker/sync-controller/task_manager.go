@@ -13,7 +13,6 @@ import (
 	"github.com/jitsucom/bulker/jitsubase/appbase"
 	"github.com/jitsucom/bulker/jitsubase/safego"
 	"github.com/jitsucom/bulker/sync-sidecar/db"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 type TaskManager struct {
@@ -92,10 +91,8 @@ func (t *TaskManager) resolveSyncEntry(c *gin.Context, syncID string) (*SyncEntr
 // SpecHandler handles GET /spec?package=X&version=Y&workspaceId=W. No body.
 func (t *TaskManager) SpecHandler(c *gin.Context) {
 	pc := PodCtx{
-		TaskType:           "spec",
-		ForceSpec:          c.DefaultQuery("force", "true") != "false", // older direct callers always requested a refresh
-		ReplaceManagedSpec: c.Query("force") == "true" && c.Query("replaceManaged") == "true",
-		WorkspaceID:        c.Query("workspaceId"),
+		TaskType:    "spec",
+		WorkspaceID: c.Query("workspaceId"),
 		Inline: &InlinePayload{
 			Package: c.Query("package"),
 			Version: c.Query("version"),
@@ -106,17 +103,7 @@ func (t *TaskManager) SpecHandler(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": false, "error": ts.Error})
 		return
 	}
-	// A forced replacement of a managed attempt keeps the same protocol
-	// even when the replacement Pod uses inline credentials.
-	result := gin.H{"ok": true, "taskId": ts.PodName}
-	if ts.SpecMarker != "" {
-		if ts.Status == StatusAlreadyCreated {
-			c.JSON(http.StatusOK, gin.H{"ok": true, "cached": true})
-			return
-		}
-		result["pendingMarker"] = ts.SpecMarker
-	}
-	c.JSON(http.StatusOK, result)
+	c.JSON(http.StatusOK, gin.H{"ok": true, "taskId": ts.PodName})
 }
 
 // CheckHandler handles POST /check?package=X&version=Y&storageKey=Z&workspaceId=W body
@@ -311,21 +298,8 @@ func (t *TaskManager) listenTaskStatus() {
 					err = t.failReverseWorker(st)
 				}
 			case "spec":
-				// Use the Pod's mode even if syncctl was restarted with different
-				// settings. A successful spec has already replaced its marker.
-				managed := st.SpecMarker == db.SpecPendingMarker(st.PodName)
-				if st.Status == StatusSpecConfigError || (managed && st.Status == StatusTimeExceeded) {
-					err = db.ClearPendingSpec(t.dbpool, st.Package, st.PackageVersion, st.SpecMarker)
-				} else if managed && st.Status == StatusSuccess {
-					// A connector that exits cleanly without a SPEC must not
-					// cause every Console poll to launch a fresh pod.
-					err = db.FinishPendingSpec(t.dbpool, st.Package, st.PackageVersion, st.PodName, nil, st.StartedAtTime(), "connector returned no spec")
-				} else if failureCacheable(st) {
-					if managed {
-						err = db.FinishPendingSpec(t.dbpool, st.Package, st.PackageVersion, st.PodName, nil, st.StartedAtTime(), st.Error)
-					} else {
-						err = db.InsertSpecError(t.dbpool, st.Package, st.PackageVersion, st.StartedAtTime(), st.Error)
-					}
+				if failureCacheable(st) {
+					err = db.InsertSpecError(t.dbpool, st.Package, st.PackageVersion, st.StartedAtTime(), st.Error)
 				}
 			case "discover":
 				if failureCacheable(st) {
@@ -365,49 +339,6 @@ func (t *TaskManager) listenTaskStatus() {
 	}
 }
 
-// Retire only abandoned attempts, including after a rollback to inline
-// credentials. Snapshot the candidates before listing Pods. If Kubernetes
-// is unavailable, leave all markers intact until the next sweep.
-func (t *TaskManager) cleanupOrphanedSpecs() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	rows, err := t.dbpool.Query(ctx, `SELECT DISTINCT error FROM source_spec
-		WHERE specs IS NULL AND error LIKE 'pending:syncctl:%' AND timestamp < now() - interval '1 hour'`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	stale := map[string]bool{}
-	for rows.Next() {
-		var marker string
-		if err := rows.Scan(&marker); err != nil {
-			return err
-		}
-		stale[marker] = true
-	}
-	if rows.Err() != nil || len(stale) == 0 {
-		return rows.Err()
-	}
-	j := t.jobRunner
-	pods, err := j.clientset.CoreV1().Pods(j.namespace).List(ctx, metav1.ListOptions{LabelSelector: k8sCreatorLabel + "=" + k8sCreatorLabelValue})
-	if err != nil {
-		return err
-	}
-	for _, pod := range pods.Items {
-		delete(stale, db.SpecPendingMarker(pod.Name))
-	}
-	if len(stale) == 0 {
-		return nil
-	}
-	markers := make([]string, 0, len(stale))
-	for marker := range stale {
-		markers = append(markers, marker)
-	}
-	_, err = t.dbpool.Exec(ctx, `UPDATE source_spec SET error='retry:syncctl',timestamp=now() WHERE specs IS NULL
-		AND error = ANY($1::text[]) AND timestamp < now() - interval '1 hour'`, markers)
-	return err
-}
-
 // runRetentionSweeper performs the hourly source_task retention sweep on its
 // own goroutine. The global windowed DELETE can take a while; keeping it off
 // listenTaskStatus's select loop ensures status updates from the watcher
@@ -417,9 +348,6 @@ func (t *TaskManager) runRetentionSweeper() {
 	cleanupTicker := time.NewTicker(time.Hour)
 	defer cleanupTicker.Stop()
 	for {
-		if err := t.cleanupOrphanedSpecs(); err != nil {
-			t.Errorf("spec marker cleanup failed: %v", err)
-		}
 		select {
 		case <-t.closeCh:
 			return

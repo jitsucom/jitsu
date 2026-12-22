@@ -2,12 +2,8 @@ package db
 
 import (
 	"context"
-	"errors"
-	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jitsucom/bulker/jitsubase/utils"
 )
@@ -57,12 +53,10 @@ func execTimeout(dbpool *pgxpool.Pool, sql string, args ...any) error {
 
 const (
 	upsertSpecSQL = `INSERT INTO source_spec as s (package, version, specs, timestamp, error ) VALUES ($1, $2, $3, $4, $5)
-ON CONFLICT ON CONSTRAINT source_spec_pkey DO UPDATE SET specs = $3, timestamp = $4, error=$5 where s.specs is null
-	AND coalesce(s.error,'') NOT LIKE 'pending:syncctl:%' AND s.error IS DISTINCT FROM 'retry:syncctl'`
+ON CONFLICT ON CONSTRAINT source_spec_pkey DO UPDATE SET specs = $3, timestamp = $4, error=$5 where s.specs is null`
 
 	insertSpecErrorSQL = `INSERT INTO source_spec as s (package, version, timestamp, error ) VALUES ($1, $2, $3, $4)
-ON CONFLICT ON CONSTRAINT source_spec_pkey DO UPDATE SET timestamp = $3, error=$4 where s.specs is null
-	AND coalesce(s.error,'') NOT LIKE 'pending:syncctl:%' AND s.error IS DISTINCT FROM 'retry:syncctl'`
+ON CONFLICT ON CONSTRAINT source_spec_pkey DO UPDATE SET timestamp = $3, error=$4 where s.specs is null`
 
 	upsertCatalogStatusSQL = `INSERT INTO source_catalog (package, version, key, timestamp, status, description) VALUES ($1, $2, $3, $4, $5, $6)
 ON CONFLICT ON CONSTRAINT source_catalog_pkey DO UPDATE SET timestamp = $4, status=$5, description=$6`
@@ -151,99 +145,6 @@ WHERE t.sync_id    = c.sync_id
 
 func UpsertSpec(dbpool *pgxpool.Pool, packageName, packageVersion, specs any, timestamp time.Time, error string) error {
 	return execTimeout(dbpool, upsertSpecSQL, packageName, packageVersion, specs, timestamp, boundText(error))
-}
-
-// SpecConfigExitCode (EX_CONFIG) signals a database failure in the trusted
-// spec sidecar, independent of the connector's exit code or error text.
-const SpecConfigExitCode = 78
-
-func SpecPendingMarker(podName string) string {
-	return "pending:syncctl:" + podName
-}
-
-// Serialize dispatch and completion by package/version, including on a cold
-// cache where there is no row to lock. A fast sidecar must wait for the
-// dispatch transaction to commit before looking for its marker.
-func withSpecLock(pool *pgxpool.Pool, pkg, version string, fn func(context.Context, pgx.Tx) error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))`, pkg, version); err != nil {
-			return err
-		}
-		return fn(ctx, tx)
-	})
-}
-
-// ErrSpecCached indicates another dispatch won the cache miss.
-var ErrSpecCached = errors.New("spec already cached or in progress")
-
-// Roll back the reservation if Kubernetes rejects the Pod. A failed forced
-// refresh must leave the existing result or in-flight attempt intact.
-func DispatchSpec(pool *pgxpool.Pool, pkg, version, pod string, force bool, create func(context.Context) error) error {
-	return withSpecLock(pool, pkg, version, func(ctx context.Context, tx pgx.Tx) error {
-		// Age alone cannot prove that the current Pod has stopped.
-		tag, err := tx.Exec(ctx, `INSERT INTO source_spec AS s (package,version,specs,timestamp,error)
-			VALUES ($1,$2,NULL,now(),$3) ON CONFLICT (package,version)
-			DO UPDATE SET specs=NULL,timestamp=now(),error=$3
-			WHERE $4::boolean OR (s.specs IS NULL AND s.error='retry:syncctl')`, pkg, version, SpecPendingMarker(pod), force)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return ErrSpecCached
-		}
-		return create(ctx)
-	})
-}
-
-// VerifySpecReservation waits for dispatch to commit and checks that this
-// connection actually points at the controller's database. A ping alone can
-// succeed against another installation with an identical schema.
-func VerifySpecReservation(pool *pgxpool.Pool, pkg, version, pod string) error {
-	return withSpecLock(pool, pkg, version, func(ctx context.Context, tx pgx.Tx) error {
-		var found int
-		return tx.QueryRow(ctx, `SELECT 1 FROM source_spec WHERE package=$1 AND version=$2
-			AND specs IS NULL AND error=$3`, pkg, version, SpecPendingMarker(pod)).Scan(&found)
-	})
-}
-
-// Only the current attempt may complete a controller-owned pending row.
-func FinishPendingSpec(pool *pgxpool.Pool, pkg, version, pod string, specs any, timestamp time.Time, message string) error {
-	write := func(value any, description string) error {
-		return withSpecLock(pool, pkg, version, func(ctx context.Context, tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, `UPDATE source_spec SET specs=$4,timestamp=$5,error=$6
-				WHERE package=$1 AND version=$2 AND specs IS NULL AND error=$3`,
-				pkg, version, SpecPendingMarker(pod), value, timestamp, boundText(description))
-			return err
-		})
-	}
-	if message == "pending" || message == "retry:syncctl" || strings.HasPrefix(message, "pending:syncctl:") {
-		message = "connector error: " + message
-	}
-	err := write(specs, message)
-	// Class 22 is a data exception (e.g. a NUL in JSONB). Retrying the
-	// same connector output cannot fix it. Store a safe terminal error in
-	// a fresh transaction, still conditioned on this attempt's marker.
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && strings.HasPrefix(pgErr.Code, "22") {
-		return write(nil, "connector returned invalid spec data")
-	}
-	return err
-}
-
-// Keep a row so a delayed inline RPC response cannot reinsert a bare
-// pending marker after this attempt was released. The next managed dispatch
-// claims the retry under the same lock as a cold cache miss.
-func ClearPendingSpec(pool *pgxpool.Pool, pkg, version, marker string) error {
-	if marker == "" {
-		marker = "pending"
-	}
-	return withSpecLock(pool, pkg, version, func(ctx context.Context, tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE source_spec SET error='retry:syncctl',timestamp=now() WHERE package=$1 AND version=$2 AND specs IS NULL
-			AND error=$3`, pkg, version, marker)
-		return err
-	})
 }
 
 func InsertSpecError(dbpool *pgxpool.Pool, packageName, packageVersion string, timestamp time.Time, error string) error {
