@@ -8,6 +8,7 @@ import { createHash } from "juava";
 import { mcpServer } from "../../../lib/server/mcp-server";
 import { WorkspaceRolesZodType } from "../../../lib/workspace-roles";
 import { assertCanCreateKey, resolveKeyWorkspace } from "../../../lib/server/key-creation";
+import { assertCliKeyExpiry, cliKeyExpiryLimit, CLI_KEY_TYPE } from "../../../lib/server/cli-key-lifetime";
 
 const CreateKeyBody = z.object({
   name: z.string().optional(),
@@ -60,6 +61,10 @@ const api: Api = {
     },
     handle: async ({ user, body }) => {
       assertCanCreateKey(user);
+      // A CLI key created here gets the same expiry rule as one from /api/user/cli-key: 90 days unless shorter.
+      const now = new Date();
+      const expiresAt = body.type === CLI_KEY_TYPE ? body.expiresAt ?? cliKeyExpiryLimit(now) : body.expiresAt ?? null;
+      assertCliKeyExpiry(body.type, now, expiresAt);
       const workspaceId = await resolveKeyWorkspace(db.prisma(), user, body.workspaceId);
       const plaintext = randomId({ digits: 32, strongRandom: true });
       const id = randomId(32);
@@ -71,7 +76,7 @@ const api: Api = {
           hash: createHash(plaintext),
           type: body.type ?? "api",
           name: body.name ?? null,
-          expiresAt: body.expiresAt ?? null,
+          expiresAt,
           workspaceId: workspaceId ?? null,
           role: body.role ?? null,
         },
@@ -111,7 +116,11 @@ const api: Api = {
       // clears, missing leaves the column alone. Same for `name`.
       const data: { name?: string | null; expiresAt?: Date | null } = {};
       if (Object.prototype.hasOwnProperty.call(body, "name")) data.name = body.name ?? null;
-      if (Object.prototype.hasOwnProperty.call(body, "expiresAt")) data.expiresAt = body.expiresAt ?? null;
+      if (Object.prototype.hasOwnProperty.call(body, "expiresAt")) {
+        data.expiresAt = body.expiresAt ?? null;
+        // A CLI key cannot be made to never expire, or to outlive its maximum lifetime.
+        assertCliKeyExpiry(existing.type, existing.createdAt, data.expiresAt);
+      }
       // MCP-aware update: a grant whose expiry is edited keeps its replay history in step with it (see oauth.ts).
       const updated = await mcpServer.updateUserApiTokenWithMcpHistory(query.id, data);
       return {
