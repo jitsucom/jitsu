@@ -6,26 +6,30 @@ import { cliKeyExpiryLimit, CLI_KEY_MAX_LIFETIME_DAYS } from "../../lib/shared/c
 // JITSU-377: what the key editor sends for the expiry, and the CLI key limit it is held to.
 
 describe("expiryEdit", () => {
-  const current = dayjs("2027-03-10T14:30:00Z");
+  const today9am = dayjs().startOf("day").hour(9);
 
-  it("sends no expiry when the date was not changed, so a rename cannot rewrite it", () => {
-    expect(expiryEdit(current, current, undefined)).toEqual({});
-    expect(expiryEdit(current, dayjs(current).hour(1), undefined)).toEqual({});
-    expect(expiryEdit(null, null, undefined)).toEqual({});
+  it("sends no expiry when the date picker was not used, so a rename cannot rewrite it", () => {
+    expect(expiryEdit(today9am, false, undefined)).toEqual({});
+    expect(expiryEdit(null, false, undefined)).toEqual({});
+    expect(expiryEdit(today9am, false, today9am.add(1, "day"))).toEqual({});
+  });
+
+  it("honours an explicit pick of the same day as the stored expiry: the end of that day", () => {
+    // A key that expired at 9 a.m. today: picking today again keeps it working until the end of today.
+    expect(expiryEdit(today9am, true, undefined)).toEqual({ expiresAt: today9am.endOf("day").toDate() });
   });
 
   it("sends null when the date is cleared, and the end of a newly picked day", () => {
-    expect(expiryEdit(current, null, undefined)).toEqual({ expiresAt: null });
+    expect(expiryEdit(null, true, undefined)).toEqual({ expiresAt: null });
     const picked = dayjs("2027-02-01T09:00:00Z");
-    expect(expiryEdit(current, picked, undefined)).toEqual({ expiresAt: picked.endOf("day").toDate() });
+    expect(expiryEdit(picked, true, undefined)).toEqual({ expiresAt: picked.endOf("day").toDate() });
   });
 
   it("sends a CLI key's exact limit when its last allowed day is picked", () => {
     const limit = dayjs("2027-02-20T10:15:00Z");
-    const lastDay = dayjs(limit).hour(3);
-    expect(expiryEdit(current, lastDay, limit)).toEqual({ expiresAt: limit.toDate() });
+    expect(expiryEdit(dayjs(limit).hour(3), true, limit)).toEqual({ expiresAt: limit.toDate() });
     const earlier = dayjs("2027-02-10T09:00:00Z");
-    expect(expiryEdit(current, earlier, limit)).toEqual({ expiresAt: earlier.endOf("day").toDate() });
+    expect(expiryEdit(earlier, true, limit)).toEqual({ expiresAt: earlier.endOf("day").toDate() });
   });
 });
 

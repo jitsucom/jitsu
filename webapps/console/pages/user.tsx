@@ -206,6 +206,8 @@ const KeyModal: React.FC<KeyModalProps> = props => {
   // a Dayjs (specific date) or null (never expires).
   const initialEditDate = !isCreate && props.target.expiresAt ? dayjs(props.target.expiresAt) : null;
   const [editDate, setEditDate] = useState<Dayjs | null>(initialEditDate);
+  // Set when the user changes the date picker, so a save without touching it leaves the stored expiry alone.
+  const [dateTouched, setDateTouched] = useState(false);
   // A CLI key always expires, at most CLI_KEY_MAX_LIFETIME_DAYS after it was created; the API refuses anything else.
   const isCliKey = !isCreate && effectiveType(props.target) === CLI_KEY_TYPE;
   const cliLimit =
@@ -230,12 +232,12 @@ const KeyModal: React.FC<KeyModalProps> = props => {
       } else {
         // Edit mode: same end-of-day snap as create. The DatePicker is
         // date-only; without this, choosing "today" would mark the key
-        // expired immediately. The expiry is sent only when the date was
-        // changed, so renaming a key never rewrites it. A CLI key's last
-        // allowed day is sent as its exact limit, not the end of that day.
+        // expired immediately. The expiry is sent only when the user used
+        // the date picker, so renaming a key never rewrites it. A CLI key's
+        // last allowed day is sent as its exact limit, not the end of that day.
         await props.onSubmit({
           name: name.trim() || null,
-          ...expiryEdit(initialEditDate, editDate, cliLimit),
+          ...expiryEdit(editDate, dateTouched, cliLimit),
         });
       }
     } finally {
@@ -332,7 +334,10 @@ const KeyModal: React.FC<KeyModalProps> = props => {
             ) : (
               <DatePicker
                 value={editDate}
-                onChange={setEditDate}
+                onChange={d => {
+                  setEditDate(d);
+                  setDateTouched(true);
+                }}
                 disabledDate={d =>
                   !!d && (d.isBefore(dayjs().startOf("day")) || (!!cliLimit && d.isAfter(cliLimit, "day")))
                 }
