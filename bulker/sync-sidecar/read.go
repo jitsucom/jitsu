@@ -1227,12 +1227,13 @@ func (s *ReadSideCar) relayInitContainerLogsIn(dir string) {
 }
 
 // openRelayFile opens an init artifact for relaying. A missing file is normal; any other refusal (a symlink, a FIFO)
-// is reported by path only, and nothing is relayed.
+// is logged as a warning by path only, and nothing is relayed. It does not mark the task as failed: skipping a log
+// changes nothing about the sync itself.
 func (s *ReadSideCar) openRelayFile(path string) (*os.File, bool) {
 	f, err := openConnectorFile(path, connectorRegularFile)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			s.err("not relaying %v", err)
+			s._log("jitsu", "WARN", fmt.Sprintf("not relaying %v", err))
 		}
 		return nil, false
 	}

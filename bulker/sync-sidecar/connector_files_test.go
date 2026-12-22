@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -144,9 +145,13 @@ func TestRelayDoesNotFollowConnectorFiles(t *testing.T) {
 		t.Errorf("the regular init artifact was not relayed:\n%s", logged)
 	}
 	for _, name := range []string{"discover.stderr", "discover.jsonl", "init-stolen.log", "init-hang.log"} {
-		if !strings.Contains(logged, filepath.Join(dir, name)) {
-			t.Errorf("refusing %s was not reported:\n%s", name, logged)
+		if !strings.Contains(logged, "WARN jitsu not relaying refusing "+filepath.Join(dir, name)) {
+			t.Errorf("refusing %s was not reported as a warning:\n%s", name, logged)
 		}
+	}
+	// Skipping a log must not change the outcome of the sync.
+	if s.firstErr != nil {
+		t.Errorf("a refused init artifact marked the task as failed: %v", s.firstErr)
 	}
 }
 
@@ -208,5 +213,40 @@ func TestOpenPipeRefusesAReplacedPipe(t *testing.T) {
 	}
 	if s.firstErr == nil || !strings.Contains(capture.all(), link) {
 		t.Errorf("the refused pipe was not reported: firstErr=%v log=%q", s.firstErr, capture.all())
+	}
+}
+
+// At shutdown the sidecar closes the pipes to stop reading. A connector can hold its pipe open without writing, so
+// Close must wake a blocked read, as it did with os.Open. Linux only: FIFOs are pollable there, and production runs
+// there; on macOS a blocked FIFO read is not woken by Close even with os.Open.
+func TestConnectorPipeReadIsInterruptedByClose(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("FIFO reads are only interruptible by Close on Linux")
+	}
+	p := filepath.Join(t.TempDir(), "stderr")
+	mkfifo(t, p)
+	writer := make(chan *os.File, 1)
+	go func() {
+		w, _ := os.OpenFile(p, os.O_WRONLY, 0)
+		writer <- w
+	}()
+	f, err := openConnectorFile(p, connectorFIFO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := <-writer
+	defer w.Close()
+	done := make(chan struct{})
+	go func() {
+		buf := make([]byte, 16)
+		_, _ = f.Read(buf)
+		close(done)
+	}()
+	time.Sleep(200 * time.Millisecond)
+	_ = f.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a read from a silent connector pipe was not interrupted by Close: shutdown could hang")
 	}
 }

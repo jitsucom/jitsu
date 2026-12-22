@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,20 +21,21 @@ const (
 
 // openConnectorFile opens path without following a symlink in its last component and returns it only if it is the
 // expected kind. A regular file is opened non-blocking, so a FIFO planted in its place cannot hang the caller; a FIFO
-// is opened blocking, as a reader waits for its writer. The error names the path, never the content.
+// is opened blocking, as a reader waits for its writer. It goes through os.OpenFile, not a raw syscall, so Go
+// registers a FIFO with its poller and Close can wake a blocked read at shutdown. The error names the path, never
+// the content.
 func openConnectorFile(path string, kind connectorFileKind) (*os.File, error) {
-	flags := syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	flags := os.O_RDONLY | syscall.O_NOFOLLOW
 	if kind == connectorRegularFile {
 		flags |= syscall.O_NONBLOCK
 	}
-	fd, err := syscall.Open(path, flags, 0)
+	f, err := os.OpenFile(path, flags, 0)
 	if err != nil {
-		if err == syscall.ELOOP {
+		if errors.Is(err, syscall.ELOOP) {
 			return nil, fmt.Errorf("refusing %s: it is a symlink", path)
 		}
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		return nil, err
 	}
-	f := os.NewFile(uintptr(fd), path)
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
