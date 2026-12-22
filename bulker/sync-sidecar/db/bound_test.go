@@ -41,38 +41,18 @@ func TestBoundTextAndLogLine(t *testing.T) {
 
 // Every free-text value written through this package is bounded in the database, for both the sidecar and the sync
 // controller, while the per-stream statistics JSON in source_task.description is stored whole. Needs a disposable
-// PostgreSQL with the console's sync tables; uses its own keys and removes its rows, so it can be rerun.
+// PostgreSQL database; the test creates the sync tables in its own schema and drops it, so it can be rerun.
 func TestEveryStoredTextIsBounded(t *testing.T) {
 	dsn := os.Getenv("SYNCCTL_TEST_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("set SYNCCTL_TEST_DATABASE_URL to a disposable PostgreSQL database with the sync tables")
+		t.Skip("set SYNCCTL_TEST_DATABASE_URL to a disposable PostgreSQL database")
 	}
 	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Cleanups run last-in first-out: the pool closes after the rows below are removed.
-	t.Cleanup(pool.Close)
 	run := uuid.NewString()[:8]
+	pool := syncTablesInOwnSchema(t, ctx, dsn, "bound_"+run)
 	id := func(s string) string { return "bound-" + run + "-" + s }
 	pkg := id("pkg")
 	sync := id("sync")
-	t.Cleanup(func() {
-		for _, q := range []string{
-			`DELETE FROM source_spec WHERE package = $1`,
-			`DELETE FROM source_catalog WHERE package = $1`,
-			`DELETE FROM source_check WHERE package = $1`,
-			`DELETE FROM source_task WHERE package = $1`,
-		} {
-			if _, err := pool.Exec(ctx, q, pkg); err != nil {
-				t.Errorf("cleanup: %v", err)
-			}
-		}
-		if _, err := pool.Exec(ctx, `DELETE FROM task_log WHERE sync_id = $1`, sync); err != nil {
-			t.Errorf("cleanup: %v", err)
-		}
-	})
 
 	// Per-stream statistics for 100 streams: well over 2 KB, and one stream carries a huge error.
 	stats := map[string]any{}
@@ -143,4 +123,59 @@ func TestEveryStoredTextIsBounded(t *testing.T) {
 	if err := json.Unmarshal([]byte(desc), &back); err != nil || len(back) != 100 || len(desc) <= MaxStoredTextBytes {
 		t.Fatalf("stats JSON damaged: %d bytes, %d streams, err %v", len(desc), len(back), err)
 	}
+}
+
+// syncTablesInOwnSchema creates a schema with the console's sync tables, as the Prisma schema defines them
+// (webapps/console/prisma/schema.prisma), and returns a pool whose search_path is that schema. The primary keys
+// keep their Prisma names because the writes use ON CONFLICT ON CONSTRAINT <table>_pkey. The schema is dropped when
+// the test ends.
+func syncTablesInOwnSchema(t *testing.T, ctx context.Context, dsn, schema string) *pgxpool.Pool {
+	t.Helper()
+	admin, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cleanups run last-in first-out: the test pool closes, then the schema is dropped, then this pool closes.
+	t.Cleanup(admin.Close)
+	if _, err := admin.Exec(ctx, `CREATE SCHEMA `+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := admin.Exec(ctx, `DROP SCHEMA `+schema+` CASCADE`); err != nil {
+			t.Errorf("drop schema %s: %v", schema, err)
+		}
+	})
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	for _, ddl := range []string{
+		`CREATE TABLE source_spec (package text NOT NULL, version text NOT NULL, specs jsonb,
+			timestamp timestamptz(3) NOT NULL DEFAULT now(), error text,
+			CONSTRAINT source_spec_pkey PRIMARY KEY (package, version))`,
+		`CREATE TABLE source_check (package text NOT NULL, version text NOT NULL, key text NOT NULL, status text NOT NULL,
+			description text, timestamp timestamptz(3) NOT NULL DEFAULT now(),
+			CONSTRAINT source_check_pkey PRIMARY KEY (key))`,
+		`CREATE TABLE source_catalog (package text NOT NULL, version text NOT NULL, key text NOT NULL, catalog jsonb,
+			timestamp timestamptz(3) NOT NULL DEFAULT now(), status text NOT NULL, description text,
+			CONSTRAINT source_catalog_pkey PRIMARY KEY (package, version, key))`,
+		`CREATE TABLE source_task (sync_id text NOT NULL, task_id text NOT NULL, package text NOT NULL, version text NOT NULL,
+			started_at timestamptz(3) NOT NULL DEFAULT now(), updated_at timestamptz(3) NOT NULL DEFAULT now(),
+			started_by jsonb, status text NOT NULL, description text, metrics jsonb, error text,
+			CONSTRAINT source_task_pkey PRIMARY KEY (task_id))`,
+		`CREATE TABLE task_log (id uuid NOT NULL, level text NOT NULL, logger text NOT NULL, message text NOT NULL,
+			sync_id text NOT NULL, task_id text NOT NULL, timestamp timestamptz(3) NOT NULL DEFAULT now(),
+			CONSTRAINT task_log_pkey PRIMARY KEY (id))`,
+	} {
+		if _, err := pool.Exec(ctx, ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return pool
 }
