@@ -49,9 +49,16 @@ func TestTruncateUTF8IsIdempotent(t *testing.T) {
 }
 
 func TestTruncateUTF8WithALimitSmallerThanTheNote(t *testing.T) {
-	got, cut := TruncateUTF8(strings.Repeat("q", 100), 10)
-	if !cut || len(got) > 10 {
-		t.Fatalf("cut=%v len=%d", cut, len(got))
+	for _, in := range []string{strings.Repeat("q", 100), strings.Repeat("é", 100), strings.Repeat("😀", 100)} {
+		for limit := 0; limit <= 40; limit++ {
+			got, cut := TruncateUTF8(in, limit)
+			if !cut || len(got) > limit || !utf8.ValidString(got) {
+				t.Fatalf("limit %d on %q…: cut=%v len=%d valid=%v", limit, in[:4], cut, len(got), utf8.ValidString(got))
+			}
+			if again, _ := TruncateUTF8(got, limit); again != got {
+				t.Fatalf("limit %d: not idempotent: %q -> %q", limit, got, again)
+			}
+		}
 	}
 }
 

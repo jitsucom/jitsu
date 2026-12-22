@@ -8,7 +8,7 @@ import { hash as juavaHash, requireDefined, rpc } from "juava";
 import stableHash from "stable-hash";
 import { SessionUser } from "../schema";
 import { source_taskDbModel } from "../../prisma/schema";
-import { boundTaskText, boundText, MAX_LOG_LINE_BYTES } from "./bounded-text";
+import { boundTaskText, boundText, MAX_LOG_LEVEL_BYTES, MAX_LOG_LINE_BYTES } from "./bounded-text";
 import { verifyAccess, verifyAccessById } from "../api";
 import { ApiError } from "../shared/errors";
 import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal } from "../schema/secrets";
@@ -296,7 +296,14 @@ export class SyncService {
       const note = !task || task.status === "RUNNING" ? "The task is starting..." : "No logs found for this task";
       return { ok: true, logs: [], note };
     }
-    return { ok: true, logs: logs.map(l => ({ ...l, message: boundText(l.message, MAX_LOG_LINE_BYTES) })) };
+    return {
+      ok: true,
+      logs: logs.map(l => ({
+        ...l,
+        level: boundText(l.level, MAX_LOG_LEVEL_BYTES),
+        message: boundText(l.message, MAX_LOG_LINE_BYTES),
+      })),
+    };
   }
 
   /** Backs `sources/spec.ts`. Async: poll until `ok: true` and `specs` is set. */

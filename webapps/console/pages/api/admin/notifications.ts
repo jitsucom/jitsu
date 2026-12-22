@@ -956,13 +956,7 @@ async function loadSyncStatusesChanges(
               failed.push(name);
             }
           }
-          const streamsFailed = `${failed.length} of ${failed.length + succeeded.length}`;
-          description =
-            _J_PREF +
-            JSON.stringify({
-              description: `${streamsFailed} streams failed. Failed streams: ${failed.join(", ")}.\n${row.error}`,
-              streamsFailed,
-            });
+          description = _J_PREF + JSON.stringify(partialSyncAlert(failed, succeeded.length, row.error));
         } catch (e: any) {
           log.atError().log(`Failed to parse sync ${row.sync_id} status: ${e.message}: ${boundText(row.description)}`);
         }
@@ -1650,6 +1644,30 @@ export async function sendEmailNotification(
     channelId: channel.id,
     payload: res,
   };
+}
+
+const MAX_LISTED_STREAMS = 20;
+
+/**
+ * Alert text for a sync where some streams failed. The connector error comes first and the stream list is capped,
+ * so the reason survives the alert's own bound; the raw error is never copied in unbounded.
+ */
+export function partialSyncAlert(failed: string[], succeededCount: number, error: string | null | undefined) {
+  const streamsFailed = `${failed.length} of ${failed.length + succeededCount}`;
+  const reason = boundText(error) || "";
+  return {
+    description: `${streamsFailed} streams failed.${reason ? ` ${reason}` : ""}\nFailed streams: ${listStreams(
+      failed
+    )}.`,
+    streamsFailed,
+  };
+}
+
+/** The first failed stream names, then a count of the rest; each name is bounded too. */
+export function listStreams(names: string[]): string {
+  const listed = names.slice(0, MAX_LISTED_STREAMS).map(n => boundText(n, 200));
+  const more = names.length - listed.length;
+  return listed.join(", ") + (more > 0 ? ` and ${more} more` : "");
 }
 
 export function fillNotificationProps(

@@ -16,21 +16,20 @@ func TruncateUTF8(s string, maxBytes int) (string, bool) {
 	if len(s) <= maxBytes {
 		return s, false
 	}
-	// The note is never longer than when every byte of s is dropped.
-	cut := maxBytes - len(truncationNote(len(s)))
-	if cut < 0 {
-		cut = 0
+	// The note is never longer than when every byte of s is dropped. If even that cannot fit, cut the text alone.
+	if len(truncationNote(len(s))) > maxBytes {
+		return s[:runeStartAtOrBefore(s, maxBytes)], true
 	}
-	// Step back to the start of a rune so the result stays valid UTF-8.
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
+	cut := runeStartAtOrBefore(s, maxBytes-len(truncationNote(len(s))))
+	return s[:cut] + truncationNote(len(s)-cut), true
+}
+
+// runeStartAtOrBefore steps n back to the start of a rune, so s[:n] stays valid UTF-8. Requires n < len(s).
+func runeStartAtOrBefore(s string, n int) int {
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
-	result := s[:cut] + truncationNote(len(s)-cut)
-	if len(result) > maxBytes {
-		// maxBytes is smaller than the note itself: keep what fits.
-		return result[:maxBytes], true
-	}
-	return result, true
+	return n
 }
 
 func truncationNote(dropped int) string {

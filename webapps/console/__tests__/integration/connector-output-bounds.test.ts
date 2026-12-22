@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { deps, seedWorkspace } from "./support/harness";
 import { SyncService } from "../../lib/server/sync-service";
-import { MAX_CONNECTOR_TEXT_BYTES, MAX_LOG_LINE_BYTES } from "../../lib/server/bounded-text";
-import { fillNotificationProps } from "../../pages/api/admin/notifications";
+import { MAX_CONNECTOR_TEXT_BYTES, MAX_LOG_LEVEL_BYTES, MAX_LOG_LINE_BYTES } from "../../lib/server/bounded-text";
+import { fillNotificationProps, partialSyncAlert } from "../../pages/api/admin/notifications";
 
 // Rows written before the sync controller and sidecar bounded connector output on write can hold megabytes.
 // Every read path in the sync service returns them bounded, with the text past the cap dropped.
@@ -112,7 +112,7 @@ describe("connector output returned by the sync service is bounded", () => {
       task_id: taskId,
       sync_id: sync.id,
       timestamp,
-      level: "ERROR",
+      level: huge(),
       logger: "airbyte/source-github",
       message: huge(),
     });
@@ -125,10 +125,14 @@ describe("connector output returned by the sync service is bounded", () => {
     const ch = await svc().getSyncLogs(user, workspace.id, { syncId: sync.id, taskId: "task-ch-big" });
     expect(ch.logs).toHaveLength(1);
     expectBounded(ch.logs[0].message, MAX_LOG_LINE_BYTES);
+    expect(ch.logs[0].level).not.toContain(MARKER);
+    expect(Buffer.byteLength(ch.logs[0].level)).toBeLessThanOrEqual(MAX_LOG_LEVEL_BYTES);
     await deps().prisma.task_log.create({ data: row("task-pg-big", new Date()) });
     const pg = await svc().getSyncLogs(user, workspace.id, { syncId: sync.id, taskId: "task-pg-big" });
     expect(pg.logs).toHaveLength(1);
     expectBounded(pg.logs[0].message, MAX_LOG_LINE_BYTES);
+    expect(pg.logs[0].level).not.toContain(MARKER);
+    expect(Buffer.byteLength(pg.logs[0].level)).toBeLessThanOrEqual(MAX_LOG_LEVEL_BYTES);
   });
 });
 
@@ -163,5 +167,25 @@ describe("sync failure alerts", () => {
     // Without metadata, the details are built from each status's own (bounded) description.
     const plain: any = fillNotificationProps(channel, entity, [status(huge()), status(huge())], "https://example.test");
     expectBounded(plain.incidentDetails, (MAX_CONNECTOR_TEXT_BYTES + 100) * 2);
+  });
+
+  it("keeps the connector error in a partial-sync alert with many failed streams", () => {
+    const failed = Array.from({ length: 300 }, (_, i) => `a_fairly_long_stream_name_number_${i}`);
+    const alert = partialSyncAlert(failed, 10, "invalid credentials");
+    expect(alert.streamsFailed).toBe("300 of 310");
+    expect(alert.description).toContain("invalid credentials");
+    expect(alert.description).toContain("and 280 more");
+    const props: any = fillNotificationProps(
+      channel,
+      entity,
+      [status(`_j:${JSON.stringify(alert)}`)],
+      "https://example.test"
+    );
+    expect(props.description).toContain("invalid credentials");
+  });
+
+  it("never copies a raw connector error into a partial-sync alert", () => {
+    const alert = partialSyncAlert(["users"], 0, huge());
+    expectBounded(alert.description, MAX_CONNECTOR_TEXT_BYTES + 200);
   });
 });

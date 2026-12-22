@@ -14,12 +14,14 @@ import (
 type captureClickhouseLog struct {
 	eventslog.DummyEventsLogService
 	messages []string
+	levels   []string
 }
 
 func (c *captureClickhouseLog) Id() string { return "clickhouse-test" }
 
-func (c *captureClickhouseLog) InsertTaskLog(_, _, message, _, _ string, _ time.Time) error {
+func (c *captureClickhouseLog) InsertTaskLog(level, _, message, _, _ string, _ time.Time) error {
 	c.messages = append(c.messages, message)
+	c.levels = append(c.levels, level)
 	return nil
 }
 
@@ -32,7 +34,7 @@ func TestLogLinesAreBoundedOnTheClickhousePath(t *testing.T) {
 	if len(sink.messages) != 2 {
 		t.Fatalf("got %d log lines, want 2", len(sink.messages))
 	}
-	if m := sink.messages[0]; strings.Contains(m, marker) || len(m) > db.MaxLogLineBytes+64 {
+	if m := sink.messages[0]; strings.Contains(m, marker) || len(m) > db.MaxLogLineBytes {
 		t.Fatalf("long line stored with %d bytes, marker kept=%v", len(m), strings.Contains(m, marker))
 	}
 	if sink.messages[1] != "short line" {
@@ -61,5 +63,20 @@ func TestStreamStatErrorIsBoundedButTheStatsAreKept(t *testing.T) {
 func TestCatalogWithoutPayloadDoesNotPanic(t *testing.T) {
 	if _, ok := catalogStreams(nil); ok {
 		t.Fatal("a missing catalog has no streams")
+	}
+}
+
+func TestConnectorLogLevelIsNormalized(t *testing.T) {
+	sink := &captureClickhouseLog{}
+	s := &AbstractSideCar{eventsLogService: sink, logLevel: "FATAL", dbLogLevel: "INFO"}
+	const marker = "MARKER-IN-THE-LEVEL"
+	s.sourceLog(strings.Repeat("L", 3_000_000)+marker, "message")
+	s.sourceLog("warn", "message")
+	s.sourceLog("ERROR", "message")
+	if len(sink.levels) != 3 {
+		t.Fatalf("got %d log lines, want 3", len(sink.levels))
+	}
+	if want := []string{"INFO", "WARN", "ERROR"}; strings.Join(sink.levels, ",") != strings.Join(want, ",") {
+		t.Fatalf("levels %.80q, want %v", sink.levels, want)
 	}
 }

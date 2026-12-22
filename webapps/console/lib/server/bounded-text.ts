@@ -6,6 +6,8 @@
  */
 export const MAX_CONNECTOR_TEXT_BYTES = 2048;
 export const MAX_LOG_LINE_BYTES = 4096;
+/** Log levels are short words; rows stored before the sidecar normalized them may hold anything. */
+export const MAX_LOG_LEVEL_BYTES = 16;
 
 const truncationNote = (dropped: number) => ` … [truncated ${dropped} bytes]`;
 
@@ -22,8 +24,9 @@ export function boundText<T extends string | null | undefined>(s: T, maxBytes = 
     return s;
   }
   const total = Buffer.byteLength(s);
-  // The note is never longer than when every byte is dropped.
-  const budget = Math.max(0, maxBytes - Buffer.byteLength(truncationNote(total)));
+  // The note is never longer than when every byte is dropped. If even that cannot fit, cut the text alone.
+  const noteFits = Buffer.byteLength(truncationNote(total)) <= maxBytes;
+  const budget = noteFits ? maxBytes - Buffer.byteLength(truncationNote(total)) : Math.max(0, maxBytes);
   let kept = s.slice(0, budget);
   while (Buffer.byteLength(kept) > budget) {
     kept = kept.slice(0, kept.length - Math.max(1, Math.ceil((Buffer.byteLength(kept) - budget) / 4)));
@@ -32,7 +35,7 @@ export function boundText<T extends string | null | undefined>(s: T, maxBytes = 
   if (/[\uD800-\uDBFF]$/.test(kept)) {
     kept = kept.slice(0, -1);
   }
-  return (kept + truncationNote(total - Buffer.byteLength(kept))) as T;
+  return (noteFits ? kept + truncationNote(total - Buffer.byteLength(kept)) : kept) as T;
 }
 
 /**

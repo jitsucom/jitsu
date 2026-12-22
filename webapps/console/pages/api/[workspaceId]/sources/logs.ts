@@ -11,7 +11,7 @@ import zlib from "zlib";
 import { pipeline } from "node:stream";
 import { clickhouse } from "../../../../lib/server/clickhouse";
 import { getServerEnv } from "../../../../lib/server/serverEnv";
-import { boundText, MAX_LOG_LINE_BYTES } from "../../../../lib/server/bounded-text";
+import { boundText, MAX_LOG_LEVEL_BYTES, MAX_LOG_LINE_BYTES } from "../../../../lib/server/bounded-text";
 
 const log = getServerLog("sync-logs");
 const serverEnv = getServerEnv();
@@ -92,10 +92,10 @@ export const route = createRoute()
         for (const rw of rs) {
           const r = rw.json() as any;
           if (gzip.bytesWritten < maxStreamingResponseSize) {
-            const line = `${dayjs(r[0]).utc().format("YYYY-MM-DD HH:mm:ss.SSS")} ${r[1]} [${r[2]}] ${boundText(
-              r[3],
-              MAX_LOG_LINE_BYTES
-            )}${query.download ? "\n" : "#ENDLINE#"}`;
+            const line = `${dayjs(r[0]).utc().format("YYYY-MM-DD HH:mm:ss.SSS")} ${boundText(
+              r[1],
+              MAX_LOG_LEVEL_BYTES
+            )} [${r[2]}] ${boundText(r[3], MAX_LOG_LINE_BYTES)}${query.download ? "\n" : "#ENDLINE#"}`;
             gzip.write(line);
           } else {
             stream.destroy();
@@ -123,9 +123,10 @@ export const route = createRoute()
                                 order by timestamp desc`,
           { task_id: query.taskId, workspace_id: workspaceId },
           r => {
-            const line = `${dayjs(r.timestamp).utc().format("YYYY-MM-DD HH:mm:ss.SSS")} ${r.level} [${
-              r.logger
-            }] ${boundText(r.message, MAX_LOG_LINE_BYTES)}${query.download ? "\n" : "#ENDLINE#"}`;
+            const line = `${dayjs(r.timestamp).utc().format("YYYY-MM-DD HH:mm:ss.SSS")} ${boundText(
+              r.level,
+              MAX_LOG_LEVEL_BYTES
+            )} [${r.logger}] ${boundText(r.message, MAX_LOG_LINE_BYTES)}${query.download ? "\n" : "#ENDLINE#"}`;
             if (gzip.bytesWritten < maxResponseSize) {
               gzip.write(line);
             }

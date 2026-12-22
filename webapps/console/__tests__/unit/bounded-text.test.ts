@@ -32,6 +32,17 @@ describe("boundText", () => {
     }
   });
 
+  it("stays within very small limits, idempotent, without splitting a character", () => {
+    for (const s of ["q".repeat(100), "é".repeat(100), "😀".repeat(100)]) {
+      for (let limit = 0; limit <= 40; limit++) {
+        const out = boundText(s, limit);
+        expect(Buffer.byteLength(out)).toBeLessThanOrEqual(limit);
+        expect(out).not.toMatch(/[\uD800-\uDBFF]$/);
+        expect(boundText(out, limit)).toBe(out);
+      }
+    }
+  });
+
   it("stays cheap on a very large input", () => {
     const start = Date.now();
     expect(Buffer.byteLength(boundText("y".repeat(30 * 1024 * 1024)))).toBeLessThanOrEqual(MAX_CONNECTOR_TEXT_BYTES);
