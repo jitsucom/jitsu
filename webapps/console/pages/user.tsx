@@ -232,12 +232,12 @@ const KeyModal: React.FC<KeyModalProps> = props => {
       } else {
         // Edit mode: same end-of-day snap as create. The DatePicker is
         // date-only; without this, choosing "today" would mark the key
-        // expired immediately. The expiry is sent only when the user used
-        // the date picker, so renaming a key never rewrites it. A CLI key's
-        // last allowed day is sent as its exact limit, not the end of that day.
+        // expired immediately. For a CLI key the expiry is sent only when
+        // the date picker was used, so renaming a key at its limit works, and
+        // its last allowed day is sent as the exact limit.
         await props.onSubmit({
           name: name.trim() || null,
-          ...expiryEdit(editDate, dateTouched, cliLimit),
+          ...expiryEdit(editDate, dateTouched, isCliKey ? { limit: cliLimit } : undefined),
         });
       }
     } finally {
