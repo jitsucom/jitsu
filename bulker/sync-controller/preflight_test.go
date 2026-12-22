@@ -63,7 +63,7 @@ func TestSpecPendingMarkerAndRollback(t *testing.T) {
 	for _, secret := range []string{"", "sync-runtime"} {
 		cfg := reverseTestConfig()
 		cfg.SyncRuntimeSecret = secret
-		runner := &JobRunner{config: cfg, clientset: fake.NewClientset(), namespace: "default", taskStatusCh: make(chan *TaskStatus, 3)}
+		runner := &JobRunner{config: cfg, clientset: fake.NewClientset(), namespace: "default", taskStatusCh: make(chan *TaskStatus, 4)}
 		if secret != "" {
 			dsn := os.Getenv("SYNCCTL_TEST_DATABASE_URL")
 			if dsn == "" {
@@ -144,7 +144,7 @@ func TestSpecPendingMarkerAndRollback(t *testing.T) {
 			cfg.SyncRuntimeSecret = ""
 			cfg.DatabaseURL = "inline-db"
 			replacement := httptest.NewRecorder()
-			router.ServeHTTP(replacement, httptest.NewRequest("GET", "/spec?package=airbyte/source-test&version=1&force=true&replaceManaged=true", nil))
+			router.ServeHTTP(replacement, httptest.NewRequest("GET", "/spec?package=airbyte/source-test&version=1&force=true", nil))
 			var reply struct {
 				TaskID        string
 				PendingMarker string
@@ -184,6 +184,18 @@ func TestSpecPendingMarkerAndRollback(t *testing.T) {
 			var ok bool
 			if err := runner.dbpool.QueryRow(ctx, "SELECT specs->>'ok'='true' FROM source_spec WHERE package='airbyte/source-test'").Scan(&ok); err != nil || !ok {
 				t.Fatalf("missing replacement result: %v", err)
+			}
+			direct := httptest.NewRecorder()
+			router.ServeHTTP(direct, httptest.NewRequest("GET", "/spec?package=gone&version=1", nil))
+			var retry struct {
+				TaskID        string
+				PendingMarker string
+			}
+			if err := json.Unmarshal(direct.Body.Bytes(), &retry); err != nil || retry.TaskID == "" || retry.PendingMarker != db.SpecPendingMarker(retry.TaskID) {
+				t.Fatalf("direct retry response %s", direct.Body)
+			}
+			if err := db.VerifySpecReservation(runner.dbpool, "gone", "1", retry.TaskID); err != nil {
+				t.Fatal(err)
 			}
 		}
 		if result.Marker != want {

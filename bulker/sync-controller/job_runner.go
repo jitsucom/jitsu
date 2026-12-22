@@ -554,6 +554,20 @@ func (j *JobRunner) CreatePod(pc PodCtx) TaskStatus {
 		}
 	}
 
+	// During rollback a managed attempt can outlive the credential setting.
+	// Infer ownership here so direct /spec callers also claim retries.
+	if pc.TaskType == "spec" && j.config.SyncRuntimeSecret == "" && j.dbpool != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := j.dbpool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM source_spec
+			WHERE package=$1 AND version=$2 AND specs IS NULL
+			  AND (error='retry:syncctl' OR error LIKE 'pending:syncctl:%'))`, pkg, ver).Scan(&pc.ReplaceManagedSpec)
+		if err != nil {
+			j.Errorf("Cannot check spec ownership for %s: %v", podName, err)
+			ts.Status, ts.Error = StatusCreateFailed, "could not check connector spec"
+			return ts
+		}
+	}
 	tpl := buildSyncPodTemplate(j.config, pc, secretName)
 	pod := &v1.Pod{
 		TypeMeta:   metav1.TypeMeta{Kind: "Pod"},
@@ -561,7 +575,8 @@ func (j *JobRunner) CreatePod(pc PodCtx) TaskStatus {
 		Spec:       tpl.Spec,
 	}
 	if pc.managedSpec(j.config) {
-		pod.Annotations["specMarker"] = db.SpecPendingMarker(podName)
+		ts.SpecMarker = db.SpecPendingMarker(podName)
+		pod.Annotations["specMarker"] = ts.SpecMarker
 		err := db.DispatchSpec(j.dbpool, pkg, ver, podName, pc.ForceSpec, func(ctx context.Context) error {
 			return j.createSpecPod(ctx, pod)
 		})

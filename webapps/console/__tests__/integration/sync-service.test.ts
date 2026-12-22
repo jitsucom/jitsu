@@ -160,9 +160,8 @@ describe("SyncService", () => {
     const service = svc();
     const pkg = { ...PKG, version: "1.2.3" };
     let calls = 0;
-    let ownership: string | null = null;
     server.use(
-      http.get("http://syncctl.test.local/spec", async ({ request }) => {
+      http.get("http://syncctl.test.local/spec", async () => {
         calls++;
         if (calls === 1) {
           // The managed pod failed and released its marker before the
@@ -173,7 +172,6 @@ describe("SyncService", () => {
           );
           return HttpResponse.json({ ok: true });
         }
-        ownership = new URL(request.url).searchParams.get("replaceManaged");
         const pendingMarker = `pending:syncctl:pod-${calls}`;
         await deps().pgPool.query("update newjitsu.source_spec set error = $3 where package = $1 and version = $2", [
           pkg.package,
@@ -187,7 +185,6 @@ describe("SyncService", () => {
       expect((await service.getConnectorSpec(user, workspace.id, pkg)).pending).toBe(true);
     }
     expect(calls).toBe(2);
-    expect(ownership).toBe("true");
     await deps().pgPool.query(
       "update newjitsu.source_spec set timestamp = now() - interval '2 hours' where package = $1 and version = $2",
       [pkg.package, pkg.version]
@@ -200,24 +197,6 @@ describe("SyncService", () => {
     );
     expect((await service.getConnectorSpec(user, workspace.id, pkg)).pending).toBe(true);
     expect(calls).toBe(2);
-  });
-
-  it("asks inline syncctl to take ownership when forcing a managed spec refresh", async () => {
-    const { user, workspace } = await seedWorkspace();
-    const pkg = { ...PKG, version: "1.2.7" };
-    await deps().pgPool.query(
-      "insert into newjitsu.source_spec (package, version, timestamp, error) values ($1, $2, now(), 'pending:syncctl:old')",
-      [pkg.package, pkg.version]
-    );
-    let replacement: string | null = null;
-    server.use(
-      http.get("http://syncctl.test.local/spec", ({ request }) => {
-        replacement = new URL(request.url).searchParams.get("replaceManaged");
-        return HttpResponse.json({ ok: true, pendingMarker: "pending:syncctl:replacement" });
-      })
-    );
-    expect((await svc().getConnectorSpec(user, workspace.id, { ...pkg, force: true })).pending).toBe(true);
-    expect(replacement).toBe("true");
   });
 
   it("keeps a controller-owned spec marker when an inline response arrives late", async () => {

@@ -92,10 +92,9 @@ func (t *TaskManager) resolveSyncEntry(c *gin.Context, syncID string) (*SyncEntr
 // SpecHandler handles GET /spec?package=X&version=Y&workspaceId=W. No body.
 func (t *TaskManager) SpecHandler(c *gin.Context) {
 	pc := PodCtx{
-		TaskType:           "spec",
-		ForceSpec:          c.DefaultQuery("force", "true") != "false", // older direct callers always requested a refresh
-		ReplaceManagedSpec: c.Query("replaceManaged") == "true",
-		WorkspaceID:        c.Query("workspaceId"),
+		TaskType:    "spec",
+		ForceSpec:   c.DefaultQuery("force", "true") != "false", // older direct callers always requested a refresh
+		WorkspaceID: c.Query("workspaceId"),
 		Inline: &InlinePayload{
 			Package: c.Query("package"),
 			Version: c.Query("version"),
@@ -109,12 +108,12 @@ func (t *TaskManager) SpecHandler(c *gin.Context) {
 	// A forced replacement of a managed attempt keeps the same protocol
 	// even when the replacement Pod uses inline credentials.
 	result := gin.H{"ok": true, "taskId": ts.PodName}
-	if pc.managedSpec(t.jobRunner.config) {
+	if ts.SpecMarker != "" {
 		if ts.Status == StatusAlreadyCreated {
 			c.JSON(http.StatusOK, gin.H{"ok": true, "cached": true})
 			return
 		}
-		result["pendingMarker"] = db.SpecPendingMarker(ts.PodName)
+		result["pendingMarker"] = ts.SpecMarker
 	}
 	c.JSON(http.StatusOK, result)
 }
