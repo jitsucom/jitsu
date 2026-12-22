@@ -261,6 +261,11 @@ const ServerEnvSchema = ClientEnvSchema.extend({
   // personal email on their GitHub account). See JITSU-70.
   LIMIT_PERSONAL_EMAILS: z.string().default("false").transform(isTruish),
 
+  // Reject new signups whose email domain is on the disposable-domain list
+  // (lib/server/disposable-email.ts). Applies to every login provider, GitHub
+  // included. Returning users are never affected.
+  LIMIT_DISPOSABLE_EMAILS: z.string().default("false").transform(isTruish),
+
   // Enable MIT-compliant mode (disables proprietary features)
   MIT_COMPLIANT: z.string().default("false").transform(isTruish),
 
