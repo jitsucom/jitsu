@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jitsucom/bulker/jitsubase/logging"
 	"github.com/jitsucom/bulker/jitsubase/utils"
@@ -99,8 +100,8 @@ func runQuotaCheck() {
 	consoleURL := strings.TrimRight(os.Getenv("CONSOLE_URL"), "/")
 	consoleToken := os.Getenv("CONSOLE_TOKEN")
 	secretMode := os.Getenv("SYNC_RUNTIME_SECRET_ENABLED") == "true"
-	if secretMode && consoleURL != "" && consoleToken == "" {
-		logging.Errorf("[quota-check] CONSOLE_TOKEN must be nonempty")
+	if secretMode && consoleURL != "" && (strings.TrimSpace(consoleToken) == "" || strings.IndexFunc(consoleToken, unicode.IsControl) >= 0) {
+		logging.Errorf("[quota-check] CONSOLE_TOKEN is empty or contains control characters")
 		os.Exit(2)
 	}
 	if consoleURL == "" || consoleToken == "" {

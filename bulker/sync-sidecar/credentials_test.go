@@ -65,6 +65,7 @@ func TestQuotaTokenRotation(t *testing.T) {
 		status, exit int
 	}{
 		{"true", "", 200, 2},
+		{"true", "rotated\n", 200, 2},
 		{"true", "rotated", 401, 2},
 		{"true", "valid", 503, 0},
 		{"false", "inline", 401, 0},

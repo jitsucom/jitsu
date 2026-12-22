@@ -123,6 +123,12 @@ func TestSyncRuntimeSecretOverrides(t *testing.T) {
 	}
 	cfg.SidecarDatabaseURL = "marker-sidecar-db"
 	cfg.ClickhouseURL = "marker-ch-url"
+	pod = buildSyncPodTemplate(cfg, pc, "job-config")
+	for _, e := range container(t, pod.Spec, "sidecar").Env {
+		if e.Name == "CLICKHOUSE_PASSWORD" && (e.ValueFrom == nil || e.ValueFrom.SecretKeyRef == nil || e.ValueFrom.SecretKeyRef.Optional == nil || !*e.ValueFrom.SecretKeyRef.Optional) {
+			t.Error("a fallback password must not block a ClickHouse URL with credentials")
+		}
+	}
 	cfg.ClickhousePassword = ""
 	pod = buildSyncPodTemplate(cfg, pc, "job-config")
 	assertNoInlineCredentials(t, pod)

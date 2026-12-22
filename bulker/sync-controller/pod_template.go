@@ -340,7 +340,7 @@ func (c *Config) syncCredential(name, key, value string) v1.EnvVar {
 	}}
 }
 
-// Used for optional AWS passthrough and keys validated by init containers.
+// Used for optional credentials and keys validated by init containers.
 // Waiting in kubelet for a missing init key can outlast the admission lease.
 func optionalKeyRef(env v1.EnvVar) v1.EnvVar {
 	if env.ValueFrom != nil {
@@ -618,7 +618,10 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		}
 	}
 	if c.ClickhouseURL != "" || c.ClickhouseHost != "" {
+		password := c.syncCredential("CLICKHOUSE_PASSWORD", "SYNCCTL_CLICKHOUSE_PASSWORD", c.ClickhousePassword)
 		if c.ClickhouseURL != "" {
+			// A password in the URL takes precedence over the separate key.
+			password = optionalKeyRef(password)
 			sidecarEnv = append(sidecarEnv, c.syncCredential("CLICKHOUSE_URL", "SYNCCTL_CLICKHOUSE_URL", c.ClickhouseURL))
 		}
 		if c.ClickhouseHost != "" {
@@ -627,7 +630,7 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		sidecarEnv = append(sidecarEnv,
 			v1.EnvVar{Name: "CLICKHOUSE_DATABASE", Value: c.ClickhouseDatabase},
 			v1.EnvVar{Name: "CLICKHOUSE_USERNAME", Value: c.ClickhouseUsername},
-			c.syncCredential("CLICKHOUSE_PASSWORD", "SYNCCTL_CLICKHOUSE_PASSWORD", c.ClickhousePassword),
+			password,
 			v1.EnvVar{Name: "CLICKHOUSE_SSL", Value: fmt.Sprintf("%t", c.ClickhouseSSL)},
 		)
 	}
