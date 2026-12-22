@@ -50,7 +50,7 @@ func TestSyncRuntimeSecretScope(t *testing.T) {
 				pc := PodCtx{TaskType: task, Inline: &InlinePayload{Package: pkg, Version: "1", Options: json.RawMessage(`{"schemaChanges":"fields"}`)}}
 				oauth := task != "spec" && pkg == "airbyte/source-google-ads"
 				if oauth {
-					pc.Inline.Source = json.RawMessage(`{"id":"source","authorized":true}`)
+					pc.Inline.Source = json.RawMessage(`{"ID":"source","authorized":true,"Authorized":false}`)
 				}
 				pod := buildSyncPodTemplate(cfg, pc, "job-config")
 				assertNoInlineCredentials(t, pod)
@@ -70,6 +70,11 @@ func TestSyncRuntimeSecretScope(t *testing.T) {
 				}
 				got := map[string]string{}
 				for _, c := range allContainers(pod) {
+					if c.Name == "oauth-refresh" && oauth {
+						if id, _ := envValue(c, "FROM_ID"); id != "source" {
+							t.Fatal("inline source ID was lost")
+						}
+					}
 					if len(c.EnvFrom) != 0 {
 						t.Errorf("%s imports an entire environment", c.Name)
 					}

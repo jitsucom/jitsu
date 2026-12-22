@@ -390,12 +390,15 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		// inline payloads — spec runs (no Source) leave FROM_ID empty, which
 		// is fine because oauth-refresh isn't part of the spec init chain.
 		var src struct {
-			ID         string `json:"id"`
-			Authorized bool   `json:"authorized"`
+			ID string `json:"id"`
 		}
 		if err := json.Unmarshal(pc.Inline.Source, &src); err == nil {
 			fromID = src.ID
-			authorized = src.Authorized
+		}
+		// Match the exact key used by runOAuthRefresh. Struct decoding folds case.
+		var wrapper map[string]json.RawMessage
+		if json.Unmarshal(pc.Inline.Source, &wrapper) == nil {
+			_ = json.Unmarshal(wrapper["authorized"], &authorized)
 		}
 	}
 	startedBy := pc.startedByOrDefault()
