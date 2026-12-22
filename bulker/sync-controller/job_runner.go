@@ -560,7 +560,7 @@ func (j *JobRunner) CreatePod(pc PodCtx) TaskStatus {
 		ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: j.namespace, Labels: tpl.ObjectMeta.Labels, Annotations: tpl.ObjectMeta.Annotations},
 		Spec:       tpl.Spec,
 	}
-	if pc.TaskType == "spec" && j.config.SyncRuntimeSecret != "" {
+	if pc.managedSpec(j.config) {
 		pod.Annotations["specMarker"] = db.SpecPendingMarker(podName)
 		err := db.DispatchSpec(j.dbpool, pkg, ver, podName, pc.ForceSpec, func(ctx context.Context) error {
 			return j.createSpecPod(ctx, pod)

@@ -59,13 +59,14 @@ func (o SyncOptions) DeduplicateFlag() bool {
 //   - Inline — pre-save UX (spec/check, pre-save discover). Caller supplies
 //     {package, version, source config wrapper, destination config}.
 type PodCtx struct {
-	TaskType    string // spec / check / discover / read
-	ForceSpec   bool   // bypass the cache for an explicit refresh
-	WorkspaceID string
-	SyncID      string // required when Entry is set
-	TaskID      string // for cron read leave empty → field-ref to metadata.name
-	StorageKey  string
-	StartedBy   string // JSON literal: `{"trigger":"scheduled"}` / `{"trigger":"manual",...}`
+	TaskType           string // spec / check / discover / read
+	ForceSpec          bool   // bypass the cache for an explicit refresh
+	ReplaceManagedSpec bool   // retain per-attempt ownership when reverting to inline credentials
+	WorkspaceID        string
+	SyncID             string // required when Entry is set
+	TaskID             string // for cron read leave empty → field-ref to metadata.name
+	StorageKey         string
+	StartedBy          string // JSON literal: `{"trigger":"scheduled"}` / `{"trigger":"manual",...}`
 
 	Entry  *SyncEntry
 	Inline *InlinePayload
@@ -89,6 +90,10 @@ type InlinePayload struct {
 	Source            json.RawMessage `json:"source"`            // wrapper {package,version,authorized,credentials}
 	DestinationConfig json.RawMessage `json:"destinationConfig"` // raw destination config
 	Options           json.RawMessage `json:"options"`           // rarely set inline
+}
+
+func (pc PodCtx) managedSpec(c *Config) bool {
+	return pc.TaskType == "spec" && (c.SyncRuntimeSecret != "" || (pc.ForceSpec && pc.ReplaceManagedSpec))
 }
 
 // PackageRef returns the (package, version, storageKey) tuple regardless of
@@ -689,7 +694,7 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "TERMINATE_SENTINEL", Value: terminateSentinel})
 	}
 
-	if pc.TaskType == "spec" && c.SyncRuntimeSecret != "" {
+	if pc.managedSpec(c) {
 		sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "SPEC_POD_NAME", ValueFrom: &v1.EnvVarSource{
 			FieldRef: &v1.ObjectFieldSelector{FieldPath: "metadata.name"},
 		}})

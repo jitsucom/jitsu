@@ -191,6 +191,24 @@ describe("SyncService", () => {
     expect(calls).toBe(2);
   });
 
+  it("asks inline syncctl to take ownership when forcing a managed spec refresh", async () => {
+    const { user, workspace } = await seedWorkspace();
+    const pkg = { ...PKG, version: "1.2.7" };
+    await deps().pgPool.query(
+      "insert into newjitsu.source_spec (package, version, timestamp, error) values ($1, $2, now(), 'pending:syncctl:old')",
+      [pkg.package, pkg.version]
+    );
+    let replacement: string | null = null;
+    server.use(
+      http.get("http://syncctl.test.local/spec", ({ request }) => {
+        replacement = new URL(request.url).searchParams.get("replaceManaged");
+        return HttpResponse.json({ ok: true, pendingMarker: "pending:syncctl:replacement" });
+      })
+    );
+    expect((await svc().getConnectorSpec(user, workspace.id, { ...pkg, force: true })).pending).toBe(true);
+    expect(replacement).toBe("true");
+  });
+
   it("keeps a controller-owned spec marker when an inline response arrives late", async () => {
     const { user, workspace } = await seedWorkspace();
     const pkg = { ...PKG, version: "1.2.4" };

@@ -345,6 +345,9 @@ export class SyncService {
             package: opts.package,
             version: opts.version,
             force: String(!!opts.force),
+            // During rollback the replacement must own its result even when
+            // syncctl has already switched back to inline credentials.
+            ...(opts.force && cached?.error?.startsWith("pending:syncctl:") ? { replaceManaged: "true" } : {}),
           },
         });
         if (!checkRes.ok) {

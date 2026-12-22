@@ -8,9 +8,11 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jitsucom/bulker/sync-sidecar/db"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -57,11 +59,11 @@ func TestPreflightPodLabels(t *testing.T) {
 	}
 }
 
-func TestSpecPendingMarkerRequiresRuntimeSecret(t *testing.T) {
+func TestSpecPendingMarkerAndRollback(t *testing.T) {
 	for _, secret := range []string{"", "sync-runtime"} {
 		cfg := reverseTestConfig()
 		cfg.SyncRuntimeSecret = secret
-		runner := &JobRunner{config: cfg, clientset: fake.NewClientset(), namespace: "default", taskStatusCh: make(chan *TaskStatus, 2)}
+		runner := &JobRunner{config: cfg, clientset: fake.NewClientset(), namespace: "default", taskStatusCh: make(chan *TaskStatus, 3)}
 		if secret != "" {
 			dsn := os.Getenv("SYNCCTL_TEST_DATABASE_URL")
 			if dsn == "" {
@@ -133,6 +135,55 @@ func TestSpecPendingMarkerRequiresRuntimeSecret(t *testing.T) {
 				if err := json.Unmarshal(next.Body.Bytes(), &reply); err != nil || !reply.OK || reply.Cached != (force == "false") || (reply.TaskID != "") != (force == "true") {
 					t.Fatalf("force=%s response %s", force, next.Body)
 				}
+			}
+			// Roll back credentials while the forced attempt is still pending.
+			var previous string
+			if err := runner.dbpool.QueryRow(ctx, "SELECT error FROM source_spec WHERE package='airbyte/source-test'").Scan(&previous); err != nil {
+				t.Fatal(err)
+			}
+			cfg.SyncRuntimeSecret = ""
+			cfg.DatabaseURL = "inline-db"
+			replacement := httptest.NewRecorder()
+			router.ServeHTTP(replacement, httptest.NewRequest("GET", "/spec?package=airbyte/source-test&version=1&force=true&replaceManaged=true", nil))
+			var reply struct {
+				TaskID        string
+				PendingMarker string
+			}
+			if err := json.Unmarshal(replacement.Body.Bytes(), &reply); err != nil || reply.TaskID == "" || reply.PendingMarker != db.SpecPendingMarker(reply.TaskID) {
+				t.Fatalf("unexpected rollback response %s", replacement.Body)
+			}
+			replacementPod, err := runner.clientset.CoreV1().Pods("default").Get(ctx, reply.TaskID, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var inline, managed bool
+			for _, c := range replacementPod.Spec.Containers {
+				if c.Name == "sidecar" {
+					for _, env := range c.Env {
+						if env.Name == "DATABASE_URL" {
+							inline = env.Value == "inline-db" && env.ValueFrom == nil
+						}
+						if env.Name == "SPEC_POD_NAME" {
+							managed = env.ValueFrom.FieldRef.FieldPath == "metadata.name"
+						}
+					}
+				}
+			}
+			if !inline || !managed {
+				t.Fatalf("replacement inline=%v managed=%v", inline, managed)
+			}
+			if err := db.ClearPendingSpec(runner.dbpool, "airbyte/source-test", "1", previous); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.VerifySpecReservation(runner.dbpool, "airbyte/source-test", "1", reply.TaskID); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.FinishPendingSpec(runner.dbpool, "airbyte/source-test", "1", reply.TaskID, `{"ok":true}`, time.Now(), ""); err != nil {
+				t.Fatal(err)
+			}
+			var ok bool
+			if err := runner.dbpool.QueryRow(ctx, "SELECT specs->>'ok'='true' FROM source_spec WHERE package='airbyte/source-test'").Scan(&ok); err != nil || !ok {
+				t.Fatalf("missing replacement result: %v", err)
 			}
 		}
 		if result.Marker != want {
