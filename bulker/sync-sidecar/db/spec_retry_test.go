@@ -92,4 +92,13 @@ func TestClearPendingSpec(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT error FROM source_spec WHERE package='fast'`).Scan(&message); err != nil || message != "connector returned no spec" {
 		t.Fatalf("lost early completion: %q, %v", message, err)
 	}
+	if err := DispatchSpec(pool, "invalid", "1", "pod", func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := FinishPendingSpec(pool, "invalid", "1", "pod", `{"value":"\u0000"}`, time.Now(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT error FROM source_spec WHERE package='invalid' AND specs IS NULL`).Scan(&message); err != nil || message != "connector returned invalid spec data" {
+		t.Fatalf("invalid spec did not become a terminal error: %q, %v", message, err)
+	}
 }

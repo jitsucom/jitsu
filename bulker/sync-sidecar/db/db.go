@@ -2,9 +2,12 @@ package db
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jitsucom/bulker/jitsubase/utils"
 )
@@ -185,12 +188,26 @@ func DispatchSpec(pool *pgxpool.Pool, pkg, version, pod string, create func(cont
 
 // Only the current attempt may complete a controller-owned pending row.
 func FinishPendingSpec(pool *pgxpool.Pool, pkg, version, pod string, specs any, timestamp time.Time, message string) error {
-	return withSpecLock(pool, pkg, version, func(ctx context.Context, tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE source_spec SET specs=$4,timestamp=$5,error=$6
-			WHERE package=$1 AND version=$2 AND specs IS NULL AND error=$3`,
-			pkg, version, SpecPendingMarker(pod), specs, timestamp, boundText(message))
-		return err
-	})
+	write := func(value any, description string) error {
+		return withSpecLock(pool, pkg, version, func(ctx context.Context, tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE source_spec SET specs=$4,timestamp=$5,error=$6
+				WHERE package=$1 AND version=$2 AND specs IS NULL AND error=$3`,
+				pkg, version, SpecPendingMarker(pod), value, timestamp, boundText(description))
+			return err
+		})
+	}
+	if message == "pending" || strings.HasPrefix(message, "pending:syncctl:") {
+		message = "connector error: " + message
+	}
+	err := write(specs, message)
+	// Class 22 is a data exception (e.g. a NUL in JSONB). Retrying the
+	// same connector output cannot fix it. Store a safe terminal error in
+	// a fresh transaction, still conditioned on this attempt's marker.
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && strings.HasPrefix(pgErr.Code, "22") {
+		return write(nil, "connector returned invalid spec data")
+	}
+	return err
 }
 
 // ClearPendingSpec permits a retry without deleting a concurrent refresh or its
