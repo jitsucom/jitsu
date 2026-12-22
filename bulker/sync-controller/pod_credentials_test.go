@@ -1,0 +1,203 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"maps"
+	"testing"
+
+	"github.com/jitsucom/bulker/jitsubase/appbase"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+)
+
+func credentialTestConfig(t *testing.T) *Config {
+	t.Helper()
+	cfg := reverseTestConfig()
+	cfg.SyncRuntimeSecret = "sync-runtime"
+	cfg.DatabaseURL = "marker-db"
+	cfg.ClickhouseHost = "clickhouse"
+	cfg.ClickhousePassword = "marker-ch"
+	cfg.ConsoleToken = "marker-console"
+	cfg.NangoSecretKey = "marker-nango"
+	cfg.GoogleAdsDeveloperToken = "marker-ads"
+	t.Setenv("AWS_ACCESS_KEY_ID", "marker-id")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "marker-key")
+	return cfg
+}
+
+func assertNoInlineCredentials(t *testing.T, obj any) {
+	t.Helper()
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("marker-")) {
+		t.Fatal("credential was serialized into the workload")
+	}
+}
+
+func TestSyncRuntimeSecretScope(t *testing.T) {
+	cfg := credentialTestConfig(t)
+	for _, task := range []string{"spec", "check", "discover", "read"} {
+		for _, pkg := range []string{"airbyte/source-google-ads", "airbyte/source-postgres"} {
+			t.Run(task+"/"+pkg, func(t *testing.T) {
+				pc := PodCtx{TaskType: task, Inline: &InlinePayload{Package: pkg, Version: "1", Options: json.RawMessage(`{"schemaChanges":"fields"}`)}}
+				pod := buildSyncPodTemplate(cfg, pc, "job-config")
+				assertNoInlineCredentials(t, pod)
+				want := map[string]string{
+					"sidecar/DATABASE_URL":        "SYNCCTL_DATABASE_URL",
+					"sidecar/CLICKHOUSE_PASSWORD": "SYNCCTL_CLICKHOUSE_PASSWORD",
+				}
+				if task != "spec" {
+					want["oauth-refresh/NANGO_SECRET_KEY"] = "SYNCCTL_NANGO_SECRET_KEY"
+					if pkg == "airbyte/source-google-ads" {
+						want["oauth-refresh/GOOGLE_ADS_DEVELOPER_TOKEN"] = "SYNCCTL_GOOGLE_ADS_DEVELOPER_TOKEN"
+					}
+				}
+				if task == "read" {
+					want["admission/CONSOLE_TOKEN"] = "SYNCCTL_CONSOLE_TOKEN"
+					want["load-catalog-state/DATABASE_URL"] = "SYNCCTL_DATABASE_URL"
+					want["sidecar/AWS_ACCESS_KEY_ID"] = "AWS_ACCESS_KEY_ID"
+					want["sidecar/AWS_SECRET_ACCESS_KEY"] = "AWS_SECRET_ACCESS_KEY"
+				}
+				got := map[string]string{}
+				for _, c := range allContainers(pod) {
+					if len(c.EnvFrom) != 0 {
+						t.Errorf("%s imports an entire environment", c.Name)
+					}
+					sawCredential := false
+					for _, env := range c.Env {
+						switch env.Name {
+						case "STARTED_BY", "TASK_ID", "OPTIONS_JSON", "NAMESPACE", "TABLE_NAME_PREFIX", "FUNCTIONS_ENV", "FULL_SYNC":
+							if sawCredential {
+								t.Errorf("%s/%s can expand an earlier credential", c.Name, env.Name)
+							}
+						}
+						if env.ValueFrom == nil || env.ValueFrom.SecretKeyRef == nil {
+							continue
+						}
+						sawCredential = true
+						ref := env.ValueFrom.SecretKeyRef
+						if ref.Name != cfg.SyncRuntimeSecret || (ref.Optional != nil && *ref.Optional) || env.Value != "" {
+							t.Errorf("expected a required reference for %s/%s", c.Name, env.Name)
+						}
+						got[c.Name+"/"+env.Name] = ref.Key
+					}
+				}
+				if !maps.Equal(got, want) {
+					t.Errorf("credential scope = %v, want %v", got, want)
+				}
+				for _, v := range pod.Spec.Volumes {
+					if v.Secret != nil && v.Secret.SecretName == cfg.SyncRuntimeSecret {
+						t.Error("runtime Secret mounted as a volume")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSyncRuntimeSecretOverrides(t *testing.T) {
+	cfg := credentialTestConfig(t)
+	cfg.SidecarDatabaseURL = "marker-sidecar-db"
+	cfg.ClickhouseURL = "marker-ch-url"
+	cfg.ClickhousePassword = ""
+	pc := PodCtx{TaskType: "read", Inline: &InlinePayload{Package: "airbyte/source-test", Version: "1"}}
+	pod := buildSyncPodTemplate(cfg, pc, "job-config")
+	assertNoInlineCredentials(t, pod)
+	refs := map[string]string{}
+	for _, c := range allContainers(pod) {
+		for _, e := range c.Env {
+			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil {
+				refs[c.Name+"/"+e.Name] = e.ValueFrom.SecretKeyRef.Key
+			}
+		}
+	}
+	if refs["sidecar/DATABASE_URL"] != "SYNCCTL_SIDECAR_DATABASE_URL" || refs["load-catalog-state/DATABASE_URL"] != "SYNCCTL_SIDECAR_DATABASE_URL" ||
+		refs["sidecar/CLICKHOUSE_URL"] != "SYNCCTL_CLICKHOUSE_URL" || refs["sidecar/CLICKHOUSE_PASSWORD"] != "" {
+		t.Errorf("unexpected references for overrides and empty credentials: %v", refs)
+	}
+
+	cfg.SyncRuntimeSecret = ""
+	legacy := buildSyncPodTemplate(cfg, pc, "job-config")
+	sidecar := container(t, legacy.Spec, "sidecar")
+	for key, value := range map[string]string{"DATABASE_URL": cfg.SidecarDatabaseURL, "CLICKHOUSE_URL": cfg.ClickhouseURL, "AWS_SECRET_ACCESS_KEY": "marker-key"} {
+		if got, ok := envValue(sidecar, key); !ok || got != value {
+			t.Errorf("legacy %s changed", key)
+		}
+	}
+}
+
+func TestSyncRuntimeSecretReconcilesExistingCronJobs(t *testing.T) {
+	cfg := credentialTestConfig(t)
+	cfg.SyncRuntimeSecret = ""
+	client := fake.NewClientset()
+	entry := &SyncEntry{ID: "test", Schedule: "0 * * * *", Timezone: "Etc/UTC", Source: SyncSourceConfig{Package: "airbyte/source-google-ads", Version: "1"}}
+	ctl := &CronJobController{Service: appbase.NewServiceBase("test"), config: cfg, clientset: client, repo: testRepository{data: &SyncsData{Syncs: []*SyncEntry{entry}}}}
+	ctl.reconcile()
+	before := ctl.configHash(entry)
+	cfg.SyncRuntimeSecret = "sync-runtime"
+	ctl.reconcile()
+	job, err := client.BatchV1().CronJobs(cfg.KubernetesNamespace).Get(context.Background(), cronJobName(entry.ID), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoInlineCredentials(t, job)
+	hash := job.Annotations[annotationConfigHash]
+	if hash == before || hash != ctl.configHash(entry) {
+		t.Fatal("existing schedule did not switch to Secret references")
+	}
+	cfg.DatabaseURL = "marker-rotated"
+	if hash != ctl.configHash(entry) {
+		t.Fatal("rotating a referenced value should not change the template")
+	}
+}
+
+func TestSyncRuntimeQuotaTokenRequiredWithEndpoint(t *testing.T) {
+	cfg := credentialTestConfig(t)
+	cfg.ConsoleToken = ""
+	pc := PodCtx{TaskType: "read", Inline: &InlinePayload{Package: "airbyte/source-test", Version: "1"}}
+	for _, url := range []string{"", "http://console"} {
+		cfg.ConsoleURL = url
+		pod := buildSyncPodTemplate(cfg, pc, "job-config")
+		required := false
+		for _, c := range pod.Spec.InitContainers {
+			if c.Name != "admission" {
+				continue
+			}
+			for _, e := range c.Env {
+				if e.Name == "CONSOLE_TOKEN" && e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil {
+					ref := e.ValueFrom.SecretKeyRef
+					required = ref.Name == cfg.SyncRuntimeSecret && ref.Key == "SYNCCTL_CONSOLE_TOKEN" && (ref.Optional == nil || !*ref.Optional)
+				}
+			}
+		}
+		if required != (url != "") {
+			t.Errorf("console URL %q, required token reference = %v", url, required)
+		}
+	}
+}
+
+func TestInlineSyncDatabaseURLRemainsLiteral(t *testing.T) {
+	cfg := credentialTestConfig(t)
+	cfg.SyncRuntimeSecret = ""
+	cfg.DatabaseURL = "postgres://test:$(NAMESPACE)$$@example/db"
+	cfg.SidecarDatabaseURL = ""
+	pc := PodCtx{TaskType: "read", Inline: &InlinePayload{Package: "airbyte/source-test", Version: "1"}}
+	pod := buildSyncPodTemplate(cfg, pc, "job-config")
+	checked := 0
+	for _, c := range allContainers(pod) {
+		if c.Name != "sidecar" && c.Name != "load-catalog-state" {
+			continue
+		}
+		checked++
+		if got, ok := envValue(c, "DATABASE_URL"); !ok || got != "postgres://test:$$(NAMESPACE)$$$$@example/db" {
+			t.Errorf("%s did not escape the literal database URL for Kubernetes", c.Name)
+		}
+	}
+	if checked != 2 {
+		t.Fatalf("checked %d database consumers", checked)
+	}
+}

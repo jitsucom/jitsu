@@ -19,6 +19,10 @@ type Config struct {
 	// in case of different visibility of database side car may require different db hostname
 	SidecarDatabaseURL string `mapstructure:"SIDECAR_DATABASE_URL"`
 
+	// Secret in the pod namespace with the same keys as syncctl's envFrom.
+	// Empty preserves inline credentials for installations without a Secret.
+	SyncRuntimeSecret string `mapstructure:"SYNC_RUNTIME_SECRET"`
+
 	// # Kubernetes
 
 	// KubernetesNamespace namespace of bulker app. Default: `default`
