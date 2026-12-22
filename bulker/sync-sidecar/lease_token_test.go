@@ -75,12 +75,15 @@ func TestLeaseClientSendsTheCurrentProjectedToken(t *testing.T) {
 	}
 }
 
-// The renewer goroutine and the release on SIGTERM can send requests at the same time.
+// The renewer goroutine and the release on SIGTERM can send requests at the same time. Every one must succeed and
+// carry one of the two tokens the file held: never an empty "Bearer" or a torn read.
 func TestLeaseClientTokenReadsAreSafeConcurrently(t *testing.T) {
+	var mu sync.Mutex
+	headers := map[string]int{}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") == "" {
-			t.Error("a request was sent without a token")
-		}
+		mu.Lock()
+		headers[r.Header.Get("Authorization")]++
+		mu.Unlock()
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer server.Close()
@@ -92,16 +95,37 @@ func TestLeaseClientTokenReadsAreSafeConcurrently(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.apiServer = server.URL
+	const requests = 20
+	errs := make(chan error, requests)
 	var wg sync.WaitGroup
-	for i := 0; i < 20; i++ {
+	for i := 0; i < requests; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _, _ = c.do(http.MethodGet, "sync-lease", nil)
+			_, _, err := c.do(http.MethodGet, "sync-lease", nil)
+			errs <- err
 		}()
 		if i%5 == 0 {
 			writeSAFile(t, dir, "token", "token-b")
 		}
 	}
 	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Errorf("a concurrent Lease request failed: %v", err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	total := 0
+	for header, n := range headers {
+		if header != "Bearer token-a" && header != "Bearer token-b" {
+			t.Errorf("%d request(s) sent Authorization %q, want one of the two tokens", n, header)
+		}
+		total += n
+	}
+	if total != requests {
+		t.Errorf("server saw %d requests, want %d", total, requests)
+	}
 }
