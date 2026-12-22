@@ -556,7 +556,7 @@ func (j *JobRunner) CreatePod(pc PodCtx) TaskStatus {
 
 	// During rollback a managed attempt can outlive the credential setting.
 	// Infer ownership here so direct /spec callers also claim retries.
-	if pc.TaskType == "spec" && j.config.SyncRuntimeSecret == "" && j.dbpool != nil {
+	if pc.TaskType == "spec" && !pc.managedSpec(j.config) && j.dbpool != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		err := j.dbpool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM source_spec

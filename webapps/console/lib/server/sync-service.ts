@@ -346,6 +346,11 @@ export class SyncService {
             package: opts.package,
             version: opts.version,
             force: String(!!opts.force),
+            // Preserve ownership if the old pod finishes between our read
+            // and a forced refresh during rollback to inline credentials.
+            ...(opts.force && (retry || cached?.error?.startsWith("pending:syncctl:"))
+              ? { replaceManaged: "true" }
+              : {}),
           },
         });
         if (!checkRes.ok) {

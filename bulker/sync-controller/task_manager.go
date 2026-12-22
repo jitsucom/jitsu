@@ -92,9 +92,10 @@ func (t *TaskManager) resolveSyncEntry(c *gin.Context, syncID string) (*SyncEntr
 // SpecHandler handles GET /spec?package=X&version=Y&workspaceId=W. No body.
 func (t *TaskManager) SpecHandler(c *gin.Context) {
 	pc := PodCtx{
-		TaskType:    "spec",
-		ForceSpec:   c.DefaultQuery("force", "true") != "false", // older direct callers always requested a refresh
-		WorkspaceID: c.Query("workspaceId"),
+		TaskType:           "spec",
+		ForceSpec:          c.DefaultQuery("force", "true") != "false", // older direct callers always requested a refresh
+		ReplaceManagedSpec: c.Query("force") == "true" && c.Query("replaceManaged") == "true",
+		WorkspaceID:        c.Query("workspaceId"),
 		Inline: &InlinePayload{
 			Package: c.Query("package"),
 			Version: c.Query("version"),

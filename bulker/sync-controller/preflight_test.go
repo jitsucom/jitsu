@@ -63,7 +63,7 @@ func TestSpecPendingMarkerAndRollback(t *testing.T) {
 	for _, secret := range []string{"", "sync-runtime"} {
 		cfg := reverseTestConfig()
 		cfg.SyncRuntimeSecret = secret
-		runner := &JobRunner{config: cfg, clientset: fake.NewClientset(), namespace: "default", taskStatusCh: make(chan *TaskStatus, 4)}
+		runner := &JobRunner{config: cfg, clientset: fake.NewClientset(), namespace: "default", taskStatusCh: make(chan *TaskStatus, 5)}
 		if secret != "" {
 			dsn := os.Getenv("SYNCCTL_TEST_DATABASE_URL")
 			if dsn == "" {
@@ -184,6 +184,19 @@ func TestSpecPendingMarkerAndRollback(t *testing.T) {
 			var ok bool
 			if err := runner.dbpool.QueryRow(ctx, "SELECT specs->>'ok'='true' FROM source_spec WHERE package='airbyte/source-test'").Scan(&ok); err != nil || !ok {
 				t.Fatalf("missing replacement result: %v", err)
+			}
+			// The prior result committed after Console observed the marker.
+			forced := httptest.NewRecorder()
+			router.ServeHTTP(forced, httptest.NewRequest("GET", "/spec?package=airbyte/source-test&version=1&force=true&replaceManaged=true", nil))
+			var fresh struct {
+				TaskID        string
+				PendingMarker string
+			}
+			if err := json.Unmarshal(forced.Body.Bytes(), &fresh); err != nil || fresh.TaskID == "" || fresh.PendingMarker != db.SpecPendingMarker(fresh.TaskID) {
+				t.Fatalf("late force response %s", forced.Body)
+			}
+			if err := db.VerifySpecReservation(runner.dbpool, "airbyte/source-test", "1", fresh.TaskID); err != nil {
+				t.Fatal(err)
 			}
 			direct := httptest.NewRecorder()
 			router.ServeHTTP(direct, httptest.NewRequest("GET", "/spec?package=gone&version=1", nil))
