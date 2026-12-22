@@ -11,12 +11,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/jitsucom/bulker/sync-sidecar/db"
-	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
-	ktesting "k8s.io/client-go/testing"
 )
 
 func TestPreflightPodLabels(t *testing.T) {
@@ -83,14 +79,6 @@ func TestSpecPendingMarkerRequiresRuntimeSecret(t *testing.T) {
 				t.Fatal(err)
 			}
 			runner.dbpool = pool
-			runner.clientset.(*fake.Clientset).PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
-				pod := a.(ktesting.CreateAction).GetObject().(*v1.Pod)
-				var marker string
-				if err := pool.QueryRow(ctx, "SELECT error FROM source_spec").Scan(&marker); err != nil || marker != db.SpecPendingMarker(pod.Name) {
-					t.Fatalf("pending marker before pod creation: %q, %v", marker, err)
-				}
-				return false, nil, nil
-			})
 		}
 		manager := &TaskManager{jobRunner: runner}
 		router := gin.New()
@@ -107,6 +95,14 @@ func TestSpecPendingMarkerRequiresRuntimeSecret(t *testing.T) {
 		want := ""
 		if secret != "" {
 			want = "pending:syncctl:" + result.TaskID
+			var marker string
+			if err := runner.dbpool.QueryRow(context.Background(), "SELECT error FROM source_spec").Scan(&marker); err != nil || marker != want {
+				t.Fatalf("pending marker at dispatch: %q, %v", marker, err)
+			}
+			pod, err := runner.clientset.CoreV1().Pods("default").Get(context.Background(), result.TaskID, metav1.GetOptions{})
+			if err != nil || pod.Annotations["specMarker"] != marker {
+				t.Fatalf("spec pod does not carry the dispatched marker: %v", err)
+			}
 		}
 		if result.Marker != want {
 			t.Errorf("marker %q, want %q", result.Marker, want)

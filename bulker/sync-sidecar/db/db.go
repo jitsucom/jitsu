@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jitsucom/bulker/jitsubase/utils"
 )
@@ -151,33 +152,58 @@ func UpsertSpec(dbpool *pgxpool.Pool, packageName, packageVersion, specs any, ti
 // spec sidecar, independent of the connector's exit code or error text.
 const SpecConfigExitCode = 78
 
-// MarkSpecPending runs before the Pod is submitted. The Console must not
-// write another pending row after a fast sidecar has already finished.
-func MarkSpecPending(pool *pgxpool.Pool, pkg, version, pod string) error {
-	return execTimeout(pool, `INSERT INTO source_spec (package,version,specs,timestamp,error)
-		VALUES ($1,$2,NULL,now(),$3) ON CONFLICT (package,version)
-		DO UPDATE SET specs=NULL,timestamp=now(),error=$3`, pkg, version, SpecPendingMarker(pod))
-}
-
-// Only the current attempt may complete a controller-owned pending row.
-func FinishPendingSpec(pool *pgxpool.Pool, pkg, version, pod string, specs any, timestamp time.Time, message string) error {
-	return execTimeout(pool, `UPDATE source_spec SET specs=$4,timestamp=$5,error=$6
-		WHERE package=$1 AND version=$2 AND specs IS NULL AND error=$3`,
-		pkg, version, SpecPendingMarker(pod), specs, timestamp, boundText(message))
-}
-
 func SpecPendingMarker(podName string) string {
 	return "pending:syncctl:" + podName
 }
 
+// Serialize dispatch and completion by package/version, including on a cold
+// cache where there is no row to lock. A fast sidecar must wait for the
+// dispatch transaction to commit before looking for its marker.
+func withSpecLock(pool *pgxpool.Pool, pkg, version string, fn func(context.Context, pgx.Tx) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))`, pkg, version); err != nil {
+			return err
+		}
+		return fn(ctx, tx)
+	})
+}
+
+// Roll back the reservation if Kubernetes rejects the Pod. A failed forced
+// refresh must leave the existing result or in-flight attempt intact.
+func DispatchSpec(pool *pgxpool.Pool, pkg, version, pod string, create func(context.Context) error) error {
+	return withSpecLock(pool, pkg, version, func(ctx context.Context, tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO source_spec (package,version,specs,timestamp,error)
+			VALUES ($1,$2,NULL,now(),$3) ON CONFLICT (package,version)
+			DO UPDATE SET specs=NULL,timestamp=now(),error=$3`, pkg, version, SpecPendingMarker(pod)); err != nil {
+			return err
+		}
+		return create(ctx)
+	})
+}
+
+// Only the current attempt may complete a controller-owned pending row.
+func FinishPendingSpec(pool *pgxpool.Pool, pkg, version, pod string, specs any, timestamp time.Time, message string) error {
+	return withSpecLock(pool, pkg, version, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE source_spec SET specs=$4,timestamp=$5,error=$6
+			WHERE package=$1 AND version=$2 AND specs IS NULL AND error=$3`,
+			pkg, version, SpecPendingMarker(pod), specs, timestamp, boundText(message))
+		return err
+	})
+}
+
 // ClearPendingSpec permits a retry without deleting a concurrent refresh or its
 // result. Older consoles wrote a bare pending marker without an attempt ID.
-func ClearPendingSpec(dbpool *pgxpool.Pool, packageName, packageVersion, marker string) error {
+func ClearPendingSpec(pool *pgxpool.Pool, pkg, version, marker string) error {
 	if marker == "" {
 		marker = "pending"
 	}
-	return execTimeout(dbpool, `DELETE FROM source_spec WHERE package=$1 AND version=$2 AND specs IS NULL
-		AND error=$3`, packageName, packageVersion, marker)
+	return withSpecLock(pool, pkg, version, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM source_spec WHERE package=$1 AND version=$2 AND specs IS NULL
+			AND error=$3`, pkg, version, marker)
+		return err
+	})
 }
 
 func InsertSpecError(dbpool *pgxpool.Pool, packageName, packageVersion string, timestamp time.Time, error string) error {

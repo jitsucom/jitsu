@@ -559,27 +559,28 @@ func (j *JobRunner) CreatePod(pc PodCtx) TaskStatus {
 		ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: j.namespace, Labels: tpl.ObjectMeta.Labels, Annotations: tpl.ObjectMeta.Annotations},
 		Spec:       tpl.Spec,
 	}
-	managedSpec := pc.TaskType == "spec" && j.config.SyncRuntimeSecret != ""
-	if managedSpec {
+	if pc.TaskType == "spec" && j.config.SyncRuntimeSecret != "" {
 		pod.Annotations["specMarker"] = db.SpecPendingMarker(podName)
-		if err := db.MarkSpecPending(j.dbpool, pkg, ver, podName); err != nil {
-			j.Errorf("Cannot mark spec pending for %s: %v", podName, err)
+		err := db.DispatchSpec(j.dbpool, pkg, ver, podName, func(ctx context.Context) error {
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			_, err := j.clientset.CoreV1().Pods(j.namespace).Create(ctx, pod, metav1.CreateOptions{})
+			return err
+		})
+		if err != nil {
+			j.Errorf("Cannot dispatch spec for %s: %v", podName, err)
 			ts.Status, ts.Error = StatusCreateFailed, "could not schedule connector spec"
 			return ts
 		}
+		ts.Status = StatusCreated
+		j.sendStatus(&ts)
+		return ts
 	}
 	created, err := j.clientset.CoreV1().Pods(j.namespace).Create(context.Background(), pod, metav1.CreateOptions{})
 	if err != nil {
 		if strings.Contains(err.Error(), "already exists") {
 			j.Infof("Pod already exists. Looks like other instance already created task: %s", podName)
 			ts.Status = StatusAlreadyCreated
-			return ts
-		}
-		if managedSpec {
-			if clearErr := db.ClearPendingSpec(j.dbpool, pkg, ver, db.SpecPendingMarker(podName)); clearErr != nil {
-				j.Errorf("Cannot clear pending spec for %s: %v", podName, clearErr)
-			}
-			ts.Status, ts.Error = StatusCreateFailed, err.Error()
 			return ts
 		}
 		ts.Status = StatusCreateFailed

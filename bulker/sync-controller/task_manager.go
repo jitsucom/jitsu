@@ -307,8 +307,12 @@ func (t *TaskManager) listenTaskStatus() {
 				// Use the Pod's mode even if syncctl was restarted with different
 				// settings. A successful spec has already replaced its marker.
 				managed := st.SpecMarker == db.SpecPendingMarker(st.PodName)
-				if st.Status == StatusSpecConfigError || (managed && (st.Status == StatusSuccess || st.Status == StatusTimeExceeded)) {
+				if st.Status == StatusSpecConfigError || (managed && st.Status == StatusTimeExceeded) {
 					err = db.ClearPendingSpec(t.dbpool, st.Package, st.PackageVersion, st.SpecMarker)
+				} else if managed && st.Status == StatusSuccess {
+					// A connector that exits cleanly without a SPEC must not
+					// cause every Console poll to launch a fresh pod.
+					err = db.FinishPendingSpec(t.dbpool, st.Package, st.PackageVersion, st.PodName, nil, st.StartedAtTime(), "connector returned no spec")
 				} else if failureCacheable(st) {
 					if managed {
 						err = db.FinishPendingSpec(t.dbpool, st.Package, st.PackageVersion, st.PodName, nil, st.StartedAtTime(), st.Error)

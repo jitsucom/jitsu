@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -44,8 +45,16 @@ func TestClearPendingSpec(t *testing.T) {
 	if total != 5 || pending != 0 {
 		t.Fatalf("rows left=%d, targeted pending=%d", total, pending)
 	}
+	rejected := errors.New("pod rejected")
+	if err := DispatchSpec(pool, "success", "1", "rejected", func(context.Context) error { return rejected }); !errors.Is(err, rejected) {
+		t.Fatalf("dispatch error: %v", err)
+	}
+	var valid bool
+	if err := pool.QueryRow(ctx, `SELECT specs IS NOT NULL FROM source_spec WHERE package='success'`).Scan(&valid); err != nil || !valid {
+		t.Fatalf("failed dispatch lost previous spec: %v", err)
+	}
 	for _, pod := range []string{"old", "new"} {
-		if err := MarkSpecPending(pool, "success", "1", pod); err != nil {
+		if err := DispatchSpec(pool, "success", "1", pod, func(context.Context) error { return nil }); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -54,8 +63,33 @@ func TestClearPendingSpec(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := FinishPendingSpec(pool, "success", "1", "new", nil, time.Now(), "connector returned no spec"); err != nil {
+		t.Fatal(err)
+	}
 	var winner string
 	if err := pool.QueryRow(ctx, `SELECT specs->>'pod' FROM source_spec WHERE package='success'`).Scan(&winner); err != nil || winner != "new" {
 		t.Fatalf("overlapping refresh: %s, %v", winner, err)
+	}
+	// A fast completion starts before the dispatch callback has returned.
+	complete := make(chan error, 1)
+	if err := DispatchSpec(pool, "fast", "1", "pod", func(context.Context) error {
+		go func() {
+			complete <- FinishPendingSpec(pool, "fast", "1", "pod", nil, time.Now(), "connector returned no spec")
+		}()
+		select {
+		case err := <-complete:
+			t.Fatalf("completion passed dispatch lock: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-complete; err != nil {
+		t.Fatal(err)
+	}
+	var message string
+	if err := pool.QueryRow(ctx, `SELECT error FROM source_spec WHERE package='fast'`).Scan(&message); err != nil || message != "connector returned no spec" {
+		t.Fatalf("lost early completion: %q, %v", message, err)
 	}
 }
