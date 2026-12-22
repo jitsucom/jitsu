@@ -22,10 +22,17 @@ describe("expiryEdit for ordinary keys: unchanged from before", () => {
 describe("expiryEdit for CLI keys", () => {
   const limit = dayjs("2027-02-20T10:15:00Z");
 
-  it("sends a key at its limit back unchanged on a rename, picker used or not", () => {
-    for (const touched of [false, true]) {
-      expect(expiryEdit(dayjs(limit), touched, { limit })).toEqual({ expiresAt: limit.toDate() });
-    }
+  it("leaves the stored expiry alone on a rename when it lies past the limit, instead of clamping it", () => {
+    // A key at its limit: the stored day ends after the exact limit.
+    expect(expiryEdit(dayjs(limit), false, { limit })).toEqual({});
+    // An older key still active although past its 90 days: clamping would end it on a rename.
+    const pastLimit = dayjs().subtract(10, "day");
+    const stillActive = dayjs().add(20, "day");
+    expect(expiryEdit(stillActive, false, { limit: pastLimit })).toEqual({});
+  });
+
+  it("sends the limit for a day the user picked past it", () => {
+    expect(expiryEdit(dayjs(limit).hour(3), true, { limit })).toEqual({ expiresAt: limit.toDate() });
   });
 
   it("sends the end of a same-day pick within the limit, also for a key that expired at midnight", () => {

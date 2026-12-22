@@ -20,7 +20,9 @@ const api: Api = {
       assertCanCreateKey(user);
       const newKey = randomId({ digits: 32, strongRandom: true });
       const id = `jitsu-cli-${randomId(22)}`;
-      const expiresAt = cliKeyExpiryLimit(new Date());
+      // createdAt is stored from the same instant, so the limit computed later from the row matches this expiry.
+      const createdAt = new Date();
+      const expiresAt = cliKeyExpiryLimit(createdAt);
       await db.prisma().userApiToken.create({
         data: {
           id,
@@ -29,6 +31,7 @@ const api: Api = {
           hash: createHash(newKey),
           type: CLI_KEY_TYPE,
           name: "jitsu-cli",
+          createdAt,
           expiresAt,
         },
       });

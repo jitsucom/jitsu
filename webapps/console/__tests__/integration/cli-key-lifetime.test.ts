@@ -188,3 +188,18 @@ describe("editing an older CLI key stored without a type", () => {
     expect(await expiryOf(id)).toBeNull();
   });
 });
+
+describe("the stored creation time and the expiry limit agree", () => {
+  it("stores createdAt from the instant the expiry was computed, so the same expiry can be sent back", async () => {
+    await signedIn();
+    const issued = await call(cliKeyRoute, "GET");
+    const posted = await call(keysRoute, "POST", { type: "cli" });
+    for (const res of [issued, posted]) {
+      expect(res.statusCode).toBe(200);
+      const row = await deps().prisma.userApiToken.findUniqueOrThrow({ where: { id: res.body.id } });
+      expect(row.expiresAt!.getTime() - row.createdAt.getTime()).toBe(MAX);
+      const back = await call(keysRoute, "PATCH", { expiresAt: row.expiresAt!.toISOString() }, { id: row.id });
+      expect(back.statusCode).toBe(200);
+    }
+  });
+});

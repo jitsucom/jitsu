@@ -76,6 +76,8 @@ const api: Api = {
           hash: createHash(plaintext),
           type: body.type ?? "api",
           name: body.name ?? null,
+          // The same instant the expiry limit was computed from, so the stored row and the limit agree.
+          createdAt: now,
           expiresAt,
           workspaceId: workspaceId ?? null,
           role: body.role ?? null,
