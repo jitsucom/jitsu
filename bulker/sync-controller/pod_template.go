@@ -328,7 +328,7 @@ func (c *Config) sourceImageAllowed(pkg string) bool {
 // Unconfigured optional credentials stay empty. Never fall back to plaintext.
 func (c *Config) syncCredential(name, key, value string) v1.EnvVar {
 	// A missing token after an envFrom refresh would silently disable quota checks.
-	required := name == "DATABASE_URL" || (name == "CONSOLE_TOKEN" && c.ConsoleURL != "")
+	required := name == "DATABASE_URL" || name == "CONSOLE_TOKEN"
 	if c.SyncRuntimeSecret == "" || (value == "" && !required) {
 		// Kubelet expands literals against previous env entries, including user options.
 		return v1.EnvVar{Name: name, Value: k8sEscape(value)}
@@ -457,8 +457,10 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 			v1.EnvVar{Name: "JITTER_MAX_SECONDS", Value: strconv.Itoa(jitterMax)},
 			taskIDEnv,
 			v1.EnvVar{Name: "STARTED_BY", Value: startedBy},
-			c.syncCredential("CONSOLE_TOKEN", "SYNCCTL_CONSOLE_TOKEN", c.ConsoleToken),
 		)
+		if strings.TrimRight(c.ConsoleURL, "/") != "" {
+			admissionEnv = append(admissionEnv, c.syncCredential("CONSOLE_TOKEN", "SYNCCTL_CONSOLE_TOKEN", c.ConsoleToken))
+		}
 		initContainers = append(initContainers, v1.Container{
 			Name:            "admission",
 			Image:           c.SidecarImage,

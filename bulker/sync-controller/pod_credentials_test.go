@@ -21,6 +21,7 @@ func credentialTestConfig(t *testing.T) *Config {
 	cfg.DatabaseURL = "marker-db"
 	cfg.ClickhouseHost = "clickhouse"
 	cfg.ClickhousePassword = "marker-ch"
+	cfg.ConsoleURL = "http://console"
 	cfg.ConsoleToken = "marker-console"
 	cfg.NangoAPIHost = "https://nango.test"
 	cfg.NangoSecretKey = "marker-nango"
@@ -210,10 +211,12 @@ func TestSyncRuntimeSecretReconcilesExistingCronJobs(t *testing.T) {
 
 func TestSyncRuntimeQuotaTokenRequiredWithEndpoint(t *testing.T) {
 	cfg := credentialTestConfig(t)
-	cfg.ConsoleToken = ""
 	pc := PodCtx{TaskType: "read", Inline: &InlinePayload{Package: "airbyte/source-test", Version: "1"}}
 	for _, url := range []string{"", "http://console"} {
 		cfg.ConsoleURL = url
+		if url != "" {
+			cfg.ConsoleToken = ""
+		}
 		pod := buildSyncPodTemplate(cfg, pc, "job-config")
 		required := false
 		for _, c := range pod.Spec.InitContainers {
