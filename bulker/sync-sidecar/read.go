@@ -261,7 +261,7 @@ func (s *ReadSideCar) Run() {
 	s.updateRunningStatus()
 	var stdOutErrWaitGroup sync.WaitGroup
 
-	s.errPipe, _ = os.Open(s.stdErrPipeFile)
+	s.errPipe = s.openPipe(s.stdErrPipeFile)
 	defer s.errPipe.Close()
 	stdOutErrWaitGroup.Add(1)
 	// read from stderr
@@ -286,7 +286,7 @@ func (s *ReadSideCar) Run() {
 	}()
 
 	s.processedStreams = map[string]*ActiveStream{}
-	s.outPipe, _ = os.Open(s.stdOutPipeFile)
+	s.outPipe = s.openPipe(s.stdOutPipeFile)
 	defer s.outPipe.Close()
 	if s.cancelled.Load() {
 		return
@@ -955,8 +955,8 @@ func (s *ReadSideCar) sendGoodStatus(status string, description, errMsg string, 
 	})
 }
 
-// configsPath returns the directory that holds catalog.json, state.json
-// and destinationConfig.json for the current run.
+// configsPath returns the directory that holds catalog.json and state.json
+// for the current run (and destinationConfig.json when DESTINATION_CONFIG_PATH is unset).
 //
 //   - Default ("/config")   : Secret mount used by the legacy reactive flow.
 //   - CONFIGS_PATH overrides : CronJob-driven runs set it to "/shared",
@@ -975,7 +975,7 @@ func (s *ReadSideCar) loadState() (string, bool) {
 	if _, err := os.Stat(statePath); os.IsNotExist(err) {
 		return "", false
 	}
-	state, err := os.ReadFile(statePath)
+	state, err := readConnectorFile(statePath)
 	if err != nil {
 		return "", false
 	}
@@ -995,7 +995,7 @@ func (s *ReadSideCar) loadCatalog() error {
 	if _, err := os.Stat(catalogPath); os.IsNotExist(err) {
 		return fmt.Errorf("catalog file %s doesn't exist", catalogPath)
 	}
-	catalogFile, err := os.ReadFile(catalogPath)
+	catalogFile, err := readConnectorFile(catalogPath)
 	if err != nil {
 		return fmt.Errorf("error opening catalog file: %v", err)
 	}
@@ -1013,12 +1013,22 @@ func (s *ReadSideCar) loadCatalog() error {
 	return nil
 }
 
+// destinationConfigPath returns where the sidecar reads the destination config. Sync Pods set DESTINATION_CONFIG_PATH
+// to the snapshot oauth-refresh writes into a volume the source container never mounts. Without it (a template from
+// before that variable), oauth-refresh writes the file next to catalog.json and state.json, and it is read there.
+func destinationConfigPath() string {
+	if p := os.Getenv("DESTINATION_CONFIG_PATH"); p != "" {
+		return p
+	}
+	return configsPath() + "/destinationConfig.json"
+}
+
 func (s *ReadSideCar) loadDestinationConfig() error {
-	destinationConfigPath := configsPath() + "/destinationConfig.json"
+	destinationConfigPath := destinationConfigPath()
 	if _, err := os.Stat(destinationConfigPath); os.IsNotExist(err) {
 		return fmt.Errorf("destination config file %s doesn't exist", destinationConfigPath)
 	}
-	destinationConfigFile, err := os.ReadFile(destinationConfigPath)
+	destinationConfigFile, err := readConnectorFile(destinationConfigPath)
 	if err != nil {
 		return fmt.Errorf("error opening destination config file: %v", err)
 	}
@@ -1205,12 +1215,18 @@ func (s *ActiveStream) RegisterError(err error) {
 // stops on first non-zero exit), so this code only runs on the post-success
 // path.
 func (s *ReadSideCar) relayInitContainerLogs() {
-	s.relayDiscoverStderr("/shared/discover.stderr")
-	s.relayDiscoverJsonl("/shared/discover.jsonl")
+	s.relayInitContainerLogsIn("/shared")
+}
+
+// relayInitContainerLogsIn relays the init artifacts in dir. Every file there may have been written or replaced by the
+// connector (discover runs its code), so each is opened with openConnectorFile.
+func (s *ReadSideCar) relayInitContainerLogsIn(dir string) {
+	s.relayDiscoverStderr(dir + "/discover.stderr")
+	s.relayDiscoverJsonl(dir + "/discover.jsonl")
 
 	// Convention: any other init can drop `/shared/init-<name>.log` and it
 	// gets relayed under logger=<name>.
-	matches, _ := filepath.Glob("/shared/init-*.log")
+	matches, _ := filepath.Glob(dir + "/init-*.log")
 	for _, p := range matches {
 		base := filepath.Base(p)
 		name := strings.TrimSuffix(strings.TrimPrefix(base, "init-"), ".log")
@@ -1221,11 +1237,25 @@ func (s *ReadSideCar) relayInitContainerLogs() {
 	}
 }
 
+// openRelayFile opens an init artifact for relaying. A missing file is normal; any other refusal (a symlink, a FIFO)
+// is logged as a warning by path only, and nothing is relayed. It does not mark the task as failed: skipping a log
+// changes nothing about the sync itself.
+func (s *ReadSideCar) openRelayFile(path string) (*os.File, bool) {
+	f, err := openConnectorFile(path, connectorRegularFile)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			s._log("jitsu", "WARN", fmt.Sprintf("not relaying %v", err))
+		}
+		return nil, false
+	}
+	return f, true
+}
+
 // relayPlainLines emits each non-empty line from `path` as a task_log entry
 // under (logger, level). Used for generic init-<name>.log artifacts.
 func (s *ReadSideCar) relayPlainLines(path, logger, level string) {
-	f, err := os.Open(path)
-	if err != nil {
+	f, ok := s.openRelayFile(path)
+	if !ok {
 		return
 	}
 	defer f.Close()
@@ -1244,8 +1274,8 @@ func (s *ReadSideCar) relayPlainLines(path, logger, level string) {
 // Airbyte connectors generally write only errors/unparseable output here, so
 // level STDERR matches the spec_catalog convention for stderr stream content.
 func (s *ReadSideCar) relayDiscoverStderr(path string) {
-	f, err := os.Open(path)
-	if err != nil {
+	f, ok := s.openRelayFile(path)
+	if !ok {
 		return
 	}
 	defer f.Close()
@@ -1267,8 +1297,8 @@ func (s *ReadSideCar) relayDiscoverStderr(path string) {
 // is skipped (load-catalog-state persisted it; payload is too large for a
 // single task_log row).
 func (s *ReadSideCar) relayDiscoverJsonl(path string) {
-	f, err := os.Open(path)
-	if err != nil {
+	f, ok := s.openRelayFile(path)
+	if !ok {
 		return
 	}
 	defer f.Close()

@@ -4,8 +4,7 @@ import { db } from "../../../lib/server/db";
 import { hint, randomId } from "juava";
 import { createHash } from "juava";
 import { assertCanCreateKey } from "../../../lib/server/key-creation";
-
-const CLI_KEY_EXPIRATION_DAYS = 90;
+import { cliKeyExpiryLimit, CLI_KEY_TYPE } from "../../../lib/shared/cli-key-lifetime";
 
 const api: Api = {
   url: inferUrl(__filename),
@@ -21,16 +20,18 @@ const api: Api = {
       assertCanCreateKey(user);
       const newKey = randomId({ digits: 32, strongRandom: true });
       const id = `jitsu-cli-${randomId(22)}`;
-      const expiresAt = new Date();
-      expiresAt.setDate(expiresAt.getDate() + CLI_KEY_EXPIRATION_DAYS);
+      // createdAt is stored from the same instant, so the limit computed later from the row matches this expiry.
+      const createdAt = new Date();
+      const expiresAt = cliKeyExpiryLimit(createdAt);
       await db.prisma().userApiToken.create({
         data: {
           id,
           userId: user.internalId,
           hint: hint(newKey),
           hash: createHash(newKey),
-          type: "cli",
+          type: CLI_KEY_TYPE,
           name: "jitsu-cli",
+          createdAt,
           expiresAt,
         },
       });

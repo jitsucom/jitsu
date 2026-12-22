@@ -73,6 +73,24 @@ space. See [Reverse ETL setup and schema cutover](REVERSE_ETL.md) **before deplo
 over an installation with existing Reverse ETL state. The runner image must be
 built separately; the chart does not deploy a sidecar or object store.
 
+### Sync sidecar image
+
+The chart builds `syncctl` from your checkout, but sync jobs run the published sidecar image, `jitsucom/sidecar:latest`
+by default. The sidecar must come from the same release as `syncctl`: with an older sidecar, read jobs fail at their
+`destination-guard` step, before the connector starts, with a message naming the image. Set a matching image in
+`values-custom.yaml`:
+
+```yaml
+env:
+  syncctl:
+    SYNCCTL_SIDECAR_IMAGE: jitsucom/sidecar:beta   # a published tag built from the same code as your checkout
+```
+
+Use `SYNCCTL_SIDECAR_IMAGE`: syncctl prefers it over `SIDECAR_IMAGE`, and the `env.syncctl` value replaces one set
+in `env.common`. Sidecar containers always pull their image, so an image loaded only into Minikube is not used. To
+run a sidecar built from your checkout, push it to a registry the cluster can pull from and set
+`SYNCCTL_SIDECAR_IMAGE` to it.
+
 ### Secrets
 
 Secrets are generated automatically during `./dev-deploy.sh deploy`: an

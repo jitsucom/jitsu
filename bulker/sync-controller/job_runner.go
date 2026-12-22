@@ -530,8 +530,8 @@ func (j *JobRunner) CreatePod(pc PodCtx) TaskStatus {
 	return ts
 }
 
-// buildPodSecret produces the v1.Secret containing serviceConfig.json (and
-// destinationConfig.json when set). File names match what oauth-refresh and
+// buildPodSecret produces the v1.Secret containing serviceConfig.json (and,
+// for read Pods only, destinationConfig.json). File names match what oauth-refresh and
 // load-catalog-state expect under /config/.
 func (j *JobRunner) buildPodSecret(name string, pc PodCtx) (*v1.Secret, error) {
 	sourceJSON, err := pc.SourceWrapperJSON()
@@ -541,8 +541,10 @@ func (j *JobRunner) buildPodSecret(name string, pc PodCtx) (*v1.Secret, error) {
 	data := map[string][]byte{
 		"serviceConfig.json": sourceJSON,
 	}
-	if dest := pc.DestinationConfigJSON(); len(dest) > 0 {
-		data["destinationConfig.json"] = dest
+	// Only a read delivers to the destination. A check or discover bound to a saved sync must not carry its
+	// destination config: nothing in that Pod needs it, and its connector shares /shared with oauth-refresh.
+	if dest := pc.DestinationConfigJSON(); len(dest) > 0 && pc.needsDestinationConfig() {
+		data[destinationConfigFile] = dest
 	}
 	labels := map[string]string{
 		k8sCreatorLabel: k8sCreatorLabelValue,
