@@ -697,7 +697,7 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 			RestartPolicy:                 v1.RestartPolicyNever,
 			ShareProcessNamespace:         ptr.To(false),
 			TerminationGracePeriodSeconds: ptr.To(int64(c.ContainerGraceShutdownSeconds)),
-			ServiceAccountName:            c.PodsServiceAccount,
+			ServiceAccountName:            c.syncPodServiceAccount(&pc),
 			AutomountServiceAccountToken:  ptr.To(false),
 			NodeSelector:                  parseNodeSelector(c.KubernetesNodeSelector),
 			InitContainers:                initContainers,
