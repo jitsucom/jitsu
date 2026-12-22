@@ -147,15 +147,37 @@ func UpsertSpec(dbpool *pgxpool.Pool, packageName, packageVersion, specs any, ti
 	return execTimeout(dbpool, upsertSpecSQL, packageName, packageVersion, specs, timestamp, boundText(error))
 }
 
+// SpecConfigExitCode (EX_CONFIG) signals a database failure in the trusted
+// spec sidecar, independent of the connector's exit code or error text.
+const SpecConfigExitCode = 78
+
+// MarkSpecPending runs before the Pod is submitted. The Console must not
+// write another pending row after a fast sidecar has already finished.
+func MarkSpecPending(pool *pgxpool.Pool, pkg, version, pod string) error {
+	return execTimeout(pool, `INSERT INTO source_spec (package,version,specs,timestamp,error)
+		VALUES ($1,$2,NULL,now(),$3) ON CONFLICT (package,version)
+		DO UPDATE SET specs=NULL,timestamp=now(),error=$3`, pkg, version, SpecPendingMarker(pod))
+}
+
+// Only the current attempt may complete a controller-owned pending row.
+func FinishPendingSpec(pool *pgxpool.Pool, pkg, version, pod string, specs any, timestamp time.Time, message string) error {
+	return execTimeout(pool, `UPDATE source_spec SET specs=$4,timestamp=$5,error=$6
+		WHERE package=$1 AND version=$2 AND specs IS NULL AND error=$3`,
+		pkg, version, SpecPendingMarker(pod), specs, timestamp, boundText(message))
+}
+
 func SpecPendingMarker(podName string) string {
 	return "pending:syncctl:" + podName
 }
 
 // ClearPendingSpec permits a retry without deleting a concurrent refresh or its
 // result. Older consoles wrote a bare pending marker without an attempt ID.
-func ClearPendingSpec(dbpool *pgxpool.Pool, packageName, packageVersion, podName string) error {
+func ClearPendingSpec(dbpool *pgxpool.Pool, packageName, packageVersion, marker string) error {
+	if marker == "" {
+		marker = "pending"
+	}
 	return execTimeout(dbpool, `DELETE FROM source_spec WHERE package=$1 AND version=$2 AND specs IS NULL
-		AND error IN ('pending', $3)`, packageName, packageVersion, SpecPendingMarker(podName))
+		AND error=$3`, packageName, packageVersion, marker)
 }
 
 func InsertSpecError(dbpool *pgxpool.Pool, packageName, packageVersion string, timestamp time.Time, error string) error {

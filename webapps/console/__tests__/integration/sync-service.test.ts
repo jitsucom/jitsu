@@ -155,31 +155,40 @@ describe("SyncService", () => {
     expect(res.tasks[syncB.id].task_id).toBe("b-1");
   });
 
-  it("tracks spec refreshes by pod and keeps polling both new and legacy pending markers", async () => {
+  it("does not recreate a cleared spec marker after the controller responds", async () => {
     const { user, workspace } = await seedWorkspace();
     const service = svc();
     const pkg = { ...PKG, version: "1.2.3" };
     let calls = 0;
     server.use(
-      http.get("http://syncctl.test.local/spec", () =>
-        HttpResponse.json({ ok: true, pendingMarker: `pending:syncctl:pod-${++calls}` })
-      )
+      http.get("http://syncctl.test.local/spec", async () => {
+        const pendingMarker = `pending:syncctl:pod-${++calls}`;
+        // A configuration failure cleared the first attempt before the RPC returned.
+        if (calls === 2) {
+          await deps().pgPool.query(
+            "insert into newjitsu.source_spec (package, version, timestamp, error) values ($1, $2, now(), $3)",
+            [pkg.package, pkg.version, pendingMarker]
+          );
+        }
+        return HttpResponse.json({ ok: true, pendingMarker });
+      })
     );
-    for (const force of [false, true]) {
-      expect((await service.getConnectorSpec(user, workspace.id, { ...pkg, force })).pending).toBe(true);
-      const result = await deps().pgPool.query(
-        "select error from newjitsu.source_spec where package = $1 and version = $2",
-        [pkg.package, pkg.version]
-      );
-      expect(result.rows[0].error).toBe(`pending:syncctl:pod-${calls}`);
+    for (let i = 0; i < 3; i++) {
       expect((await service.getConnectorSpec(user, workspace.id, pkg)).pending).toBe(true);
     }
+    expect(calls).toBe(2);
+    await deps().pgPool.query(
+      "update newjitsu.source_spec set timestamp = now() - interval '2 hours' where package = $1 and version = $2",
+      [pkg.package, pkg.version]
+    );
+    expect((await service.getConnectorSpec(user, workspace.id, pkg)).pending).toBe(true);
+    expect(calls).toBe(3);
     await deps().pgPool.query("update newjitsu.source_spec set error = 'pending' where package = $1 and version = $2", [
       pkg.package,
       pkg.version,
     ]);
     expect((await service.getConnectorSpec(user, workspace.id, pkg)).pending).toBe(true);
-    expect(calls).toBe(2);
+    expect(calls).toBe(3);
   });
 
   it("dispatches preflight with the authorized workspace ID even for slug routes and conflicting config", async () => {

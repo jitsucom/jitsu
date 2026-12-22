@@ -316,8 +316,11 @@ export class SyncService {
     assertConnectorImageAllowed(opts);
     const { url, authHeaders } = this.syncctl();
     try {
+      // Allow another attempt if syncctl stopped between reserving the row
+      // and creating the pod, or never received its terminal status.
       const res = await this.pgPool.query(
-        `select specs, error from newjitsu.source_spec where package = $1 and version = $2`,
+        `select specs, error from newjitsu.source_spec where package = $1 and version = $2
+           and not (specs is null and coalesce(error, '') like 'pending:syncctl:%' and timestamp < now() - interval '1 hour')`,
         [opts.package, opts.version]
       );
       let error;
@@ -342,14 +345,16 @@ export class SyncService {
         if (!checkRes.ok) {
           return { ok: false, error: boundText(checkRes.error) ?? "unknown error" };
         }
-        // A timed-out spec pod must only clear its own pending entry. A forced
-        // refresh can already be running for the same package and version.
-        const pending = checkRes.pendingMarker ?? "pending";
+        // A controller advertising a marker already recorded it before
+        // dispatch. A fast pod may even have finished before this response.
+        if (checkRes.pendingMarker) {
+          return { ok: false, pending: true };
+        }
         await this.pgPool.query(
           `insert into newjitsu.source_spec as s (package, version, specs, timestamp, error)
              values ($1, $2, null, $3, $4)
              ON CONFLICT ON CONSTRAINT source_spec_pkey DO UPDATE SET specs = null, timestamp = $3, error = $4`,
-          [opts.package, opts.version, new Date(), pending]
+          [opts.package, opts.version, new Date(), "pending"]
         );
         return { ok: false, pending: true };
       }

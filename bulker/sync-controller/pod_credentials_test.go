@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/jitsucom/bulker/jitsubase/appbase"
+	"github.com/jitsucom/bulker/sync-sidecar/db"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -276,55 +277,39 @@ func TestSpecSidecarConfigTimeoutCanRetry(t *testing.T) {
 	}
 }
 
-func TestSpecSidecarEmptyDatabaseCanRetry(t *testing.T) {
+func TestSpecSidecarDatabaseFailureCanRetry(t *testing.T) {
 	cfg := credentialTestConfig(t)
-	command := func(task string) []string {
+	managed := func(task string) bool {
 		pc := PodCtx{TaskType: task, Inline: &InlinePayload{Package: "airbyte/source-test", Version: "1"}}
 		for _, c := range buildSyncPodTemplate(cfg, pc, "job-config").Spec.Containers {
-			if c.Name == "sidecar" {
-				return c.Command
+			for _, env := range c.Env {
+				if env.Name == "SPEC_POD_NAME" {
+					if c.Name != "sidecar" || env.ValueFrom.FieldRef.FieldPath != "metadata.name" {
+						t.Fatal("spec attempt must come from the sidecar pod name")
+					}
+					return true
+				}
 			}
 		}
-		t.Fatal("missing sidecar")
-		return nil
+		return false
 	}
-	args := command("spec")
-	if len(args) < 5 || args[len(args)-1] != "/app/sidecar" {
-		t.Fatalf("expected guarded spec command, got %q", args)
-	}
-	args[len(args)-1] = "/bin/echo"
-	for _, url := range []string{"", "marker-db"} {
-		cmd := exec.Command(args[0], args[1:]...)
-		cmd.Env = []string{"DATABASE_URL=" + url}
-		out, err := cmd.CombinedOutput()
-		if url != "" {
-			if err != nil || string(out) != "\n" {
-				t.Fatalf("valid URL did not reach the sidecar: %v %q", err, out)
-			}
-			continue
-		}
-		exit, ok := err.(*exec.ExitError)
-		if !ok || !bytes.Contains(out, []byte("DATABASE_URL must be nonempty")) {
-			t.Fatalf("empty URL did not stop the sidecar: %v %q", err, out)
-		}
-		status := v1.PodStatus{Phase: v1.PodRunning, ContainerStatuses: []v1.ContainerStatus{
-			{Name: "source", State: v1.ContainerState{Running: &v1.ContainerStateRunning{}}},
-			{Name: "sidecar", State: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{ExitCode: int32(exit.ExitCode())}}},
-		}}
-		if !specDatabaseConfigFailed("spec", status) || specDatabaseConfigFailed("read", status) {
-			t.Fatal("only spec failures can clear a pending spec")
-		}
-		status.ContainerStatuses[1].Name = "source"
-		if specDatabaseConfigFailed("spec", status) {
-			t.Fatal("a connector exit cannot signal a sidecar configuration error")
-		}
-	}
-	if len(command("read")) != 0 {
-		t.Fatal("unexpected spec guard on read")
+	if !managed("spec") || managed("read") {
+		t.Fatal("only spec uses managed attempts")
 	}
 	cfg.SyncRuntimeSecret = ""
-	if len(command("spec")) != 0 {
-		t.Fatal("unexpected spec guard in inline mode")
+	if managed("spec") {
+		t.Fatal("unexpected managed attempt in inline mode")
+	}
+	status := v1.PodStatus{Phase: v1.PodRunning, ContainerStatuses: []v1.ContainerStatus{
+		{Name: "source", State: v1.ContainerState{Running: &v1.ContainerStateRunning{}}},
+		{Name: "sidecar", State: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{ExitCode: db.SpecConfigExitCode}}},
+	}}
+	if !specDatabaseConfigFailed("spec", status) || specDatabaseConfigFailed("read", status) {
+		t.Fatal("only spec failures can clear a pending spec")
+	}
+	status.ContainerStatuses[0].State, status.ContainerStatuses[1].State = status.ContainerStatuses[1].State, status.ContainerStatuses[0].State
+	if specDatabaseConfigFailed("spec", status) {
+		t.Fatal("a connector exit cannot signal a sidecar configuration error")
 	}
 }
 

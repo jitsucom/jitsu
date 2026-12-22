@@ -19,6 +19,7 @@ import (
 	"github.com/jitsucom/bulker/jitsubase/types"
 	"github.com/jitsucom/bulker/jitsubase/utils"
 	"github.com/jitsucom/bulker/jitsubase/uuid"
+	"github.com/jitsucom/bulker/sync-sidecar/db"
 	"github.com/mitchellh/mapstructure"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -141,7 +142,7 @@ func (j *JobRunner) watchPodStatuses() {
 				// for the whole Pod to fail before handling the sidecar exit.
 				if specDatabaseConfigFailed(taskStatus.TaskType, status) {
 					taskStatus.Status = StatusSpecConfigError
-					taskStatus.Error = "spec sidecar requires a nonempty DATABASE_URL"
+					taskStatus.Error = "spec sidecar could not use its database configuration"
 					j.Errorf("Pod %s: %s", pod.Name, taskStatus.Error)
 					j.cleanupPod(pod.Name)
 					j.sendStatus(&taskStatus)
@@ -269,7 +270,7 @@ func (j *JobRunner) cleanupPod(name string) {
 func specDatabaseConfigFailed(taskType string, status v1.PodStatus) bool {
 	if taskType == "spec" {
 		for _, c := range status.ContainerStatuses {
-			if c.Name == "sidecar" && c.State.Terminated != nil && c.State.Terminated.ExitCode == specConfigExitCode {
+			if c.Name == "sidecar" && c.State.Terminated != nil && c.State.Terminated.ExitCode == db.SpecConfigExitCode {
 				return true
 			}
 		}
@@ -558,11 +559,27 @@ func (j *JobRunner) CreatePod(pc PodCtx) TaskStatus {
 		ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: j.namespace, Labels: tpl.ObjectMeta.Labels, Annotations: tpl.ObjectMeta.Annotations},
 		Spec:       tpl.Spec,
 	}
+	managedSpec := pc.TaskType == "spec" && j.config.SyncRuntimeSecret != ""
+	if managedSpec {
+		pod.Annotations["specMarker"] = db.SpecPendingMarker(podName)
+		if err := db.MarkSpecPending(j.dbpool, pkg, ver, podName); err != nil {
+			j.Errorf("Cannot mark spec pending for %s: %v", podName, err)
+			ts.Status, ts.Error = StatusCreateFailed, "could not schedule connector spec"
+			return ts
+		}
+	}
 	created, err := j.clientset.CoreV1().Pods(j.namespace).Create(context.Background(), pod, metav1.CreateOptions{})
 	if err != nil {
 		if strings.Contains(err.Error(), "already exists") {
 			j.Infof("Pod already exists. Looks like other instance already created task: %s", podName)
 			ts.Status = StatusAlreadyCreated
+			return ts
+		}
+		if managedSpec {
+			if clearErr := db.ClearPendingSpec(j.dbpool, pkg, ver, db.SpecPendingMarker(podName)); clearErr != nil {
+				j.Errorf("Cannot clear pending spec for %s: %v", podName, clearErr)
+			}
+			ts.Status, ts.Error = StatusCreateFailed, err.Error()
 			return ts
 		}
 		ts.Status = StatusCreateFailed

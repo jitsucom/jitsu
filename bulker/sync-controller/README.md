@@ -137,7 +137,7 @@ Set `SYNCCTL_SYNC_RUNTIME_SECRET` to a Secret in the sync pod namespace. Supply 
 
 The source and discovery containers receive no platform Secret references. OAuth refresh still prepares the connector's own credentials in its configuration. Reverse ETL uses the separate `SYNCCTL_REVERSE_RUNTIME_SECRET`.
 
-Deploy Console support for per-attempt spec polling markers before enabling this setting. If the sidecar cannot start because a Secret key is missing, syncctl clears the pending marker for the timed-out spec attempt so a later request can retry. The controller database role needs DELETE on `source_spec`.
+Deploy Console support for per-attempt spec polling markers before enabling this setting. Use matching syncctl and sidecar versions. The controller reserves the spec attempt before Pod creation. Only that attempt can finish its pending row. If the sidecar cannot use the database or a Secret key is missing, syncctl clears the marker so a later request can retry. Console ignores controller-owned markers older than one hour to recover from interrupted dispatch. The controller database role needs SELECT, INSERT, UPDATE and DELETE on `source_spec`.
 
 Check the keys before enabling the setting. A missing referenced key prevents container startup. The controller reconciles existing CronJob templates on the next pass. Jobs already created keep their old pod templates. Allow old jobs to finish and verify new pods before rotating credentials. Restart consumers that load updated values from the environment.
 

@@ -5,12 +5,18 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jitsucom/bulker/sync-sidecar/db"
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 )
 
 func TestPreflightPodLabels(t *testing.T) {
@@ -57,6 +63,35 @@ func TestSpecPendingMarkerRequiresRuntimeSecret(t *testing.T) {
 		cfg := reverseTestConfig()
 		cfg.SyncRuntimeSecret = secret
 		runner := &JobRunner{config: cfg, clientset: fake.NewClientset(), namespace: "default", taskStatusCh: make(chan *TaskStatus, 1)}
+		if secret != "" {
+			dsn := os.Getenv("SYNCCTL_TEST_DATABASE_URL")
+			if dsn == "" {
+				t.Skip("set SYNCCTL_TEST_DATABASE_URL to a disposable PostgreSQL database")
+			}
+			ctx := context.Background()
+			cfg, err := pgxpool.ParseConfig(dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.MaxConns = 1
+			pool, err := pgxpool.NewWithConfig(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close()
+			if _, err := pool.Exec(ctx, `CREATE TEMP TABLE source_spec (package text, version text, specs jsonb, timestamp timestamptz, error text, PRIMARY KEY(package,version))`); err != nil {
+				t.Fatal(err)
+			}
+			runner.dbpool = pool
+			runner.clientset.(*fake.Clientset).PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+				pod := a.(ktesting.CreateAction).GetObject().(*v1.Pod)
+				var marker string
+				if err := pool.QueryRow(ctx, "SELECT error FROM source_spec").Scan(&marker); err != nil || marker != db.SpecPendingMarker(pod.Name) {
+					t.Fatalf("pending marker before pod creation: %q, %v", marker, err)
+				}
+				return false, nil, nil
+			})
+		}
 		manager := &TaskManager{jobRunner: runner}
 		router := gin.New()
 		router.GET("/spec", manager.SpecHandler)

@@ -304,12 +304,17 @@ func (t *TaskManager) listenTaskStatus() {
 					err = t.failReverseWorker(st)
 				}
 			case "spec":
-				if st.Status == StatusSpecConfigError {
-					// Console writes a pending row after /spec. Leaving it there
-					// would prevent normal requests from starting a new Pod.
-					err = db.ClearPendingSpec(t.dbpool, st.Package, st.PackageVersion, st.PodName)
+				// Use the Pod's mode even if syncctl was restarted with different
+				// settings. A successful spec has already replaced its marker.
+				managed := st.SpecMarker == db.SpecPendingMarker(st.PodName)
+				if st.Status == StatusSpecConfigError || (managed && (st.Status == StatusSuccess || st.Status == StatusTimeExceeded)) {
+					err = db.ClearPendingSpec(t.dbpool, st.Package, st.PackageVersion, st.SpecMarker)
 				} else if failureCacheable(st) {
-					err = db.InsertSpecError(t.dbpool, st.Package, st.PackageVersion, st.StartedAtTime(), st.Error)
+					if managed {
+						err = db.FinishPendingSpec(t.dbpool, st.Package, st.PackageVersion, st.PodName, nil, st.StartedAtTime(), st.Error)
+					} else {
+						err = db.InsertSpecError(t.dbpool, st.Package, st.PackageVersion, st.StartedAtTime(), st.Error)
+					}
 				}
 			case "discover":
 				if failureCacheable(st) {

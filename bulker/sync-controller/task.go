@@ -60,6 +60,7 @@ func (t *TaskDescriptor) ExtractAnnotations() map[string]string {
 type TaskStatus struct {
 	TaskDescriptor `json:",inline" mapstructure:",squash" `
 	PodName        string         `json:"podName"`
+	SpecMarker     string         `json:"specMarker,omitempty"`
 	Status         Status         `json:"status"`
 	Description    string         `json:"description"`
 	Error          string         `json:"error"`

@@ -348,9 +348,6 @@ func (c *Config) syncDatabaseEnv() v1.EnvVar {
 	return c.syncCredential("DATABASE_URL", "SYNCCTL_DATABASE_URL", c.DatabaseURL)
 }
 
-// EX_CONFIG is reserved for the trusted spec sidecar's startup guard.
-const specConfigExitCode = 78
-
 // buildSyncPodTemplate is the single source of truth for the autonomous
 // (init-container-driven) Pod layout. cron reconciler wraps it in a
 // JobTemplateSpec; manual one-shots wrap it in a bare Pod.
@@ -691,13 +688,10 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "TERMINATE_SENTINEL", Value: terminateSentinel})
 	}
 
-	var sidecarCommand []string
 	if pc.TaskType == "spec" && c.SyncRuntimeSecret != "" {
-		// A present but empty Secret key would let pgx use connection defaults.
-		// Signal a configuration failure before starting the spec reader.
-		sidecarCommand = []string{"/bin/sh", "-c",
-			fmt.Sprintf(`if [ -z "$DATABASE_URL" ]; then echo "error - DATABASE_URL must be nonempty" >&2; exit %d; fi; exec "$@"`, specConfigExitCode),
-			"sidecar", "/app/sidecar"}
+		sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "SPEC_POD_NAME", ValueFrom: &v1.EnvVarSource{
+			FieldRef: &v1.ObjectFieldSelector{FieldPath: "metadata.name"},
+		}})
 	}
 
 	containers := []v1.Container{
@@ -715,7 +709,6 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		},
 		{
 			Name:            "sidecar",
-			Command:         sidecarCommand,
 			Image:           c.SidecarImage,
 			ImagePullPolicy: sidecarImagePullPolicy,
 			Env:             sidecarEnv,

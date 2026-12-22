@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -27,7 +28,11 @@ func TestClearPendingSpec(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, pkg := range []string{"test", "success", "failed", "legacy", "refresh"} {
-		if err := ClearPendingSpec(pool, pkg, "1", "old"); err != nil {
+		marker := SpecPendingMarker("old")
+		if pkg == "legacy" {
+			marker = ""
+		}
+		if err := ClearPendingSpec(pool, pkg, "1", marker); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -38,5 +43,19 @@ func TestClearPendingSpec(t *testing.T) {
 	}
 	if total != 5 || pending != 0 {
 		t.Fatalf("rows left=%d, targeted pending=%d", total, pending)
+	}
+	for _, pod := range []string{"old", "new"} {
+		if err := MarkSpecPending(pool, "success", "1", pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, pod := range []string{"old", "new"} {
+		if err := FinishPendingSpec(pool, "success", "1", pod, `{"pod":"`+pod+`"}`, time.Now(), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var winner string
+	if err := pool.QueryRow(ctx, `SELECT specs->>'pod' FROM source_spec WHERE package='success'`).Scan(&winner); err != nil || winner != "new" {
+		t.Fatalf("overlapping refresh: %s, %v", winner, err)
 	}
 }
