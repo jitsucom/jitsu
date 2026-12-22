@@ -113,8 +113,8 @@ SYNCCTL_KUBERNETES_TOKEN=<your-service-account-token>
 #### Sidecar image
 
 Sync jobs run the sidecar image next to the connector. It must come from the same release as `syncctl`.
-`syncctl` uses `jitsucom/sidecar:latest` unless `SYNCCTL_SIDECAR_IMAGE` (or `SIDECAR_IMAGE`) is set, so when
-`RELEASE_TAG` is not `latest`, set the matching image in `.env.local`:
+`syncctl` uses `jitsucom/sidecar:latest` unless `SYNCCTL_SIDECAR_IMAGE` (or `SIDECAR_IMAGE`; the prefixed name wins
+when both are set) is set, so when `RELEASE_TAG` is not `latest`, set the matching image in `.env.local`:
 
 ```bash
 SYNCCTL_SIDECAR_IMAGE=jitsucom/sidecar:beta   # the same tag as RELEASE_TAG

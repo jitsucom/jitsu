@@ -83,11 +83,13 @@ by default. The sidecar must come from the same release as `syncctl`: with an ol
 ```yaml
 env:
   syncctl:
-    SIDECAR_IMAGE: jitsucom/sidecar:beta   # a published tag built from the same code as your checkout
+    SYNCCTL_SIDECAR_IMAGE: jitsucom/sidecar:beta   # a published tag built from the same code as your checkout
 ```
 
-Sidecar containers always pull their image, so an image loaded only into Minikube is not used. To run a sidecar
-built from your checkout, push it to a registry the cluster can pull from and set `SIDECAR_IMAGE` to it.
+Use `SYNCCTL_SIDECAR_IMAGE`: syncctl prefers it over `SIDECAR_IMAGE`, and the `env.syncctl` value replaces one set
+in `env.common`. Sidecar containers always pull their image, so an image loaded only into Minikube is not used. To
+run a sidecar built from your checkout, push it to a registry the cluster can pull from and set
+`SYNCCTL_SIDECAR_IMAGE` to it.
 
 ### Secrets
 
