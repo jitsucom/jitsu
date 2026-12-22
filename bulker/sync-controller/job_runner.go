@@ -196,7 +196,7 @@ func (j *JobRunner) watchPodStatuses() {
 					}
 				case v1.PodPending:
 					if time.Now().Sub(taskStatus.StartedAtTime()) > time.Second*time.Duration(j.config.ContainerInitTimeoutSeconds) {
-						taskStatus.Status = StatusInitTimeout
+						taskStatus.Status = initTimeoutStatus(taskStatus.TaskType, status)
 						taskStatus.Error = accumulatePodStatus(status)
 						j.Errorf("Pod %s is pending for more than %d seconds. Deleting", pod.Name, j.config.ContainerInitTimeoutSeconds)
 						j.cleanupPod(pod.Name)
@@ -254,6 +254,20 @@ func (j *JobRunner) cleanupPod(name string) {
 	_ = j.clientset.CoreV1().Pods(j.namespace).Delete(context.Background(), name, metav1.DeleteOptions{GracePeriodSeconds: &gracePeriodSeconds})
 	_ = j.clientset.CoreV1().Secrets(j.namespace).Delete(context.Background(), name+"-config", metav1.DeleteOptions{GracePeriodSeconds: &gracePeriodSeconds})
 	_ = j.clientset.CoreV1().ConfigMaps(j.namespace).Delete(context.Background(), name+"-config", metav1.DeleteOptions{GracePeriodSeconds: &gracePeriodSeconds})
+}
+
+// A sidecar configuration error (for example, a missing runtime Secret key)
+// says nothing about the connector version. Classify it using the kubelet
+// reason, never error text supplied by a connector.
+func initTimeoutStatus(taskType string, status v1.PodStatus) Status {
+	if taskType == "spec" {
+		for _, c := range status.ContainerStatuses {
+			if c.Name == "sidecar" && c.State.Waiting != nil && c.State.Waiting.Reason == "CreateContainerConfigError" {
+				return StatusSpecConfigError
+			}
+		}
+	}
+	return StatusInitTimeout
 }
 
 func accumulatePodStatus(status v1.PodStatus) string {

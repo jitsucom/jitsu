@@ -298,7 +298,11 @@ func (t *TaskManager) listenTaskStatus() {
 					err = t.failReverseWorker(st)
 				}
 			case "spec":
-				if failureCacheable(st) {
+				if st.Status == StatusSpecConfigError {
+					// Console writes a pending row after /spec. Leaving it there
+					// would prevent normal requests from starting a new Pod.
+					err = db.ClearPendingSpec(t.dbpool, st.Package, st.PackageVersion)
+				} else if failureCacheable(st) {
 					err = db.InsertSpecError(t.dbpool, st.Package, st.PackageVersion, st.StartedAtTime(), st.Error)
 				}
 			case "discover":

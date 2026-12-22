@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/jitsucom/bulker/jitsubase/appbase"
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 )
@@ -247,5 +248,30 @@ func TestAdmissionRejectsEmptySecretToken(t *testing.T) {
 			t.Fatal("unexpected guard in inline mode")
 		}
 		cfg.SyncRuntimeSecret = "sync-runtime"
+	}
+}
+
+func TestSpecSidecarConfigTimeoutCanRetry(t *testing.T) {
+	for _, tc := range []struct {
+		task, container, reason string
+		want                    Status
+	}{
+		{"spec", "sidecar", "CreateContainerConfigError", StatusSpecConfigError},
+		{"spec", "source", "CreateContainerConfigError", StatusInitTimeout},
+		{"spec", "sidecar", "ImagePullBackOff", StatusInitTimeout},
+		{"discover", "sidecar", "CreateContainerConfigError", StatusInitTimeout},
+		{"read", "sidecar", "CreateContainerConfigError", StatusInitTimeout},
+	} {
+		status := v1.PodStatus{ContainerStatuses: []v1.ContainerStatus{
+			{Name: "other"},
+			{Name: tc.container, State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: tc.reason}}},
+		}}
+		got := initTimeoutStatus(tc.task, status)
+		if got != tc.want {
+			t.Errorf("%s/%s/%s: got %s, want %s", tc.task, tc.container, tc.reason, got, tc.want)
+		}
+		if got == StatusSpecConfigError && failureCacheable(&TaskStatus{Status: got}) {
+			t.Error("transient sidecar configuration failure would be cached")
+		}
 	}
 }
