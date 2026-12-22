@@ -379,19 +379,21 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		workspaceID = pc.Entry.WorkspaceID
 	}
 	fromID := ""
+	authorized := false
 	if pc.Entry != nil {
 		fromID = pc.Entry.FromID
+		authorized = pc.Entry.Source.Authorized
 	} else if pc.Inline != nil && len(pc.Inline.Source) > 0 {
 		// Inline check/discover: pull `id` out of the source-config wrapper so
 		// oauth-refresh can fetch the Nango connection (`sync-source.${FROM_ID}`).
 		// Console ships ServiceConfig with the service id, but only for
 		// inline payloads — spec runs (no Source) leave FROM_ID empty, which
 		// is fine because oauth-refresh isn't part of the spec init chain.
-		var src struct {
-			ID string `json:"id"`
-		}
+		// Match the exact keys read by runOAuthRefresh.
+		var src map[string]json.RawMessage
 		if err := json.Unmarshal(pc.Inline.Source, &src); err == nil {
-			fromID = src.ID
+			_ = json.Unmarshal(src["id"], &fromID)
+			_ = json.Unmarshal(src["authorized"], &authorized)
 		}
 	}
 	startedBy := pc.startedByOrDefault()
@@ -465,12 +467,14 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		// destinationConfig.json into the private destination volume
 		// (DESTINATION_CONFIG_PATH), never into /shared, which the source mounts.
 		oauthEnv := append([]v1.EnvVar{}, baseEnv...)
-		oauthEnv = append(oauthEnv,
-			v1.EnvVar{Name: "NANGO_API_HOST", Value: c.NangoAPIHost},
-			c.syncCredential("NANGO_SECRET_KEY", "SYNCCTL_NANGO_SECRET_KEY", c.NangoSecretKey),
-		)
-		if pkg == "airbyte/source-google-ads" {
-			oauthEnv = append(oauthEnv, c.syncCredential("GOOGLE_ADS_DEVELOPER_TOKEN", "SYNCCTL_GOOGLE_ADS_DEVELOPER_TOKEN", c.GoogleAdsDeveloperToken))
+		if authorized && c.NangoAPIHost != "" && c.NangoSecretKey != "" {
+			oauthEnv = append(oauthEnv,
+				v1.EnvVar{Name: "NANGO_API_HOST", Value: c.NangoAPIHost},
+				c.syncCredential("NANGO_SECRET_KEY", "SYNCCTL_NANGO_SECRET_KEY", c.NangoSecretKey),
+			)
+			if pkg == "airbyte/source-google-ads" {
+				oauthEnv = append(oauthEnv, c.syncCredential("GOOGLE_ADS_DEVELOPER_TOKEN", "SYNCCTL_GOOGLE_ADS_DEVELOPER_TOKEN", c.GoogleAdsDeveloperToken))
+			}
 		}
 		oauthMounts := []v1.VolumeMount{configMount, sharedMount}
 		if pc.needsDestinationConfig() {
@@ -620,7 +624,7 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 	// Kubernetes expands earlier environment variables in later literal values.
 	// Keep credentials after all user-supplied options, including FUNCTIONS_ENV.
 	if c.SyncRuntimeSecret != "" {
-		sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "REQUIRE_DATABASE_URL", Value: "true"})
+		sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "SYNC_RUNTIME_SECRET_ENABLED", Value: "true"})
 	}
 	sidecarEnv = append(sidecarEnv, c.syncDatabaseEnv())
 

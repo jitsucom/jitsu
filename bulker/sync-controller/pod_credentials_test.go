@@ -23,6 +23,7 @@ func credentialTestConfig(t *testing.T) *Config {
 	cfg.ClickhouseHost = "clickhouse"
 	cfg.ClickhousePassword = "marker-ch"
 	cfg.ConsoleToken = "marker-console"
+	cfg.NangoAPIHost = "https://nango.test"
 	cfg.NangoSecretKey = "marker-nango"
 	cfg.GoogleAdsDeveloperToken = "marker-ads"
 	t.Setenv("AWS_ACCESS_KEY_ID", "marker-id")
@@ -47,17 +48,19 @@ func TestSyncRuntimeSecretScope(t *testing.T) {
 		for _, pkg := range []string{"airbyte/source-google-ads", "airbyte/source-postgres"} {
 			t.Run(task+"/"+pkg, func(t *testing.T) {
 				pc := PodCtx{TaskType: task, Inline: &InlinePayload{Package: pkg, Version: "1", Options: json.RawMessage(`{"schemaChanges":"fields"}`)}}
+				oauth := task != "spec" && pkg == "airbyte/source-google-ads"
+				if oauth {
+					pc.Inline.Source = json.RawMessage(`{"id":"source","authorized":true}`)
+				}
 				pod := buildSyncPodTemplate(cfg, pc, "job-config")
 				assertNoInlineCredentials(t, pod)
 				want := map[string]string{
 					"sidecar/DATABASE_URL":        "SYNCCTL_DATABASE_URL",
 					"sidecar/CLICKHOUSE_PASSWORD": "SYNCCTL_CLICKHOUSE_PASSWORD",
 				}
-				if task != "spec" {
+				if oauth {
 					want["oauth-refresh/NANGO_SECRET_KEY"] = "SYNCCTL_NANGO_SECRET_KEY"
-					if pkg == "airbyte/source-google-ads" {
-						want["oauth-refresh/GOOGLE_ADS_DEVELOPER_TOKEN"] = "SYNCCTL_GOOGLE_ADS_DEVELOPER_TOKEN"
-					}
+					want["oauth-refresh/GOOGLE_ADS_DEVELOPER_TOKEN"] = "SYNCCTL_GOOGLE_ADS_DEVELOPER_TOKEN"
 				}
 				if task == "read" {
 					want["admission/CONSOLE_TOKEN"] = "SYNCCTL_CONSOLE_TOKEN"
@@ -110,7 +113,7 @@ func TestSyncRuntimeSecretOverrides(t *testing.T) {
 	if ref := cfg.syncDatabaseEnv().ValueFrom; ref == nil || ref.SecretKeyRef == nil || ref.SecretKeyRef.Key != "SYNCCTL_DATABASE_URL" {
 		t.Fatal("database reference must remain required even with an empty controller value")
 	}
-	if v, _ := envValue(container(t, pod.Spec, "sidecar"), "REQUIRE_DATABASE_URL"); v != "true" {
+	if v, _ := envValue(container(t, pod.Spec, "sidecar"), "SYNC_RUNTIME_SECRET_ENABLED"); v != "true" {
 		t.Fatal("missing runtime check for empty database Secret")
 	}
 	cfg.SidecarDatabaseURL = "marker-sidecar-db"
@@ -145,7 +148,7 @@ func TestSyncRuntimeSecretReconcilesExistingCronJobs(t *testing.T) {
 	cfg := credentialTestConfig(t)
 	cfg.SyncRuntimeSecret = ""
 	client := fake.NewClientset()
-	entry := &SyncEntry{ID: "test", Schedule: "0 * * * *", Timezone: "Etc/UTC", Source: SyncSourceConfig{Package: "airbyte/source-google-ads", Version: "1"}}
+	entry := &SyncEntry{ID: "test", Schedule: "0 * * * *", Timezone: "Etc/UTC", Source: SyncSourceConfig{Package: "airbyte/source-google-ads", Version: "1", Authorized: true}}
 	ctl := &CronJobController{Service: appbase.NewServiceBase("test"), config: cfg, clientset: client, repo: testRepository{data: &SyncsData{Syncs: []*SyncEntry{entry}}}}
 	ctl.reconcile()
 	before := ctl.configHash(entry)
@@ -160,6 +163,11 @@ func TestSyncRuntimeSecretReconcilesExistingCronJobs(t *testing.T) {
 	if hash == before || hash != ctl.configHash(entry) {
 		t.Fatal("existing schedule did not switch to Secret references")
 	}
+	entry.Source.Authorized = false
+	if hash == ctl.configHash(entry) {
+		t.Fatal("removing OAuth authorization must drop OAuth references from the schedule")
+	}
+	entry.Source.Authorized = true
 	cfg.DatabaseURL = "marker-rotated"
 	if hash != ctl.configHash(entry) {
 		t.Fatal("rotating a referenced value should not change the template")

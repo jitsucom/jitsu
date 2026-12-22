@@ -201,7 +201,7 @@ func main() {
 		}
 	}
 	// An empty Secret key must not silently select pgx connection defaults.
-	if os.Getenv("REQUIRE_DATABASE_URL") == "true" && strings.TrimSpace(abstract.databaseURL) == "" {
+	if os.Getenv("SYNC_RUNTIME_SECRET_ENABLED") == "true" && strings.TrimSpace(abstract.databaseURL) == "" {
 		logging.Errorf("DATABASE_URL must be nonempty")
 		os.Exit(2)
 	}

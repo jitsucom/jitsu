@@ -287,10 +287,11 @@ func (c *leaseClient) Renew(name, identity string) (bool, error) {
 	}
 	existing.Spec.RenewTime = time.Now().UTC().Format(leaseMicroTimeFormat)
 	_, status, err := c.do("PUT", name, existing)
+	// do returns a nil error for 404, including a deletion between GET and PUT.
+	if status == http.StatusConflict || status == http.StatusNotFound {
+		return false, nil
+	}
 	if err != nil {
-		if status == http.StatusConflict || status == http.StatusNotFound {
-			return false, nil
-		}
 		return false, err
 	}
 	return true, nil
@@ -396,6 +397,18 @@ func startLeaseRenewer() {
 	}
 	identity := leaseHolderIdentity()
 	client, err := newLeaseClient(namespace)
+	// A missing Secret can delay startup past lease expiry. Confirm ownership
+	// before opening the pipes or registering any release handler.
+	if os.Getenv("SYNC_RUNTIME_SECRET_ENABLED") == "true" {
+		var held bool
+		if err == nil {
+			held, err = client.Renew(LeaseNameForSync(syncID), identity)
+		}
+		if err != nil || !held {
+			logging.Errorf("[lease-renew] cannot confirm lease ownership for sync %s at startup", syncID)
+			terminatePod()
+		}
+	}
 	if err != nil {
 		logging.Errorf("[lease-renew] init: %v (sidecar will continue WITHOUT lease renewal)", err)
 		return

@@ -131,13 +131,15 @@ Set `SYNCCTL_SYNC_RUNTIME_SECRET` to a Secret in the sync pod namespace. Supply 
 | --- | --- |
 | Sidecar and catalog/state loader | `SYNCCTL_SIDECAR_DATABASE_URL` if configured, otherwise `SYNCCTL_DATABASE_URL` |
 | Admission | `SYNCCTL_CONSOLE_TOKEN` |
-| OAuth refresh | `SYNCCTL_NANGO_SECRET_KEY` and, for `airbyte/source-google-ads`, `SYNCCTL_GOOGLE_ADS_DEVELOPER_TOKEN` |
+| Authorized sources with Nango configured | `SYNCCTL_NANGO_SECRET_KEY` and, for `airbyte/source-google-ads`, `SYNCCTL_GOOGLE_ADS_DEVELOPER_TOKEN` |
 | Sidecar with ClickHouse logging | `SYNCCTL_CLICKHOUSE_PASSWORD`, `SYNCCTL_CLICKHOUSE_URL` if configured |
 | Read sidecar with AWS credentials | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
 
 The source and discovery containers receive no platform Secret references. OAuth refresh still prepares the connector's own credentials in its configuration. Reverse ETL uses the separate `SYNCCTL_REVERSE_RUNTIME_SECRET`.
 
 Check the keys before enabling the setting. A missing referenced key prevents container startup. If a spec request fails during rotation, repair the Secret and force a spec refresh to replace the cached error.
+
+Reads using Secret references verify lease ownership at sidecar startup. If ownership cannot be confirmed, the read stops before processing records.
 
 The controller reconciles existing CronJob templates on the next pass. Jobs already created keep their old pod templates. Allow old jobs to finish and verify new pods before rotating credentials. Restart consumers that load updated values from the environment.
 
