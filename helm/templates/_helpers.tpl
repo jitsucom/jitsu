@@ -85,8 +85,8 @@ other machines. dev-deploy.sh always passes --set projectRoot=...
 {{- fail "annotate the existing service account externally when create=false" -}}
 {{- end -}}
 {{- end -}}
-{{- if has (include "jitsu-dev.reverseServiceAccount" .) (list "sync-pod" "syncctl" "default") -}}
-{{- fail "reverseEtl requires a dedicated service account, not sync-pod/syncctl/default" -}}
+{{- if has (include "jitsu-dev.reverseServiceAccount" .) (list "sync-pod" "sync-preflight" "syncctl" "default") -}}
+{{- fail "reverseEtl requires a dedicated service account, not sync-pod/sync-preflight/syncctl/default" -}}
 {{- end -}}
 {{- end -}}
 {{- end }}

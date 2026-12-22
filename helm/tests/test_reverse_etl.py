@@ -147,6 +147,9 @@ class ReverseEtlChartTest(unittest.TestCase):
             (enabled(serviceAccount={"create": False}), "name is required"),
             (enabled(serviceAccount={"create": False, "name": "existing", "annotations": {"foo": "bar"}}), "annotate the existing"),
             (enabled(serviceAccount={"name": "sync-pod"}), "dedicated service account"),
+            # The preflight identity has no Role; the runner's Lease RoleBinding must never land on it.
+            (enabled(serviceAccount={"name": "sync-preflight"}), "dedicated service account"),
+            (enabled(serviceAccount={"create": False, "name": "sync-preflight"}), "dedicated service account"),
             ({**enabled(), "scaling": {"syncctl": {"replicas": 0}}}, "requires scaling.syncctl"),
             (enabled(enabled="true"), "boolean"),
             (enabled(scratchSizeLimit="many"), "scratchSizeLimit"),
