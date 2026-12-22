@@ -4,7 +4,7 @@ kind: Deployment
 metadata:
   name: rotor
   labels:
-    {{- include "jitsu-dev.labels" . | nindent 4 }}
+    {{- include "jitsu.labels" . | nindent 4 }}
     app.kubernetes.io/name: rotor
 spec:
   replicas: {{ .Values.scaling.rotor.replicas }}
@@ -18,7 +18,7 @@ spec:
         app.kubernetes.io/name: rotor
         app.kubernetes.io/instance: {{ .Release.Name }}
       annotations:
-        jitsu.com/rotor-tokens-checksum: {{ include "jitsu-dev.rotorTokensChecksum" . | quote }}
+        jitsu.com/rotor-tokens-checksum: {{ include "jitsu.rotorTokensChecksum" . | quote }}
     spec:
       containers:
         - name: rotor
@@ -42,8 +42,8 @@ spec:
                 name: jitsu-deps-urls
                 optional: true
           env:
-            {{- include "jitsu-dev.env" (dict "ctx" . "service" "rotor") | nindent 12 }}
-            {{- with (include "jitsu-dev.rotorTokenEnv" (dict "ctx" . "service" "rotor")) }}
+            {{- include "jitsu.env" (dict "ctx" . "service" "rotor") | nindent 12 }}
+            {{- with (include "jitsu.rotorTokenEnv" (dict "ctx" . "service" "rotor")) }}
             {{- . | trim | nindent 12 }}
             {{- end }}
           volumeMounts:
@@ -71,7 +71,7 @@ kind: Service
 metadata:
   name: rotor
   labels:
-    {{- include "jitsu-dev.labels" . | nindent 4 }}
+    {{- include "jitsu.labels" . | nindent 4 }}
     app.kubernetes.io/name: rotor
 spec:
   type: LoadBalancer
