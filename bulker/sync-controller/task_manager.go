@@ -403,7 +403,7 @@ func (t *TaskManager) cleanupOrphanedSpecs() error {
 	for marker := range stale {
 		markers = append(markers, marker)
 	}
-	_, err = t.dbpool.Exec(ctx, `DELETE FROM source_spec WHERE specs IS NULL
+	_, err = t.dbpool.Exec(ctx, `UPDATE source_spec SET error='retry:syncctl',timestamp=now() WHERE specs IS NULL
 		AND error = ANY($1::text[]) AND timestamp < now() - interval '1 hour'`, markers)
 	return err
 }

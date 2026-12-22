@@ -324,9 +324,10 @@ export class SyncService {
       );
       let error;
       const cached = res.rows[0];
+      const retry = !cached?.specs && cached?.error === "retry:syncctl";
       // force=true must re-fetch from the controller even when a cached spec
       // row exists — otherwise a tag rebuilt in place keeps serving stale specs.
-      if (cached && !opts.force) {
+      if (cached && !retry && !opts.force) {
         const specs = cached.specs;
         if (specs) {
           return { ok: true, specs };
@@ -336,7 +337,7 @@ export class SyncService {
           return { ok: false, pending: true };
         }
       }
-      if (!cached || opts.force) {
+      if (!cached || retry || opts.force) {
         const checkRes = await rpc(url + "/spec", {
           method: "GET",
           headers: { "Content-Type": "application/json", ...authHeaders },
@@ -347,7 +348,9 @@ export class SyncService {
             force: String(!!opts.force),
             // During rollback the replacement must own its result even when
             // syncctl has already switched back to inline credentials.
-            ...(opts.force && cached?.error?.startsWith("pending:syncctl:") ? { replaceManaged: "true" } : {}),
+            ...(retry || (opts.force && cached?.error?.startsWith("pending:syncctl:"))
+              ? { replaceManaged: "true" }
+              : {}),
           },
         });
         if (!checkRes.ok) {
@@ -367,7 +370,7 @@ export class SyncService {
              values ($1, $2, null, now(), 'pending') on conflict (package, version) do nothing`,
             [opts.package, opts.version]
           );
-        } else if (!cached.error?.startsWith("pending:syncctl:")) {
+        } else if (!retry && !cached.error?.startsWith("pending:syncctl:")) {
           await this.pgPool.query(
             `update newjitsu.source_spec set specs = null, timestamp = now(), error = 'pending'
              where package = $1 and version = $2 and xmin::text = $3`,

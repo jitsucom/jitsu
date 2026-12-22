@@ -93,7 +93,7 @@ type InlinePayload struct {
 }
 
 func (pc PodCtx) managedSpec(c *Config) bool {
-	return pc.TaskType == "spec" && (c.SyncRuntimeSecret != "" || (pc.ForceSpec && pc.ReplaceManagedSpec))
+	return pc.TaskType == "spec" && (c.SyncRuntimeSecret != "" || pc.ReplaceManagedSpec)
 }
 
 // PackageRef returns the (package, version, storageKey) tuple regardless of

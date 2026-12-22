@@ -121,7 +121,7 @@ func TestSpecPendingMarkerAndRollback(t *testing.T) {
 				t.Fatal(err)
 			}
 			var kept, gone int
-			if err := runner.dbpool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE package='gone') FROM source_spec`).Scan(&kept, &gone); err != nil || kept != 3 || gone != 0 {
+			if err := runner.dbpool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE error <> 'retry:syncctl'), count(*) FILTER (WHERE package='gone' AND error='retry:syncctl') FROM source_spec`).Scan(&kept, &gone); err != nil || kept != 3 || gone != 1 {
 				t.Fatalf("sweep: kept %d, missing pod markers %d, err %v", kept, gone, err)
 			}
 			for _, force := range []string{"false", "true"} {

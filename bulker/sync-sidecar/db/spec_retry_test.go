@@ -38,12 +38,21 @@ func TestClearPendingSpec(t *testing.T) {
 		}
 	}
 	var total, pending int
-	err = pool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE package IN ('test','legacy') AND version='1') FROM source_spec`).Scan(&total, &pending)
+	err = pool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE package IN ('test','legacy') AND version='1' AND error='retry:syncctl') FROM source_spec`).Scan(&total, &pending)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if total != 5 || pending != 0 {
-		t.Fatalf("rows left=%d, targeted pending=%d", total, pending)
+	if total != 7 || pending != 2 {
+		t.Fatalf("rows left=%d, targeted retry=%d", total, pending)
+	}
+	if err := InsertSpecError(pool, "test", "1", time.Now(), "late inline error"); err != nil {
+		t.Fatal(err)
+	}
+	if err := DispatchSpec(pool, "test", "1", "retry", false, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifySpecReservation(pool, "test", "1", "retry"); err != nil {
+		t.Fatal(err)
 	}
 	rejected := errors.New("pod rejected")
 	if err := DispatchSpec(pool, "success", "1", "rejected", true, func(context.Context) error { return rejected }); !errors.Is(err, rejected) {

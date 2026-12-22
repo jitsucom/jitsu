@@ -58,11 +58,11 @@ func execTimeout(dbpool *pgxpool.Pool, sql string, args ...any) error {
 const (
 	upsertSpecSQL = `INSERT INTO source_spec as s (package, version, specs, timestamp, error ) VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT ON CONSTRAINT source_spec_pkey DO UPDATE SET specs = $3, timestamp = $4, error=$5 where s.specs is null
-	AND coalesce(s.error,'') NOT LIKE 'pending:syncctl:%'`
+	AND coalesce(s.error,'') NOT LIKE 'pending:syncctl:%' AND s.error IS DISTINCT FROM 'retry:syncctl'`
 
 	insertSpecErrorSQL = `INSERT INTO source_spec as s (package, version, timestamp, error ) VALUES ($1, $2, $3, $4)
 ON CONFLICT ON CONSTRAINT source_spec_pkey DO UPDATE SET timestamp = $3, error=$4 where s.specs is null
-	AND coalesce(s.error,'') NOT LIKE 'pending:syncctl:%'`
+	AND coalesce(s.error,'') NOT LIKE 'pending:syncctl:%' AND s.error IS DISTINCT FROM 'retry:syncctl'`
 
 	upsertCatalogStatusSQL = `INSERT INTO source_catalog (package, version, key, timestamp, status, description) VALUES ($1, $2, $3, $4, $5, $6)
 ON CONFLICT ON CONSTRAINT source_catalog_pkey DO UPDATE SET timestamp = $4, status=$5, description=$6`
@@ -186,7 +186,7 @@ func DispatchSpec(pool *pgxpool.Pool, pkg, version, pod string, force bool, crea
 		tag, err := tx.Exec(ctx, `INSERT INTO source_spec AS s (package,version,specs,timestamp,error)
 			VALUES ($1,$2,NULL,now(),$3) ON CONFLICT (package,version)
 			DO UPDATE SET specs=NULL,timestamp=now(),error=$3
-			WHERE $4::boolean`, pkg, version, SpecPendingMarker(pod), force)
+			WHERE $4::boolean OR (s.specs IS NULL AND s.error='retry:syncctl')`, pkg, version, SpecPendingMarker(pod), force)
 		if err != nil {
 			return err
 		}
@@ -218,7 +218,7 @@ func FinishPendingSpec(pool *pgxpool.Pool, pkg, version, pod string, specs any, 
 			return err
 		})
 	}
-	if message == "pending" || strings.HasPrefix(message, "pending:syncctl:") {
+	if message == "pending" || message == "retry:syncctl" || strings.HasPrefix(message, "pending:syncctl:") {
 		message = "connector error: " + message
 	}
 	err := write(specs, message)
@@ -232,14 +232,15 @@ func FinishPendingSpec(pool *pgxpool.Pool, pkg, version, pod string, specs any, 
 	return err
 }
 
-// ClearPendingSpec permits a retry without deleting a concurrent refresh or its
-// result. Older consoles wrote a bare pending marker without an attempt ID.
+// Keep a row so a delayed inline RPC response cannot reinsert a bare
+// pending marker after this attempt was released. The next managed dispatch
+// claims the retry under the same lock as a cold cache miss.
 func ClearPendingSpec(pool *pgxpool.Pool, pkg, version, marker string) error {
 	if marker == "" {
 		marker = "pending"
 	}
 	return withSpecLock(pool, pkg, version, func(ctx context.Context, tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `DELETE FROM source_spec WHERE package=$1 AND version=$2 AND specs IS NULL
+		_, err := tx.Exec(ctx, `UPDATE source_spec SET error='retry:syncctl',timestamp=now() WHERE package=$1 AND version=$2 AND specs IS NULL
 			AND error=$3`, pkg, version, marker)
 		return err
 	})

@@ -155,21 +155,31 @@ describe("SyncService", () => {
     expect(res.tasks[syncB.id].task_id).toBe("b-1");
   });
 
-  it("does not recreate a cleared spec marker after the controller responds", async () => {
+  it("keeps a released spec retryable when an older inline response arrives late", async () => {
     const { user, workspace } = await seedWorkspace();
     const service = svc();
     const pkg = { ...PKG, version: "1.2.3" };
     let calls = 0;
+    let ownership: string | null = null;
     server.use(
-      http.get("http://syncctl.test.local/spec", async () => {
-        const pendingMarker = `pending:syncctl:pod-${++calls}`;
-        // A configuration failure cleared the first attempt before the RPC returned.
-        if (calls === 2) {
+      http.get("http://syncctl.test.local/spec", async ({ request }) => {
+        calls++;
+        if (calls === 1) {
+          // The managed pod failed and released its marker before the
+          // slower, already-finished inline attempt returned to Console.
           await deps().pgPool.query(
-            "insert into newjitsu.source_spec (package, version, timestamp, error) values ($1, $2, now(), $3)",
-            [pkg.package, pkg.version, pendingMarker]
+            "insert into newjitsu.source_spec (package, version, timestamp, error) values ($1, $2, now(), 'retry:syncctl')",
+            [pkg.package, pkg.version]
           );
+          return HttpResponse.json({ ok: true });
         }
+        ownership = new URL(request.url).searchParams.get("replaceManaged");
+        const pendingMarker = `pending:syncctl:pod-${calls}`;
+        await deps().pgPool.query("update newjitsu.source_spec set error = $3 where package = $1 and version = $2", [
+          pkg.package,
+          pkg.version,
+          pendingMarker,
+        ]);
         return HttpResponse.json({ ok: true, pendingMarker });
       })
     );
@@ -177,6 +187,7 @@ describe("SyncService", () => {
       expect((await service.getConnectorSpec(user, workspace.id, pkg)).pending).toBe(true);
     }
     expect(calls).toBe(2);
+    expect(ownership).toBe("true");
     await deps().pgPool.query(
       "update newjitsu.source_spec set timestamp = now() - interval '2 hours' where package = $1 and version = $2",
       [pkg.package, pkg.version]
