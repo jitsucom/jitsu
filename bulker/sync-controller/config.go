@@ -43,6 +43,9 @@ type Config struct {
 	// Optional additional trusted CA bundle (ca.crt) for runner HTTPS and sync admission.
 	ExtraCAConfigMap   string `mapstructure:"EXTRA_CA_CONFIG_MAP"`
 	PodsServiceAccount string `mapstructure:"PODS_SERVICE_ACCOUNT"`
+	// Identity for sync Pods that never call the Kubernetes API (spec, check, discover). It should have no Role,
+	// RoleBinding or cloud identity. Falls back to PodsServiceAccount when empty.
+	PreflightServiceAccount string `mapstructure:"PREFLIGHT_SERVICE_ACCOUNT"`
 	// Separate identity for bucket access; falls back to PodsServiceAccount outside Helm.
 	ReverseServiceAccount string `mapstructure:"REVERSE_SERVICE_ACCOUNT"`
 	// JSON requests/limits for cpu, memory and ephemeral-storage; omitted entries use defaults.
@@ -139,6 +142,9 @@ func (c *Config) PostInit(settings *appbase.AppSettings) error {
 	if c.ReverseEnabled && (c.RepositoryBaseURL == "" || c.ReverseRuntimeSecret == "" || c.reverseServiceAccount() == "") {
 		return fmt.Errorf("reverse runs require repository, runtime Secret and pod service account")
 	}
+	if err := c.validatePreflightServiceAccount(); err != nil {
+		return err
+	}
 	if c.ReverseEnabled {
 		if err := c.initReversePodSettings(); err != nil {
 			return err
@@ -148,4 +154,27 @@ func (c *Config) PostInit(settings *appbase.AppSettings) error {
 		return fmt.Errorf("KUBERNETES_CLIENT_CONFIG is required")
 	}
 	return c.Config.PostInit(settings)
+}
+
+// syncPodServiceAccount is the identity a sync Pod runs as. Only Pods that call the Kubernetes API (read Pods, which
+// hold the sync Lease) need PodsServiceAccount and its Lease permissions; the others get PreflightServiceAccount.
+func (c *Config) syncPodServiceAccount(pc *PodCtx) string {
+	if !pc.needsKubernetesAPI() && c.PreflightServiceAccount != "" {
+		return c.PreflightServiceAccount
+	}
+	return c.PodsServiceAccount
+}
+
+// validatePreflightServiceAccount refuses a preflight account that Reverse ETL runner Pods also use: the runner's
+// account carries Lease permissions, which spec, check and discover Pods must not have. It checks the values syncctl
+// resolved, whatever set them.
+func (c *Config) validatePreflightServiceAccount() error {
+	preflight := c.PreflightServiceAccount
+	if !c.ReverseEnabled || preflight == "" || preflight == c.PodsServiceAccount {
+		return nil
+	}
+	if preflight == c.reverseServiceAccount() {
+		return fmt.Errorf("PREFLIGHT_SERVICE_ACCOUNT %q is also the Reverse ETL runner's service account; use a dedicated account", preflight)
+	}
+	return nil
 }

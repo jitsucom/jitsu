@@ -91,6 +91,13 @@ in `env.common`. Sidecar containers always pull their image, so an image loaded 
 run a sidecar built from your checkout, push it to a registry the cluster can pull from and set
 `SYNCCTL_SIDECAR_IMAGE` to it.
 
+### Sync service accounts
+
+Read jobs run as `sync-pod`, which may manage Leases. Spec, check and discover jobs run as `sync-preflight`, which
+has no Role and no mounted token (`PREFLIGHT_SERVICE_ACCOUNT`). If you point `env.syncctl.PODS_SERVICE_ACCOUNT` at
+an account with registry `imagePullSecrets` for private connector images, give `PREFLIGHT_SERVICE_ACCOUNT` an
+account with the same pull secrets, or set it to an empty string to run every job as `PODS_SERVICE_ACCOUNT`.
+
 ### Secrets
 
 Secrets are generated automatically during `./dev-deploy.sh deploy`: an
