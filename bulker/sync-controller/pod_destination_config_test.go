@@ -1,6 +1,10 @@
 package main
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
@@ -147,6 +151,76 @@ func TestSidecarImageContainersShareOnePullPolicy(t *testing.T) {
 		}
 		if len(policies) < 2 && isRead(name) {
 			t.Errorf("%s: expected several sidecar-image containers in a read Pod, got %v", name, policies)
+		}
+	}
+}
+
+// A read Pod from this template must fail before any container runs the connector image if an older sidecar
+// image's oauth-refresh wrote the destination config to /shared.
+func TestReadPodsGuardAgainstAnOlderOAuthRefresh(t *testing.T) {
+	sourceContainers := map[string]bool{"source": true, "discover": true}
+	for name, pod := range tokenPodVariants() {
+		guard, oauth, firstSource := -1, -1, -1
+		for i, c := range allContainers(pod) {
+			switch {
+			case c.Name == destinationGuardContainerName:
+				guard = i
+				if len(c.VolumeMounts) != 1 || c.VolumeMounts[0].Name != "shared" {
+					t.Errorf("%s: %s must mount only shared, got %+v", name, c.Name, c.VolumeMounts)
+				}
+				if !strings.Contains(strings.Join(c.Command, " "), sharedDestinationConfigPath) {
+					t.Errorf("%s: %s does not check %s: %v", name, c.Name, sharedDestinationConfigPath, c.Command)
+				}
+			case c.Name == "oauth-refresh":
+				oauth = i
+			case sourceContainers[c.Name] && firstSource < 0:
+				firstSource = i
+			}
+		}
+		if !isRead(name) {
+			if guard >= 0 {
+				t.Errorf("%s: only read Pods carry the destination config; this Pod has %s", name, destinationGuardContainerName)
+			}
+			continue
+		}
+		if guard < 0 {
+			t.Fatalf("%s: read Pod has no %s", name, destinationGuardContainerName)
+		}
+		if guard < oauth || guard > firstSource {
+			t.Errorf("%s: %s at %d must run after oauth-refresh (%d) and before the first connector container (%d)", name, destinationGuardContainerName, guard, oauth, firstSource)
+		}
+	}
+}
+
+// Runs the guard's own shell command against a stand-in for /shared.
+func TestDestinationGuardCommand(t *testing.T) {
+	var cmd []string
+	for _, c := range buildSyncPodTemplate(reverseTestConfig(), PodCtx{TaskType: "read", Inline: &InlinePayload{Package: "test", Version: "latest"}}, "config").Spec.InitContainers {
+		if c.Name == destinationGuardContainerName {
+			cmd = c.Command
+		}
+	}
+	if len(cmd) != 3 || cmd[0] != "sh" {
+		t.Fatalf("unexpected guard command %v", cmd)
+	}
+	for _, tc := range []struct {
+		name     string
+		oldWrite bool
+		wantFail bool
+	}{{"new oauth-refresh, nothing in /shared", false, false}, {"older oauth-refresh wrote /shared", true, true}} {
+		dir := t.TempDir()
+		if tc.oldWrite {
+			if err := os.WriteFile(filepath.Join(dir, destinationConfigFile), []byte(`{}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		script := strings.ReplaceAll(cmd[2], "/shared/", dir+"/")
+		out, err := exec.Command("sh", "-c", script).CombinedOutput()
+		if failed := err != nil; failed != tc.wantFail {
+			t.Errorf("%s: guard failed = %t, want %t (output %q)", tc.name, failed, tc.wantFail, out)
+		}
+		if tc.wantFail && !strings.Contains(string(out), "older than syncctl") {
+			t.Errorf("%s: the error must say the sidecar image is older than syncctl, got %q", tc.name, out)
 		}
 	}
 }

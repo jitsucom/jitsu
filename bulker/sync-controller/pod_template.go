@@ -166,6 +166,13 @@ const (
 	destinationConfigFile       = "destinationConfig.json"
 )
 
+const (
+	destinationGuardContainerName = "destination-guard"
+	// sharedDestinationConfigPath is where an oauth-refresh older than DESTINATION_CONFIG_PATH writes the destination
+	// config. In a Pod from this template, the file must never exist.
+	sharedDestinationConfigPath = "/shared/" + destinationConfigFile
+)
+
 // sidecarImagePullPolicy is shared by every container that runs the sidecar image. oauth-refresh writes the
 // destination snapshot and the sidecar reads it, so with a mutable tag they must not run different cached versions.
 const sidecarImagePullPolicy = v1.PullAlways
@@ -443,6 +450,22 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 			Env:             oauthEnv,
 			VolumeMounts:    oauthMounts,
 			Resources:       smallResources(),
+		})
+	}
+
+	if pc.needsDestinationConfig() {
+		// destination-guard: fail the Pod, before any container runs the connector image, if the destination config
+		// was written to /shared. Only an oauth-refresh from a sidecar image older than this template does that (it
+		// ignores DESTINATION_CONFIG_PATH). Failing closed turns that version mismatch into a visible error instead
+		// of a sync that succeeds while the connector can read the destination's credentials.
+		initContainers = append(initContainers, v1.Container{
+			Name:  destinationGuardContainerName,
+			Image: "alpine",
+			Command: []string{"sh", "-c", fmt.Sprintf(
+				`if [ -e %[1]s ]; then echo "%[1]s exists: the sidecar image (%[2]s) is older than syncctl and does not support DESTINATION_CONFIG_PATH. Update the sidecar image." >&2; exit 1; fi`,
+				sharedDestinationConfigPath, c.SidecarImage)},
+			VolumeMounts: []v1.VolumeMount{sharedMount},
+			Resources:    smallResources(),
 		})
 	}
 
