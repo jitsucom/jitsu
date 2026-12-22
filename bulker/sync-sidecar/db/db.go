@@ -147,9 +147,15 @@ func UpsertSpec(dbpool *pgxpool.Pool, packageName, packageVersion, specs any, ti
 	return execTimeout(dbpool, upsertSpecSQL, packageName, packageVersion, specs, timestamp, boundText(error))
 }
 
-// ClearPendingSpec permits a retry without deleting a result from a concurrent run.
-func ClearPendingSpec(dbpool *pgxpool.Pool, packageName, packageVersion string) error {
-	return execTimeout(dbpool, `DELETE FROM source_spec WHERE package=$1 AND version=$2 AND specs IS NULL AND error='pending'`, packageName, packageVersion)
+func SpecPendingMarker(podName string) string {
+	return "pending:syncctl:" + podName
+}
+
+// ClearPendingSpec permits a retry without deleting a concurrent refresh or its
+// result. Older consoles wrote a bare pending marker without an attempt ID.
+func ClearPendingSpec(dbpool *pgxpool.Pool, packageName, packageVersion, podName string) error {
+	return execTimeout(dbpool, `DELETE FROM source_spec WHERE package=$1 AND version=$2 AND specs IS NULL
+		AND error IN ('pending', $3)`, packageName, packageVersion, SpecPendingMarker(podName))
 }
 
 func InsertSpecError(dbpool *pgxpool.Pool, packageName, packageVersion string, timestamp time.Time, error string) error {

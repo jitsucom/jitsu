@@ -103,7 +103,13 @@ func (t *TaskManager) SpecHandler(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": false, "error": ts.Error})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"ok": true, "taskId": ts.PodName})
+	// Advertise per-attempt markers only once the runtime Secret is enabled.
+	// This lets Console roll out support first while older replicas still poll.
+	result := gin.H{"ok": true, "taskId": ts.PodName}
+	if t.jobRunner.config.SyncRuntimeSecret != "" {
+		result["pendingMarker"] = db.SpecPendingMarker(ts.PodName)
+	}
+	c.JSON(http.StatusOK, result)
 }
 
 // CheckHandler handles POST /check?package=X&version=Y&storageKey=Z&workspaceId=W body
@@ -301,7 +307,7 @@ func (t *TaskManager) listenTaskStatus() {
 				if st.Status == StatusSpecConfigError {
 					// Console writes a pending row after /spec. Leaving it there
 					// would prevent normal requests from starting a new Pod.
-					err = db.ClearPendingSpec(t.dbpool, st.Package, st.PackageVersion)
+					err = db.ClearPendingSpec(t.dbpool, st.Package, st.PackageVersion, st.PodName)
 				} else if failureCacheable(st) {
 					err = db.InsertSpecError(t.dbpool, st.Package, st.PackageVersion, st.StartedAtTime(), st.Error)
 				}

@@ -155,6 +155,33 @@ describe("SyncService", () => {
     expect(res.tasks[syncB.id].task_id).toBe("b-1");
   });
 
+  it("tracks spec refreshes by pod and keeps polling both new and legacy pending markers", async () => {
+    const { user, workspace } = await seedWorkspace();
+    const service = svc();
+    const pkg = { ...PKG, version: "1.2.3" };
+    let calls = 0;
+    server.use(
+      http.get("http://syncctl.test.local/spec", () =>
+        HttpResponse.json({ ok: true, pendingMarker: `pending:syncctl:pod-${++calls}` })
+      )
+    );
+    for (const force of [false, true]) {
+      expect((await service.getConnectorSpec(user, workspace.id, { ...pkg, force })).pending).toBe(true);
+      const result = await deps().pgPool.query(
+        "select error from newjitsu.source_spec where package = $1 and version = $2",
+        [pkg.package, pkg.version]
+      );
+      expect(result.rows[0].error).toBe(`pending:syncctl:pod-${calls}`);
+      expect((await service.getConnectorSpec(user, workspace.id, pkg)).pending).toBe(true);
+    }
+    await deps().pgPool.query("update newjitsu.source_spec set error = 'pending' where package = $1 and version = $2", [
+      pkg.package,
+      pkg.version,
+    ]);
+    expect((await service.getConnectorSpec(user, workspace.id, pkg)).pending).toBe(true);
+    expect(calls).toBe(2);
+  });
+
   it("dispatches preflight with the authorized workspace ID even for slug routes and conflicting config", async () => {
     const { user, workspace } = await seedWorkspace();
     const { workspace: other } = await seedWorkspace();

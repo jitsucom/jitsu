@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -48,5 +49,32 @@ func TestPreflightPodLabels(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSpecPendingMarkerRequiresRuntimeSecret(t *testing.T) {
+	for _, secret := range []string{"", "sync-runtime"} {
+		cfg := reverseTestConfig()
+		cfg.SyncRuntimeSecret = secret
+		runner := &JobRunner{config: cfg, clientset: fake.NewClientset(), namespace: "default", taskStatusCh: make(chan *TaskStatus, 1)}
+		manager := &TaskManager{jobRunner: runner}
+		router := gin.New()
+		router.GET("/spec", manager.SpecHandler)
+		resp := httptest.NewRecorder()
+		router.ServeHTTP(resp, httptest.NewRequest("GET", "/spec?package=airbyte/source-test&version=1", nil))
+		var result struct {
+			TaskID string `json:"taskId"`
+			Marker string `json:"pendingMarker"`
+		}
+		if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil || result.TaskID == "" {
+			t.Fatalf("invalid spec response %s: %v", resp.Body, err)
+		}
+		want := ""
+		if secret != "" {
+			want = "pending:syncctl:" + result.TaskID
+		}
+		if result.Marker != want {
+			t.Errorf("marker %q, want %q", result.Marker, want)
+		}
 	}
 }

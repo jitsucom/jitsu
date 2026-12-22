@@ -329,7 +329,7 @@ export class SyncService {
           return { ok: true, specs };
         }
         error = boundText(res.rows[0].error) ?? "unknown error";
-        if (error === "pending") {
+        if (error === "pending" || error.startsWith("pending:syncctl:")) {
           return { ok: false, pending: true };
         }
       }
@@ -342,11 +342,14 @@ export class SyncService {
         if (!checkRes.ok) {
           return { ok: false, error: boundText(checkRes.error) ?? "unknown error" };
         }
+        // A timed-out spec pod must only clear its own pending entry. A forced
+        // refresh can already be running for the same package and version.
+        const pending = checkRes.pendingMarker ?? "pending";
         await this.pgPool.query(
           `insert into newjitsu.source_spec as s (package, version, specs, timestamp, error)
              values ($1, $2, null, $3, $4)
              ON CONFLICT ON CONSTRAINT source_spec_pkey DO UPDATE SET specs = null, timestamp = $3, error = $4`,
-          [opts.package, opts.version, new Date(), "pending"]
+          [opts.package, opts.version, new Date(), pending]
         );
         return { ok: false, pending: true };
       }
