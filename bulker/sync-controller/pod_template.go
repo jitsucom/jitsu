@@ -340,9 +340,9 @@ func (c *Config) syncCredential(name, key, value string) v1.EnvVar {
 	}}
 }
 
-// Let the init container validate the key when it needs it. Otherwise
-// kubelet can wait for a missing key past the admission lease's expiry.
-func checkedByInit(env v1.EnvVar) v1.EnvVar {
+// Used for optional AWS passthrough and keys validated by init containers.
+// Waiting in kubelet for a missing init key can outlast the admission lease.
+func optionalKeyRef(env v1.EnvVar) v1.EnvVar {
 	if env.ValueFrom != nil {
 		env.ValueFrom.SecretKeyRef.Optional = ptr.To(true)
 	}
@@ -458,19 +458,11 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 			v1.EnvVar{Name: "STARTED_BY", Value: startedBy},
 			c.syncCredential("CONSOLE_TOKEN", "SYNCCTL_CONSOLE_TOKEN", c.ConsoleToken),
 		)
-		admissionCommand := []string{"/app/sidecar", "admission"}
-		if c.SyncRuntimeSecret != "" && c.ConsoleURL != "" {
-			// A required Secret key can still be empty after rotation. Check the
-			// actual pod environment before the sidecar can skip quota admission.
-			admissionCommand = append([]string{"/bin/sh", "-c",
-				`: "${CONSOLE_TOKEN:?error - CONSOLE_TOKEN must be nonempty}"; exec "$@"`, "admission"},
-				admissionCommand...)
-		}
 		initContainers = append(initContainers, v1.Container{
 			Name:            "admission",
 			Image:           c.SidecarImage,
 			ImagePullPolicy: sidecarImagePullPolicy,
-			Command:         admissionCommand,
+			Command:         []string{"/app/sidecar", "admission"},
 			Env:             admissionEnv,
 			VolumeMounts:    []v1.VolumeMount{serviceAccountTokenMount},
 			Resources:       smallResources(),
@@ -489,10 +481,10 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		if (pc.Cron || authorized) && c.NangoAPIHost != "" && c.NangoSecretKey != "" {
 			oauthEnv = append(oauthEnv,
 				v1.EnvVar{Name: "NANGO_API_HOST", Value: c.NangoAPIHost},
-				checkedByInit(c.syncCredential("NANGO_SECRET_KEY", "SYNCCTL_NANGO_SECRET_KEY", c.NangoSecretKey)),
+				optionalKeyRef(c.syncCredential("NANGO_SECRET_KEY", "SYNCCTL_NANGO_SECRET_KEY", c.NangoSecretKey)),
 			)
 			if pkg == "airbyte/source-google-ads" {
-				oauthEnv = append(oauthEnv, checkedByInit(c.syncCredential("GOOGLE_ADS_DEVELOPER_TOKEN", "SYNCCTL_GOOGLE_ADS_DEVELOPER_TOKEN", c.GoogleAdsDeveloperToken)))
+				oauthEnv = append(oauthEnv, optionalKeyRef(c.syncCredential("GOOGLE_ADS_DEVELOPER_TOKEN", "SYNCCTL_GOOGLE_ADS_DEVELOPER_TOKEN", c.GoogleAdsDeveloperToken)))
 			}
 		}
 		oauthMounts := []v1.VolumeMount{configMount, sharedMount}
@@ -558,7 +550,7 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		} else if pc.Inline != nil {
 			optionsJSON = string(pc.Inline.Options)
 		}
-		loadEnv = append(loadEnv, v1.EnvVar{Name: "OPTIONS_JSON", Value: optionsJSON}, checkedByInit(c.syncDatabaseEnv()))
+		loadEnv = append(loadEnv, v1.EnvVar{Name: "OPTIONS_JSON", Value: optionsJSON}, optionalKeyRef(c.syncDatabaseEnv()))
 		initContainers = append(initContainers, v1.Container{
 			Name:            "load-catalog-state",
 			Image:           c.SidecarImage,
@@ -618,7 +610,7 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		// path — some destinations rely on it).
 		for _, key := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"} {
 			if v := envOrEmpty(key); v != "" {
-				sidecarEnv = append(sidecarEnv, c.syncCredential(key, key, v))
+				sidecarEnv = append(sidecarEnv, optionalKeyRef(c.syncCredential(key, key, v)))
 			}
 		}
 		if v := envOrEmpty("AWS_DEFAULT_REGION"); v != "" {

@@ -54,3 +54,32 @@ func TestLeaseRenewalAfterDelayedStartup(t *testing.T) {
 		}
 	}
 }
+
+func TestQuotaTokenRotation(t *testing.T) {
+	if os.Getenv("TEST_QUOTA_TOKEN") == "1" {
+		runQuotaCheck()
+		return
+	}
+	for _, tc := range []struct {
+		mode, token  string
+		status, exit int
+	}{
+		{"true", "", 200, 2},
+		{"true", "rotated", 401, 2},
+		{"true", "valid", 503, 0},
+		{"false", "inline", 401, 0},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		cmd := exec.Command(os.Args[0], "-test.run=^TestQuotaTokenRotation$")
+		cmd.Env = []string{"TEST_QUOTA_TOKEN=1", "SYNC_RUNTIME_SECRET_ENABLED=" + tc.mode, "CONSOLE_URL=" + server.URL,
+			"CONSOLE_TOKEN=" + tc.token, "WORKSPACE_ID=ws", "SYNC_ID=sync", "PACKAGE=test", "PACKAGE_VERSION=1"}
+		out, err := cmd.CombinedOutput()
+		server.Close()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.exit {
+			t.Fatalf("mode=%s status=%d expected exit %d, got %v %q", tc.mode, tc.status, tc.exit, err, out)
+		}
+	}
+}

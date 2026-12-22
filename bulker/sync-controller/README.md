@@ -125,7 +125,7 @@ Request body:
 
 ### Kubernetes credentials for ordinary sync pods
 
-Set `SYNCCTL_SYNC_RUNTIME_SECRET` to a Secret in the sync pod namespace. Supply the same keys to the controller (for example, via its `envFrom`). The controller uses individual `secretKeyRef` entries for configured credentials. Empty optional settings do not require keys. The database URL must be nonempty. With Secret references and a Console URL configured, admission requires a nonempty Console token. The init container checks the value at startup using `/bin/sh`, which custom sidecar images must provide. Leaving this setting empty preserves inline values for existing installations. Use Secret references in production.
+Set `SYNCCTL_SYNC_RUNTIME_SECRET` to a Secret in the sync pod namespace. Supply the same keys to the controller (for example, via its `envFrom`). The controller uses individual `secretKeyRef` entries for configured credentials. Empty optional settings do not require keys. The database URL must be nonempty. With Secret references and a Console URL configured, admission requires a nonempty Console token. Admission stops on HTTP 401 in Secret mode. Console outages still allow reads. Deploy the matching sidecar before enabling the setting. Leaving this setting empty preserves inline values for existing installations. Use Secret references in production.
 
 | Consumer | Keys in the Secret |
 | --- | --- |
@@ -133,7 +133,7 @@ Set `SYNCCTL_SYNC_RUNTIME_SECRET` to a Secret in the sync pod namespace. Supply 
 | Admission | `SYNCCTL_CONSOLE_TOKEN` |
 | OAuth refresh with Nango configured | `SYNCCTL_NANGO_SECRET_KEY` and, for `airbyte/source-google-ads`, `SYNCCTL_GOOGLE_ADS_DEVELOPER_TOKEN` |
 | Sidecar with ClickHouse logging | `SYNCCTL_CLICKHOUSE_PASSWORD`, `SYNCCTL_CLICKHOUSE_URL` if configured |
-| Read sidecar with AWS credentials | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
+| Read sidecar with optional AWS credentials | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
 
 The source and discovery containers receive no platform Secret references. OAuth refresh still prepares the connector's own credentials in its configuration. Reverse ETL uses the separate `SYNCCTL_REVERSE_RUNTIME_SECRET`.
 
