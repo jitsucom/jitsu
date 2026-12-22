@@ -171,6 +171,9 @@ const (
 	// sharedDestinationConfigPath is where an oauth-refresh older than DESTINATION_CONFIG_PATH writes the destination
 	// config. In a Pod from this template, the file must never exist.
 	sharedDestinationConfigPath = "/shared/" + destinationConfigFile
+	// destinationGuardTerminationLog is Kubernetes' default termination message path, set explicitly because the
+	// guard writes to it: the task record copies a terminated container's message (accumulatePodStatus).
+	destinationGuardTerminationLog = "/dev/termination-log"
 )
 
 // sidecarImagePullPolicy is shared by every container that runs the sidecar image. oauth-refresh writes the
@@ -458,14 +461,19 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		// was written to /shared. Only an oauth-refresh from a sidecar image older than this template does that (it
 		// ignores DESTINATION_CONFIG_PATH). Failing closed turns that version mismatch into a visible error instead
 		// of a sync that succeeds while the connector can read the destination's credentials.
+		// It runs on the sidecar image, which already sees /shared, and mounts /shared read-only: the check needs no
+		// other image or write access next to the source's credentials. The message goes to the termination log too,
+		// which the task record keeps after the Pod is deleted.
 		initContainers = append(initContainers, v1.Container{
-			Name:  destinationGuardContainerName,
-			Image: "alpine",
+			Name:            destinationGuardContainerName,
+			Image:           c.SidecarImage,
+			ImagePullPolicy: sidecarImagePullPolicy,
 			Command: []string{"sh", "-c", fmt.Sprintf(
-				`if [ -e %[1]s ]; then echo "%[1]s exists: the sidecar image (%[2]s) is older than syncctl and does not support DESTINATION_CONFIG_PATH. Update the sidecar image." >&2; exit 1; fi`,
-				sharedDestinationConfigPath, c.SidecarImage)},
-			VolumeMounts: []v1.VolumeMount{sharedMount},
-			Resources:    smallResources(),
+				`if [ -e %[1]s ]; then msg="ERROR: %[1]s exists: the sidecar image (%[2]s) is older than syncctl and does not support DESTINATION_CONFIG_PATH. Update the sidecar image."; echo "$msg" >&2; echo "$msg" > %[3]s; exit 1; fi`,
+				sharedDestinationConfigPath, c.SidecarImage, destinationGuardTerminationLog)},
+			TerminationMessagePath: destinationGuardTerminationLog,
+			VolumeMounts:           []v1.VolumeMount{{Name: sharedMount.Name, MountPath: sharedMount.MountPath, ReadOnly: true}},
+			Resources:              smallResources(),
 		})
 	}
 

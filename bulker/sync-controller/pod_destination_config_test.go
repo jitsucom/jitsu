@@ -165,8 +165,15 @@ func TestReadPodsGuardAgainstAnOlderOAuthRefresh(t *testing.T) {
 			switch {
 			case c.Name == destinationGuardContainerName:
 				guard = i
-				if len(c.VolumeMounts) != 1 || c.VolumeMounts[0].Name != "shared" {
-					t.Errorf("%s: %s must mount only shared, got %+v", name, c.Name, c.VolumeMounts)
+				if len(c.VolumeMounts) != 1 || c.VolumeMounts[0].Name != "shared" || !c.VolumeMounts[0].ReadOnly {
+					t.Errorf("%s: %s must mount only shared, read-only, got %+v", name, c.Name, c.VolumeMounts)
+				}
+				// No other image next to the source's credentials in /shared: the guard runs on the sidecar image.
+				if c.Image != reverseTestConfig().SidecarImage {
+					t.Errorf("%s: %s runs %q, want the sidecar image", name, c.Name, c.Image)
+				}
+				if c.TerminationMessagePath != destinationGuardTerminationLog {
+					t.Errorf("%s: %s termination message path = %q, want %q", name, c.Name, c.TerminationMessagePath, destinationGuardTerminationLog)
 				}
 				if !strings.Contains(strings.Join(c.Command, " "), sharedDestinationConfigPath) {
 					t.Errorf("%s: %s does not check %s: %v", name, c.Name, sharedDestinationConfigPath, c.Command)
@@ -214,13 +221,24 @@ func TestDestinationGuardCommand(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		script := strings.ReplaceAll(cmd[2], "/shared/", dir+"/")
+		termLog := filepath.Join(t.TempDir(), "termination-log")
+		script := strings.ReplaceAll(strings.ReplaceAll(cmd[2], "/shared/", dir+"/"), destinationGuardTerminationLog, termLog)
 		out, err := exec.Command("sh", "-c", script).CombinedOutput()
 		if failed := err != nil; failed != tc.wantFail {
 			t.Errorf("%s: guard failed = %t, want %t (output %q)", tc.name, failed, tc.wantFail, out)
 		}
-		if tc.wantFail && !strings.Contains(string(out), "older than syncctl") {
-			t.Errorf("%s: the error must say the sidecar image is older than syncctl, got %q", tc.name, out)
+		msg, _ := os.ReadFile(termLog)
+		if !tc.wantFail {
+			if len(msg) > 0 {
+				t.Errorf("%s: a passing guard must leave no termination message, got %q", tc.name, msg)
+			}
+			continue
+		}
+		// The task record keeps the termination message, and the log filter keeps lines containing "error".
+		for what, text := range map[string]string{"log": string(out), "termination message": string(msg)} {
+			if !strings.HasPrefix(text, "ERROR: ") || !strings.Contains(text, "older than syncctl") {
+				t.Errorf("%s: %s must start with ERROR: and say the sidecar image is older than syncctl, got %q", tc.name, what, text)
+			}
 		}
 	}
 }

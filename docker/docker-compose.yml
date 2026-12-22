@@ -109,6 +109,8 @@ x-syncctl-env: &syncctl-env
   SYNCCTL_SIDECAR_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-postgres-mqf3nzx}@dep-postgres:5432/postgres?search_path=newjitsu
   SYNCCTL_KUBERNETES_CLIENT_CONFIG: ${SYNCCTL_KUBERNETES_CLIENT_CONFIG:-}
   SYNCCTL_KUBERNETES_CONTEXT: ${SYNCCTL_KUBERNETES_CONTEXT:-}
+  # The sidecar must be on the same release as syncctl: read Pods fail at destination-guard otherwise.
+  SYNCCTL_SIDECAR_IMAGE: ${SYNCCTL_SIDECAR_IMAGE:-jitsucom/sidecar:${RELEASE_TAG:-latest}}
 
 # Environment files configuration
 x-env-files: &env-files
