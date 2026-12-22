@@ -150,6 +150,19 @@ class ReverseEtlChartTest(unittest.TestCase):
             # The preflight identity has no Role; the runner's Lease RoleBinding must never land on it.
             (enabled(serviceAccount={"name": "sync-preflight"}), "dedicated service account"),
             (enabled(serviceAccount={"create": False, "name": "sync-preflight"}), "dedicated service account"),
+            # Overridden sync Pod accounts are protected too, whichever way they are set.
+            *[
+                ({**enabled(serviceAccount={"create": create, "name": "my-preflight"}), "env": {scope: {key: "my-preflight"}}},
+                 "dedicated service account")
+                for create in (True, False)
+                for scope, key in (("syncctl", "PREFLIGHT_SERVICE_ACCOUNT"), ("syncctl", "SYNCCTL_PREFLIGHT_SERVICE_ACCOUNT"),
+                                   ("common", "SYNCCTL_PREFLIGHT_SERVICE_ACCOUNT"))
+            ],
+            *[
+                ({**enabled(serviceAccount={"create": create, "name": "my-pods"}), "env": {"syncctl": {"PODS_SERVICE_ACCOUNT": "my-pods"}}},
+                 "dedicated service account")
+                for create in (True, False)
+            ],
             ({**enabled(), "scaling": {"syncctl": {"replicas": 0}}}, "requires scaling.syncctl"),
             (enabled(enabled="true"), "boolean"),
             (enabled(scratchSizeLimit="many"), "scratchSizeLimit"),

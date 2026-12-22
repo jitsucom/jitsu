@@ -58,6 +58,22 @@ other machines. dev-deploy.sh always passes --set projectRoot=...
 {{- default (printf "%s-retl-runner" .Release.Name | trunc 63 | trimSuffix "-") .Values.reverseEtl.serviceAccount.name -}}
 {{- end }}
 
+{{/*
+The value syncctl will use for one of its settings: a SYNCCTL_-prefixed name (env.syncctl, then env.common) wins,
+as syncctl prefers it; otherwise env.syncctl, else the chart's default, which takes precedence over env.common
+(see jitsu-dev.env). Call with (dict "ctx" . "key" "<NAME>" "default" "<value>").
+*/}}
+{{- define "jitsu-dev.syncctlSetting" -}}
+{{- $syncctl := .ctx.Values.env.syncctl | default dict -}}
+{{- $common := .ctx.Values.env.common | default dict -}}
+{{- $prefixed := printf "SYNCCTL_%s" .key -}}
+{{- if hasKey $syncctl $prefixed -}}{{- index $syncctl $prefixed -}}
+{{- else if hasKey $common $prefixed -}}{{- index $common $prefixed -}}
+{{- else if hasKey $syncctl .key -}}{{- index $syncctl .key -}}
+{{- else -}}{{- .default -}}
+{{- end -}}
+{{- end }}
+
 {{/* These settings have one owner: reverseEtl, not generic env overrides. */}}
 {{- define "jitsu-dev.validateReverseEtl" -}}
 {{- range $vars := list .Values.env.common .Values.env.syncctl -}}
@@ -85,8 +101,10 @@ other machines. dev-deploy.sh always passes --set projectRoot=...
 {{- fail "annotate the existing service account externally when create=false" -}}
 {{- end -}}
 {{- end -}}
-{{- if has (include "jitsu-dev.reverseServiceAccount" .) (list "sync-pod" "sync-preflight" "syncctl" "default") -}}
-{{- fail "reverseEtl requires a dedicated service account, not sync-pod/sync-preflight/syncctl/default" -}}
+{{- $pods := include "jitsu-dev.syncctlSetting" (dict "ctx" . "key" "PODS_SERVICE_ACCOUNT" "default" "sync-pod") -}}
+{{- $preflight := include "jitsu-dev.syncctlSetting" (dict "ctx" . "key" "PREFLIGHT_SERVICE_ACCOUNT" "default" "sync-preflight") | default $pods -}}
+{{- if has (include "jitsu-dev.reverseServiceAccount" .) (list "sync-pod" "sync-preflight" "syncctl" "default" $pods $preflight) -}}
+{{- fail (printf "reverseEtl requires a dedicated service account, not sync-pod/sync-preflight/syncctl/default or the sync Pods' accounts (%s, %s)" $pods $preflight) -}}
 {{- end -}}
 {{- end -}}
 {{- end }}
