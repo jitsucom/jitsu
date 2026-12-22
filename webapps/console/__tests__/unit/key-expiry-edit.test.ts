@@ -22,20 +22,28 @@ describe("expiryEdit for ordinary keys: unchanged from before", () => {
 describe("expiryEdit for CLI keys", () => {
   const limit = dayjs("2027-02-20T10:15:00Z");
 
-  it("sends nothing when the picker was not used, so renaming a key at its limit cannot fail", () => {
-    expect(expiryEdit(dayjs(limit), false, { limit })).toEqual({});
+  it("sends a key at its limit back unchanged on a rename, picker used or not", () => {
+    for (const touched of [false, true]) {
+      expect(expiryEdit(dayjs(limit), touched, { limit })).toEqual({ expiresAt: limit.toDate() });
+    }
   });
 
-  it("sends the exact limit for its last allowed day and the end of an earlier day", () => {
-    expect(expiryEdit(dayjs(limit).hour(3), true, { limit })).toEqual({ expiresAt: limit.toDate() });
+  it("sends the end of a same-day pick within the limit, also for a key that expired at midnight", () => {
+    const midnight = dayjs().startOf("day");
+    const later = midnight.add(30, "day");
+    for (const touched of [false, true]) {
+      expect(expiryEdit(midnight, touched, { limit: later })).toEqual({ expiresAt: midnight.endOf("day").toDate() });
+    }
+  });
+
+  it("sends the end of an earlier day", () => {
     const earlier = dayjs("2027-02-10T09:00:00Z");
     expect(expiryEdit(earlier, true, { limit })).toEqual({ expiresAt: earlier.endOf("day").toDate() });
   });
 
-  it("caps at the limit even without a known creation time", () => {
-    const picked = dayjs("2027-02-10T09:00:00Z");
-    expect(expiryEdit(picked, true, {})).toEqual({ expiresAt: picked.endOf("day").toDate() });
-    expect(expiryEdit(picked, false, {})).toEqual({});
+  it("leaves a key with no expiry alone unless the date was cleared", () => {
+    expect(expiryEdit(null, false, { limit })).toEqual({});
+    expect(expiryEdit(null, true, { limit })).toEqual({ expiresAt: null });
   });
 });
 

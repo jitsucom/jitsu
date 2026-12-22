@@ -1,24 +1,21 @@
 import type { Dayjs } from "dayjs";
 
 /**
- * The `expiresAt` part of a key edit. A picked date means the end of that day; a cleared one means no expiry.
+ * The `expiresAt` part of a key edit: the end of the picked day, or null for no expiry, sent on every save as the
+ * editor always did.
  *
- * Ordinary keys behave as the editor always did: the picked date is sent on every save.
- *
- * CLI keys have a maximum expiry, so a save that only renames a key sitting at its limit must not resend a later
- * end-of-day timestamp: for them the expiry is sent only when the date picker was used (`touched`), and the last
- * allowed day is sent as the exact limit.
+ * A CLI key has a maximum expiry, so the end of the picked day is clamped to that limit: resaving a key that sits at
+ * its limit sends the same limit back, and a same-day pick within the limit is sent as usual. A CLI key with no
+ * stored expiry (an older key) sends null only if the user cleared the date; a plain rename leaves it alone, since
+ * the API refuses a CLI key without an expiry.
  */
 export function expiryEdit(
   picked: Dayjs | null,
   touched: boolean,
   cli?: { limit?: Dayjs }
 ): { expiresAt?: Date | null } {
-  if (cli && !touched) {
-    return {};
-  }
   if (!picked) {
-    return { expiresAt: null };
+    return cli && !touched ? {} : { expiresAt: null };
   }
   const endOfDay = picked.endOf("day");
   return { expiresAt: (cli?.limit && endOfDay.isAfter(cli.limit) ? cli.limit : endOfDay).toDate() };

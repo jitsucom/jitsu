@@ -206,7 +206,7 @@ const KeyModal: React.FC<KeyModalProps> = props => {
   // a Dayjs (specific date) or null (never expires).
   const initialEditDate = !isCreate && props.target.expiresAt ? dayjs(props.target.expiresAt) : null;
   const [editDate, setEditDate] = useState<Dayjs | null>(initialEditDate);
-  // Set when the user changes the date picker, so a save without touching it leaves the stored expiry alone.
+  // Set when the user changes the date picker: a CLI key with no stored expiry sends null only if it was cleared.
   const [dateTouched, setDateTouched] = useState(false);
   // A CLI key always expires, at most CLI_KEY_MAX_LIFETIME_DAYS after it was created; the API refuses anything else.
   const isCliKey = !isCreate && effectiveType(props.target) === CLI_KEY_TYPE;
@@ -232,9 +232,8 @@ const KeyModal: React.FC<KeyModalProps> = props => {
       } else {
         // Edit mode: same end-of-day snap as create. The DatePicker is
         // date-only; without this, choosing "today" would mark the key
-        // expired immediately. For a CLI key the expiry is sent only when
-        // the date picker was used, so renaming a key at its limit works, and
-        // its last allowed day is sent as the exact limit.
+        // expired immediately. For a CLI key the date is clamped to its
+        // limit, so resaving a key at its limit sends that limit back.
         await props.onSubmit({
           name: name.trim() || null,
           ...expiryEdit(editDate, dateTouched, isCliKey ? { limit: cliLimit } : undefined),
