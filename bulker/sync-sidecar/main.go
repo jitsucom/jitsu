@@ -292,10 +292,13 @@ func (s *AbstractSideCar) checkJsonRow(json string) bool {
 }
 
 func (s *AbstractSideCar) _log(logger, level, message string) {
-	if shouldLog(strings.ToUpper(level), s.logLevel) {
+	// Bound every line before it reaches stdout, PostgreSQL or ClickHouse: it often carries connector output.
+	message = db.BoundLogLine(message)
+	level = normalizeLevel(level)
+	if shouldLog(level, s.logLevel) {
 		fmt.Printf("%s : %s\n", level, message)
 	}
-	if shouldLog(strings.ToUpper(level), s.dbLogLevel) {
+	if shouldLog(level, s.dbLogLevel) {
 		err := s.sendLog(logger, level, message)
 		if err != nil {
 			fmt.Printf("%s: %v\n", level, err)
@@ -316,6 +319,19 @@ func (s *AbstractSideCar) sendLog(logger, level string, message string) error {
 		return fmt.Errorf("no database pool yet; log line not persisted")
 	}
 	return db.InsertTaskLog(s.dbpool, uuid.New().String(), level, logger, message, s.syncId, s.taskId, time.Now())
+}
+
+// stderrLabels are the sidecar's own fixed labels for a connector's stderr; the log viewer highlights ERRSTD.
+var stderrLabels = map[string]bool{"ERRSTD": true, "STDERR": true}
+
+// normalizeLevel keeps only the known log levels and the sidecar's stderr labels. A connector log's level comes from
+// the connector, so any other value, of any size, is logged and stored as INFO instead of being passed through.
+func normalizeLevel(level string) string {
+	upper := strings.ToUpper(level)
+	if _, ok := logLevels[upper]; ok || stderrLabels[upper] {
+		return upper
+	}
+	return "INFO"
 }
 
 func shouldLog(level string, enabledLevel string) bool {
