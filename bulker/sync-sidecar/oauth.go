@@ -42,9 +42,10 @@ import (
 //	                                    {package, version, authorized, credentials}
 //	  destinationConfig.json          ← persisted destination config
 //
-//	/destination-config/             (read Pods only: the same Secret, this one key,
-//	                                  mounted read-only into the sidecar alone)
-//	  destinationConfig.json          ← what the sidecar reads (DESTINATION_CONFIG_PATH)
+//	/destination-config/             (read Pods only: emptyDir mounted by this init and,
+//	                                  read-only, by the sidecar; never by the source)
+//	  destinationConfig.json          ← snapshot copied from /config by this init
+//	                                    (DESTINATION_CONFIG_PATH)
 //
 //	/shared/                         (emptyDir, read-write; the source container mounts it)
 //	  config.json                     ← unwrapped airbyte config (this init writes it):
@@ -56,18 +57,45 @@ import (
 //	  discover.jsonl                  ← (optional) written by discover init
 //
 // The sidecar reads catalog and state from /shared (CONFIGS_PATH) and the
-// destination config from its own mount; the source reads /shared/config.json.
+// destination config from /destination-config; the source reads /shared/config.json.
 const (
 	configInDir   = "/config"
 	configOutDir  = "/shared"
 	configInPath  = configInDir + "/serviceConfig.json"
 	configOutPath = configOutDir + "/config.json"
+	destInPath    = configInDir + "/destinationConfig.json"
 	jitsuManaged  = "JITSU_MANAGED"
 )
 
+// destinationConfigOutPath is where oauth-refresh snapshots the destination config. Pod templates set
+// DESTINATION_CONFIG_PATH to a volume only the sidecar reads, never /shared, which the source container mounts.
+// A template from before that variable gets the old location, which its sidecar still reads.
+func destinationConfigOutPath() string {
+	if p := os.Getenv("DESTINATION_CONFIG_PATH"); p != "" {
+		return p
+	}
+	return configOutDir + "/destinationConfig.json"
+}
+
+// copyDestinationConfig snapshots the destination config at Pod start, so an in-place update of the Secret during
+// the run cannot change where an already-started read delivers. A missing input (spec, check and discover Pods
+// have none) is not an error: the sidecar reports it if a read needs it.
+func copyDestinationConfig(inPath, outPath string) error {
+	dest, err := os.ReadFile(inPath)
+	if err != nil {
+		logging.Warnf("[oauth] reading %s: %v (a read will fail later)", inPath, err)
+		return nil
+	}
+	return os.WriteFile(outPath, dest, 0o644)
+}
+
 func runOAuthRefresh() {
-	// destinationConfig.json is not copied to /shared: the source container mounts /shared, and it must not read the
-	// destination's config. The sidecar reads it from its own mount (DESTINATION_CONFIG_PATH, set by the pod template).
+	destOut := destinationConfigOutPath()
+	if err := copyDestinationConfig(destInPath, destOut); err != nil {
+		logging.Errorf("[oauth] writing %s: %v", destOut, err)
+		os.Exit(1)
+	}
+
 	in, err := os.ReadFile(configInPath)
 	if err != nil {
 		logging.Errorf("[oauth] reading %s: %v", configInPath, err)

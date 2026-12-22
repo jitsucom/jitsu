@@ -6,9 +6,12 @@ import (
 	v1 "k8s.io/api/core/v1"
 )
 
-// volumeHoldsDestinationConfig reports whether a Pod volume can contain destinationConfig.json: the whole per-Pod
-// Secret, or the sidecar's single-key mount of it.
+// volumeHoldsDestinationConfig reports whether a Pod volume can contain destinationConfig.json: the destination
+// snapshot volume, or a Secret volume that projects that key (the whole per-Pod Secret does).
 func volumeHoldsDestinationConfig(vol v1.Volume) bool {
+	if vol.Name == destinationConfigVolumeName {
+		return true
+	}
 	if vol.Secret == nil {
 		return false
 	}
@@ -45,10 +48,8 @@ func TestSourceContainersCannotReachDestinationConfig(t *testing.T) {
 					t.Errorf("%s: source-image container %q can read the destination config through %q", name, c.Name, m.Name)
 				}
 			}
-			for _, e := range c.Env {
-				if e.Name == "DESTINATION_CONFIG_PATH" {
-					t.Errorf("%s: source-image container %q is told where the destination config is", name, c.Name)
-				}
+			if _, ok := envValue(c, "DESTINATION_CONFIG_PATH"); ok {
+				t.Errorf("%s: source-image container %q is told where the destination config is", name, c.Name)
 			}
 		}
 	}
@@ -57,7 +58,8 @@ func TestSourceContainersCannotReachDestinationConfig(t *testing.T) {
 	}
 }
 
-func TestOnlyTheReadSidecarMountsDestinationConfig(t *testing.T) {
+func TestReadPodsSnapshotDestinationConfigForTheSidecarOnly(t *testing.T) {
+	want := destinationConfigDir + "/" + destinationConfigFile
 	for name, pod := range tokenPodVariants() {
 		var vol *v1.Volume
 		for i := range pod.Spec.Volumes {
@@ -71,14 +73,10 @@ func TestOnlyTheReadSidecarMountsDestinationConfig(t *testing.T) {
 			}
 			continue
 		}
-		if vol == nil || vol.Secret == nil {
-			t.Fatalf("%s: read Pod has no %q Secret volume", name, destinationConfigVolumeName)
-		}
-		if vol.Secret.SecretName != "config" {
-			t.Errorf("%s: %q volume reads Secret %q, want the per-Pod Secret %q", name, destinationConfigVolumeName, vol.Secret.SecretName, "config")
-		}
-		if len(vol.Secret.Items) != 1 || vol.Secret.Items[0].Key != destinationConfigFile || vol.Secret.Items[0].Path != destinationConfigFile {
-			t.Errorf("%s: %q volume must project %s alone, got %+v", name, destinationConfigVolumeName, destinationConfigFile, vol.Secret.Items)
+		// An emptyDir snapshot, not the Secret: an in-place Secret update during the run must not change the
+		// destination of a read that has already started.
+		if vol == nil || vol.EmptyDir == nil || vol.Secret != nil {
+			t.Fatalf("%s: read Pod needs an emptyDir %q volume, got %+v", name, destinationConfigVolumeName, vol)
 		}
 		for _, c := range allContainers(pod) {
 			var mount *v1.VolumeMount
@@ -87,24 +85,27 @@ func TestOnlyTheReadSidecarMountsDestinationConfig(t *testing.T) {
 					mount = &c.VolumeMounts[i]
 				}
 			}
-			if c.Name != "sidecar" {
+			path, hasEnv := envValue(c, "DESTINATION_CONFIG_PATH")
+			switch c.Name {
+			case "oauth-refresh":
+				// Writes the snapshot.
+				if mount == nil || mount.ReadOnly || mount.MountPath != destinationConfigDir {
+					t.Errorf("%s: oauth-refresh must mount %q writable at %s, got %+v", name, destinationConfigVolumeName, destinationConfigDir, mount)
+				}
+				if !hasEnv || path != want {
+					t.Errorf("%s: oauth-refresh must have DESTINATION_CONFIG_PATH=%s, got %q", name, want, path)
+				}
+			case "sidecar":
+				if mount == nil || !mount.ReadOnly || mount.MountPath != destinationConfigDir {
+					t.Errorf("%s: sidecar must mount %q read-only at %s, got %+v", name, destinationConfigVolumeName, destinationConfigDir, mount)
+				}
+				if !hasEnv || path != want {
+					t.Errorf("%s: sidecar must have DESTINATION_CONFIG_PATH=%s, got %q", name, want, path)
+				}
+			default:
 				if mount != nil {
-					t.Errorf("%s: container %q mounts the destination config; only the sidecar may", name, c.Name)
+					t.Errorf("%s: container %q mounts the destination config; only oauth-refresh and the sidecar may", name, c.Name)
 				}
-				continue
-			}
-			if mount == nil || !mount.ReadOnly || mount.MountPath != destinationConfigDir {
-				t.Errorf("%s: sidecar must mount %q read-only at %s, got %+v", name, destinationConfigVolumeName, destinationConfigDir, mount)
-			}
-			want := destinationConfigDir + "/" + destinationConfigFile
-			found := false
-			for _, e := range c.Env {
-				if e.Name == "DESTINATION_CONFIG_PATH" {
-					found = e.Value == want
-				}
-			}
-			if !found {
-				t.Errorf("%s: sidecar must have DESTINATION_CONFIG_PATH=%s", name, want)
 			}
 		}
 	}

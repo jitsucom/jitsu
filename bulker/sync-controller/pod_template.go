@@ -166,6 +166,10 @@ const (
 	destinationConfigFile       = "destinationConfig.json"
 )
 
+// destinationConfigPathEnv tells oauth-refresh where to write the destination config snapshot and the sidecar where
+// to read it. Without it (a template from before this variable), both use /shared/destinationConfig.json.
+var destinationConfigPathEnv = v1.EnvVar{Name: "DESTINATION_CONFIG_PATH", Value: destinationConfigDir + "/" + destinationConfigFile}
+
 // needsAdmission reports whether the admission init container (quota +
 // lease) should run. Only `read` gates on admission — spec/check/discover
 // are independent of per-sync leasing & quota.
@@ -412,20 +416,26 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 	if pc.needsOauthRefresh() {
 		// oauth-refresh: reads /config/serviceConfig.json, unwraps `credentials`
 		// (calling Nango first when authorized=true) and writes the airbyte
-		// config to /shared/config.json. It does not copy destinationConfig.json:
-		// /shared is mounted by the source, so the sidecar reads it from its own mount.
+		// config to /shared/config.json. For reads it also snapshots
+		// destinationConfig.json into the private destination volume
+		// (DESTINATION_CONFIG_PATH), never into /shared, which the source mounts.
 		oauthEnv := append([]v1.EnvVar{}, baseEnv...)
 		oauthEnv = append(oauthEnv,
 			v1.EnvVar{Name: "NANGO_API_HOST", Value: c.NangoAPIHost},
 			v1.EnvVar{Name: "NANGO_SECRET_KEY", Value: c.NangoSecretKey},
 			v1.EnvVar{Name: "GOOGLE_ADS_DEVELOPER_TOKEN", Value: c.GoogleAdsDeveloperToken},
 		)
+		oauthMounts := []v1.VolumeMount{configMount, sharedMount}
+		if pc.needsDestinationConfig() {
+			oauthEnv = append(oauthEnv, destinationConfigPathEnv)
+			oauthMounts = append(oauthMounts, v1.VolumeMount{Name: destinationConfigVolumeName, MountPath: destinationConfigDir})
+		}
 		initContainers = append(initContainers, v1.Container{
 			Name:         "oauth-refresh",
 			Image:        c.SidecarImage,
 			Command:      []string{"/app/sidecar", "oauth-refresh"},
 			Env:          oauthEnv,
-			VolumeMounts: []v1.VolumeMount{configMount, sharedMount},
+			VolumeMounts: oauthMounts,
 			Resources:    smallResources(),
 		})
 	}
@@ -588,18 +598,13 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 	if pc.needsLeaseRenewal() {
 		sidecarVolumeMounts = append(sidecarVolumeMounts, serviceAccountTokenMount)
 	}
-	if pc.needsDestinationConfig() && secretName != "" {
-		// Only the sidecar delivers to the destination, so only the sidecar gets its config: one key of the per-Pod
-		// Secret, read-only. It is never copied to /shared, which the source container mounts.
-		volumes = append(volumes, v1.Volume{Name: destinationConfigVolumeName, VolumeSource: v1.VolumeSource{Secret: &v1.SecretVolumeSource{
-			SecretName: secretName,
-			Items:      []v1.KeyToPath{{Key: destinationConfigFile, Path: destinationConfigFile}},
-			// A Secret without the key (a misconfiguration) still starts the Pod; the sidecar then reports
-			// "destination config file ... doesn't exist", as it did before.
-			Optional: ptr.To(true),
-		}}})
+	if pc.needsDestinationConfig() {
+		// A private snapshot of the destination config: oauth-refresh copies it from the Secret at Pod start, and only
+		// the sidecar reads it. An emptyDir, not the Secret itself, so an in-place Secret update during the run cannot
+		// change the destination of a read that has already started. The source and discover containers never mount it.
+		volumes = append(volumes, v1.Volume{Name: destinationConfigVolumeName, VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}})
 		sidecarVolumeMounts = append(sidecarVolumeMounts, v1.VolumeMount{Name: destinationConfigVolumeName, MountPath: destinationConfigDir, ReadOnly: true})
-		sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "DESTINATION_CONFIG_PATH", Value: destinationConfigDir + "/" + destinationConfigFile})
+		sidecarEnv = append(sidecarEnv, destinationConfigPathEnv)
 	}
 
 	sourceCommand := pc.sourceCommand()

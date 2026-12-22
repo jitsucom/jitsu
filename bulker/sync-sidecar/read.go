@@ -1014,8 +1014,8 @@ func (s *ReadSideCar) loadCatalog() error {
 }
 
 // destinationConfigPath returns where the sidecar reads the destination config. Sync Pods set DESTINATION_CONFIG_PATH
-// to a mount only the sidecar has, so the source container, which shares /shared, never sees the destination's
-// config. Without it, the file sits with catalog.json and state.json.
+// to the snapshot oauth-refresh writes into a volume the source container never mounts. Without it (a template from
+// before that variable), oauth-refresh writes the file next to catalog.json and state.json, and it is read there.
 func destinationConfigPath() string {
 	if p := os.Getenv("DESTINATION_CONFIG_PATH"); p != "" {
 		return p
