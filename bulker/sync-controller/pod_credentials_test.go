@@ -230,7 +230,7 @@ func TestAdmissionRejectsEmptySecretToken(t *testing.T) {
 			cmd.Env = []string{"CONSOLE_TOKEN=" + token}
 			out, err := cmd.CombinedOutput()
 			if token == "" {
-				if err == nil || !bytes.Contains(out, []byte("CONSOLE_TOKEN")) {
+				if err == nil || !bytes.Contains(out, []byte("error - CONSOLE_TOKEN must be nonempty")) {
 					t.Fatalf("empty token did not stop admission: %v %q", err, out)
 				}
 			} else if err != nil || string(out) != "admission\n" {
