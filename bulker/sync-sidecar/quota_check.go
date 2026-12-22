@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/jitsucom/bulker/jitsubase/logging"
 	"github.com/jitsucom/bulker/jitsubase/utils"
@@ -100,7 +99,10 @@ func runQuotaCheck() {
 	consoleURL := strings.TrimRight(os.Getenv("CONSOLE_URL"), "/")
 	consoleToken := os.Getenv("CONSOLE_TOKEN")
 	secretMode := os.Getenv("SYNC_RUNTIME_SECRET_ENABLED") == "true"
-	if secretMode && consoleURL != "" && (strings.TrimSpace(consoleToken) == "" || strings.IndexFunc(consoleToken, unicode.IsControl) >= 0) {
+	// Reject bytes that net/http would report as a transport error. HTTP
+	// header values permit horizontal tabs but no other ASCII controls.
+	invalidHeader := strings.IndexFunc(consoleToken, func(r rune) bool { return r < 0x20 && r != '\t' || r == 0x7f }) >= 0
+	if secretMode && consoleURL != "" && (strings.TrimSpace(consoleToken) == "" || invalidHeader) {
 		logging.Errorf("[quota-check] CONSOLE_TOKEN is empty or contains control characters")
 		os.Exit(2)
 	}

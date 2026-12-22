@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/jitsucom/bulker/jitsubase/utils"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -621,7 +622,9 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		password := c.syncCredential("CLICKHOUSE_PASSWORD", "SYNCCTL_CLICKHOUSE_PASSWORD", c.ClickhousePassword)
 		if c.ClickhouseURL != "" {
 			// A password in the URL takes precedence over the separate key.
-			password = optionalKeyRef(password)
+			if parsed, err := utils.ParseClickhouseURL(c.ClickhouseURL); err == nil && parsed.Password != "" {
+				password = optionalKeyRef(password)
+			}
 			sidecarEnv = append(sidecarEnv, c.syncCredential("CLICKHOUSE_URL", "SYNCCTL_CLICKHOUSE_URL", c.ClickhouseURL))
 		}
 		if c.ClickhouseHost != "" {

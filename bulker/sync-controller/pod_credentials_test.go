@@ -122,13 +122,21 @@ func TestSyncRuntimeSecretOverrides(t *testing.T) {
 		t.Fatal("missing runtime check for empty database Secret")
 	}
 	cfg.SidecarDatabaseURL = "marker-sidecar-db"
-	cfg.ClickhouseURL = "marker-ch-url"
-	pod = buildSyncPodTemplate(cfg, pc, "job-config")
-	for _, e := range container(t, pod.Spec, "sidecar").Env {
-		if e.Name == "CLICKHOUSE_PASSWORD" && (e.ValueFrom == nil || e.ValueFrom.SecretKeyRef == nil || e.ValueFrom.SecretKeyRef.Optional == nil || !*e.ValueFrom.SecretKeyRef.Optional) {
-			t.Error("a fallback password must not block a ClickHouse URL with credentials")
+	for url, optional := range map[string]bool{"https://user:marker-password@host/db": true, "https://host/db": false} {
+		cfg.ClickhouseURL = url
+		pod = buildSyncPodTemplate(cfg, pc, "job-config")
+		assertNoInlineCredentials(t, pod)
+		var ref *v1.SecretKeySelector
+		for _, e := range container(t, pod.Spec, "sidecar").Env {
+			if e.Name == "CLICKHOUSE_PASSWORD" && e.ValueFrom != nil {
+				ref = e.ValueFrom.SecretKeyRef
+			}
+		}
+		if ref == nil || (ref.Optional != nil && *ref.Optional) != optional {
+			t.Errorf("expected ClickHouse password optional=%t", optional)
 		}
 	}
+	cfg.ClickhouseURL = "marker-ch-url"
 	cfg.ClickhousePassword = ""
 	pod = buildSyncPodTemplate(cfg, pc, "job-config")
 	assertNoInlineCredentials(t, pod)
