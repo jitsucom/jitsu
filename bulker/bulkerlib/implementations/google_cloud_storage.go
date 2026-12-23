@@ -3,6 +3,7 @@ package implementations
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	types2 "github.com/jitsucom/bulker/bulkerlib/types"
@@ -11,7 +12,6 @@ import (
 	"github.com/jitsucom/bulker/jitsubase/logging"
 	"github.com/jitsucom/bulker/jitsubase/utils"
 	"io"
-	"strings"
 	"time"
 
 	"go.uber.org/atomic"
@@ -68,27 +68,57 @@ func (gc *GoogleConfig) Validate() error {
 		if err != nil {
 			return fmt.Errorf("Malformed google keyFile: %v", err)
 		}
-		// Pin to a service-account credential type: WithCredentials{JSON,File}
-		// are deprecated because they accept ANY credential config, so a
-		// customer-supplied keyFile could be an external_account /
-		// impersonated_service_account config that fetches tokens from an
-		// attacker-controlled URL. WithAuthCredentials* + ServiceAccount
-		// rejects those.
-		gc.Credentials = option.WithAuthCredentialsJSON(option.ServiceAccount, b)
+		return gc.setServiceAccount(b)
 	case string:
 		if keyFile == "" || keyFile == "workload_identity" {
 			return errors.New("Google keyFile is required parameter (ambient/workload_identity credentials are not permitted)")
 		}
-		if strings.Contains(keyFile, "{") {
-			gc.Credentials = option.WithAuthCredentialsJSON(option.ServiceAccount, []byte(keyFile))
-		} else {
-			gc.Credentials = option.WithAuthCredentialsFile(option.ServiceAccount, keyFile)
-		}
+		return gc.setServiceAccount([]byte(keyFile))
 	default:
 		return errors.New("Google key_file must be string or json object")
 	}
 
 	return nil
+}
+
+func (gc *GoogleConfig) setServiceAccount(keyFile []byte) error {
+	key, err := serviceAccountKey(keyFile)
+	if err != nil {
+		return err
+	}
+	gc.Credentials = option.WithAuthCredentialsJSON(option.ServiceAccount, key)
+	return nil
+}
+
+const googleTokenURL = "https://oauth2.googleapis.com/token"
+
+// serviceAccountKey returns a clean copy of a customer's service account key.
+//
+// The option.ServiceAccount type is not enough: the auth library used by the storage and
+// BigQuery clients ignores it and follows the "type" inside the JSON. Types other than
+// service_account can read files on this host, call any URL or use the host's own identity.
+//
+// Only known fields are copied, because the library matches names in any letter case and a
+// second "Type" would override the checked one. The token endpoint is always Google's, since
+// the library sends a signed request to whatever address the key names.
+func serviceAccountKey(keyFile []byte) ([]byte, error) {
+	var key map[string]any
+	if err := json.Unmarshal(keyFile, &key); err != nil {
+		return nil, errors.New("Google keyFile must be a service account key in JSON format")
+	}
+	if key["type"] != "service_account" {
+		return nil, errors.New("Google keyFile must be a service account key (\"type\": \"service_account\")")
+	}
+	if domain := key["universe_domain"]; domain != nil && domain != "" && domain != "googleapis.com" {
+		return nil, errors.New("Google keyFile has an unsupported universe_domain")
+	}
+	clean := map[string]any{"type": "service_account", "token_uri": googleTokenURL}
+	for _, field := range []string{"project_id", "private_key_id", "private_key", "client_email", "client_id"} {
+		if value, ok := key[field].(string); ok {
+			clean[field] = value
+		}
+	}
+	return json.Marshal(clean)
 }
 
 type GoogleCloudStorage struct {

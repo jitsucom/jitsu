@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -98,6 +99,40 @@ func (f FirebaseSource) Spec(logTracker airbyte.LogTracker) (*airbyte.ConnectorS
 	}, nil
 }
 
+// newFirebaseApp accepts only a service account key and always gets tokens from Google.
+// The library ignores option.ServiceAccount on some paths and follows the "type" in the JSON,
+// and other types can read local files or call any URL. Known fields are copied one by one
+// because the library matches names in any letter case.
+// Keep in line with serviceAccountKey in bulkerlib/implementations/google_cloud_storage.go.
+func newFirebaseApp(ctx context.Context, cfg FirebaseConfig) (*firebase.App, error) {
+	key, err := serviceAccountKey([]byte(cfg.ServiceAccountKey))
+	if err != nil {
+		return nil, err
+	}
+	return firebase.NewApp(ctx, &firebase.Config{ProjectID: cfg.ProjectID},
+		option.WithAuthCredentialsJSON(option.ServiceAccount, key))
+}
+
+func serviceAccountKey(raw []byte) ([]byte, error) {
+	var key map[string]any
+	if err := json.Unmarshal(raw, &key); err != nil {
+		return nil, errors.New("service account key must be in JSON format")
+	}
+	if key["type"] != "service_account" {
+		return nil, errors.New(`service account key must have "type": "service_account"`)
+	}
+	if domain := key["universe_domain"]; domain != nil && domain != "" && domain != "googleapis.com" {
+		return nil, errors.New("service account key has an unsupported universe_domain")
+	}
+	clean := map[string]any{"type": "service_account", "token_uri": "https://oauth2.googleapis.com/token"}
+	for _, field := range []string{"project_id", "private_key_id", "private_key", "client_email", "client_id"} {
+		if value, ok := key[field].(string); ok {
+			clean[field] = value
+		}
+	}
+	return json.Marshal(clean)
+}
+
 func (f FirebaseSource) Check(srcCfgPath string, logTracker airbyte.LogTracker) error {
 	if err := logTracker.Log(airbyte.LogLevelDebug, "validating api connection"); err != nil {
 		return err
@@ -110,9 +145,7 @@ func (f FirebaseSource) Check(srcCfgPath string, logTracker airbyte.LogTracker) 
 
 	ctx := context.Background()
 
-	app, err := firebase.NewApp(ctx,
-		&firebase.Config{ProjectID: srcCfg.ProjectID},
-		option.WithAuthCredentialsJSON(option.ServiceAccount, []byte(srcCfg.ServiceAccountKey)))
+	app, err := newFirebaseApp(ctx, srcCfg)
 	if err != nil {
 		return err
 	}
@@ -148,9 +181,7 @@ func (f FirebaseSource) Discover(srcCfgPath string, logTracker airbyte.LogTracke
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute*3)
 	defer cancel()
 
-	app, err := firebase.NewApp(ctx,
-		&firebase.Config{ProjectID: srcCfg.ProjectID},
-		option.WithAuthCredentialsJSON(option.ServiceAccount, []byte(srcCfg.ServiceAccountKey)))
+	app, err := newFirebaseApp(ctx, srcCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -321,9 +352,7 @@ func (f FirebaseSource) Read(sourceCfgPath string, prevStatePath string, configu
 
 	ctx := context.Background()
 
-	app, err := firebase.NewApp(ctx,
-		&firebase.Config{ProjectID: srcCfg.ProjectID},
-		option.WithAuthCredentialsJSON(option.ServiceAccount, []byte(srcCfg.ServiceAccountKey)))
+	app, err := newFirebaseApp(ctx, srcCfg)
 	if err != nil {
 		return err
 	}
