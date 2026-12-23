@@ -1,6 +1,8 @@
 package sql
 
 import (
+	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"regexp"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 // pgParamName is what libpq and pgx accept as a connection parameter name: a plain identifier, or dot-separated
@@ -121,4 +124,22 @@ func parsePgConfig(connectionString string) (*pgx.ConnConfig, error) {
 	safe := *parseErr
 	safe.ConnString = "connection settings"
 	return nil, &safe
+}
+
+// pgConnector does what sql.Open("pgx", connectionString) does, with the errors of parsePgConfig. It parses the string
+// for every connection, so that a replaced CA file of the deployment (PGSSLROOTCERT) is read again.
+type pgConnector struct {
+	connectionString string
+}
+
+func (c pgConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	config, err := parsePgConfig(c.connectionString)
+	if err != nil {
+		return nil, err
+	}
+	return stdlib.GetConnector(*config).Connect(ctx)
+}
+
+func (c pgConnector) Driver() driver.Driver {
+	return stdlib.GetDefaultDriver()
 }

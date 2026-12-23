@@ -343,3 +343,36 @@ func TestPostgresErrorsDoNotRepeatSecrets(t *testing.T) {
 	require.ErrorContains(t, err, "connect_timeout")
 	require.NotContains(t, err.Error(), "SECRET")
 }
+
+func TestPostgresClientCertificateWithSystemCA(t *testing.T) {
+	newConfig := func(mode string) *PostgresConfig {
+		return &PostgresConfig{
+			DataSourceConfig: DataSourceConfig{Parameters: map[string]string{"sslrootcert": "system"}},
+			SSLConfig:        SSLConfig{SSLMode: mode, SSLClientCert: "-----BEGIN CERTIFICATE-----", SSLClientKey: "-----BEGIN PRIVATE KEY-----"},
+		}
+	}
+	config := newConfig(SSLModeVerifyFull)
+	require.NoError(t, ProcessSSL(t.TempDir(), config))
+	require.Equal(t, "system", config.Parameters["sslrootcert"])
+	require.NotEmpty(t, config.Parameters["sslcert"])
+	require.NotEmpty(t, config.Parameters["sslkey"])
+
+	require.ErrorContains(t, ProcessSSL(t.TempDir(), newConfig(SSLModeVerifyCA)), "sslServerCA")
+}
+
+func TestPgConnectorReadsTheDeploymentCAForEveryConnection(t *testing.T) {
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	t.Setenv("PGSSLROOTCERT", ca)
+	connectionString, err := pgConnectionString([]pgSetting{{"host", "127.0.0.1"}, {"port", "1"}, {"user", "u"}}, map[string]string{"sslmode": "require"})
+	require.NoError(t, err)
+	connector := pgConnector{connectionString}
+	_, err = connector.Connect(context.Background())
+	require.ErrorContains(t, err, "unable to read CA file")
+
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	require.NoError(t, os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600))
+	_, err = connector.Connect(context.Background())
+	require.ErrorContains(t, err, "connect")
+	require.NotContains(t, err.Error(), "CA file")
+}

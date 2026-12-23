@@ -45,7 +45,7 @@ func TestDuckDBColumnTypesOption(t *testing.T) {
 		require.NoError(t, err)
 		return d.validateOptions([]bulker.StreamOption{option})
 	}
-	for _, name := range []string{"text", "VARCHAR(255)", "DECIMAL(18, 2)", "DECIMAL (18,2)", "double precision", "DECIMAL(18,  2)", "decimal ( 18 ,\t2 )", "timestamp(6) with time zone", "INTEGER[]", " INTEGER [ 3 ][] ", "INTEGER ARRAY", "character varying(10)", "TIMESTAMP WITHOUT TIME ZONE"} {
+	for _, name := range []string{"text", "VARCHAR(255)", "DECIMAL(18, 2)", "DECIMAL (18,2)", "double precision", "DECIMAL(18,  2)", "decimal ( 18 ,\t2 )", "timestamp(6) with time zone", "INTEGER[]", " INTEGER [ 3 ][] ", "INTEGER ARRAY", "character varying(10)", "CHAR VARYING(10)", "NCHAR VARYING(10)", "national character varying(10)", "TIMESTAMP WITHOUT TIME ZONE"} {
 		require.NoError(t, check(name), name)
 	}
 	for _, name := range []string{"text); SELECT 1; --", "text, b text", "text DEFAULT (1)", "text DEFAULT abs(1)", "bigint CHECK (0)", "text PRIMARY KEY", "text\n", "text\n[]", "text array DEFAULT (1)", "text [abs(1)]", "text 'a'", `STRUCT("a" int)`} {

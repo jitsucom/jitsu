@@ -211,11 +211,7 @@ func NewPostgres(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 			//log only what identifies the destination: the password is a customer secret, and
 			//the connection parameters are free-form enough to carry one too (sslpassword, options, ...)
 			logging.Infof("[%s] connecting: %s:%d db=%s schema=%s", bulkerConfig.Id, config.Host, config.Port, config.Db, config.Schema)
-			pgxConfig, err := parsePgConfig(connectionString)
-			if err != nil {
-				return nil, err
-			}
-			dataSource := stdlib.OpenDB(*pgxConfig)
+			dataSource := sql.OpenDB(pgConnector{connectionString})
 			if err := dataSource.PingContext(ctx); err != nil {
 				_ = dataSource.Close()
 				return nil, err
@@ -667,12 +663,16 @@ type SSLConfig struct {
 
 // ValidateSSL returns err if the ssl configuration is invalid
 func (sc *SSLConfig) ValidateSSL() error {
+	return sc.validateSSL(false)
+}
+
+func (sc *SSLConfig) validateSSL(systemCA bool) error {
 	if sc == nil {
 		return fmt.Errorf("ssl config is required")
 	}
 
 	if sc.SSLMode == SSLModeVerifyCA || sc.SSLMode == SSLModeVerifyFull {
-		if sc.SSLServerCA == "" {
+		if sc.SSLServerCA == "" && !systemCA {
 			return fmt.Errorf("'sslServerCA' is required parameter for sslMode '%s'", sc.SSLMode)
 		}
 
@@ -688,7 +688,9 @@ func (sc *SSLConfig) ValidateSSL() error {
 // enriches input DataSourceConfig parameters with SSL config
 // ssl configuration must be PEM content
 func ProcessSSL(dir string, dsc *PostgresConfig) error {
-	if err := dsc.ValidateSSL(); err != nil {
+	// the system CA pool is a CA too, and the driver checks the host name with it
+	systemCA := dsc.SSLMode == SSLModeVerifyFull && dsc.SSLServerCA == "" && dsc.Parameters["sslrootcert"] == "system"
+	if err := dsc.validateSSL(systemCA); err != nil {
 		return err
 	}
 
@@ -708,11 +710,13 @@ func ProcessSSL(dir string, dsc *PostgresConfig) error {
 		}
 		return nil
 	case SSLModeVerifyCA, SSLModeVerifyFull:
-		serverCAPath, err := getSSLFilePath("server_ca", dir, dsc.SSLServerCA)
-		if err != nil {
-			return fmt.Errorf("error saving server_ca: %v", err)
+		if !systemCA {
+			serverCAPath, err := getSSLFilePath("server_ca", dir, dsc.SSLServerCA)
+			if err != nil {
+				return fmt.Errorf("error saving server_ca: %v", err)
+			}
+			dsc.Parameters["sslrootcert"] = serverCAPath
 		}
-		dsc.Parameters["sslrootcert"] = serverCAPath
 
 		if dsc.SSLClientCert == "" {
 			return nil

@@ -31,7 +31,7 @@ import (
 // Nothing may follow the type, because clauses like DEFAULT can call functions.
 // Types from the columnTypes option become a part of SQL statements, and DuckDB runs them inside
 // this process, where SQL can read local files.
-var duckDBTypeName = regexp.MustCompile(`(?i)^[ \t]*(?:[a-z][a-z0-9_]*|double[ \t]+precision|character[ \t]+varying)(?:[ \t]*\([ \t]*[0-9]+(?:[ \t]*,[ \t]*[0-9]+)?[ \t]*\))?(?:[ \t]+with(?:out)?[ \t]+time[ \t]+zone)?(?:[ \t]+array)?(?:[ \t]*\[[ \t]*[0-9]*[ \t]*\])*[ \t]*$`)
+var duckDBTypeName = regexp.MustCompile(`(?i)^[ \t]*(?:[a-z][a-z0-9_]*|double[ \t]+precision|bit[ \t]+varying|(?:national[ \t]+)?n?char(?:acter)?(?:[ \t]+varying)?)(?:[ \t]*\([ \t]*[0-9]+(?:[ \t]*,[ \t]*[0-9]+)?[ \t]*\))?(?:[ \t]+with(?:out)?[ \t]+time[ \t]+zone)?(?:[ \t]+array)?(?:[ \t]*\[[ \t]*[0-9]*[ \t]*\])*[ \t]*$`)
 
 func init() {
 	bulker.RegisterBulker(DuckDBBulkerTypeId, NewDuckDB)
