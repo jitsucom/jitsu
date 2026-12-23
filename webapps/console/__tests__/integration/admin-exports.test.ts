@@ -151,6 +151,33 @@ describe("admin config exports (JITSU-181)", () => {
     }
   });
 
+  it("exports for bulker and syncs use the workspace id as the external id of IAM destinations", async () => {
+    const { workspace } = await seedWorkspace();
+    const prisma = deps().prisma;
+    const create = (type: string, config: Prisma.InputJsonValue) =>
+      prisma.configurationObject.create({ data: { workspaceId: workspace.id, type, config } });
+    const stream = await create("stream", { name: "site" });
+    const service = await create("service", { name: "source", package: "airbyte/source-github", version: "1.0.0" });
+    const s3 = { destinationType: "s3", bucket: "b", region: "us-east-1", externalID: "other" };
+    const iam = await create("destination", { ...s3, name: "iam", authenticationMethod: "iam", roleARN: "arn" });
+    const keys = await create("destination", { ...s3, name: "keys", authenticationMethod: "accessKey" });
+    const link = (fromId: string, toId: string, type: string) =>
+      prisma.configurationObjectLink.create({ data: { workspaceId: workspace.id, fromId, toId, type, data: {} } });
+    const iamLink = await link(stream.id, iam.id, "push");
+    const keysLink = await link(stream.id, keys.id, "push");
+    const iamSync = await link(service.id, iam.id, "sync");
+
+    const connections = new Map((await runExport("bulker-connections")).map(r => [r.id, r.credentials]));
+    for (const id of [iamLink.id, iam.id]) {
+      expect(connections.get(id)).toMatchObject({ roleARN: "arn", externalID: workspace.id });
+    }
+    for (const id of [keysLink.id, keys.id]) {
+      expect(connections.get(id)).toMatchObject({ externalID: "other" });
+    }
+    const sync = (await runExport("syncs")).find(r => r.id === iamSync.id);
+    expect(sync.destination).toMatchObject({ roleARN: "arn", externalID: workspace.id });
+  });
+
   it("rotor-connections: link rows carry options+optionsHash, destination rows carry neither, all conform", async () => {
     const { workspace } = await seedWorkspace();
     const prisma = deps().prisma;
