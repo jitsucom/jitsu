@@ -31,7 +31,7 @@ import (
 // Nothing may follow the type, because clauses like DEFAULT can call functions.
 // Types from the columnTypes option become a part of SQL statements, and DuckDB runs them inside
 // this process, where SQL can read local files.
-var duckDBTypeName = regexp.MustCompile(`(?i)^(?:[a-z][a-z0-9_]*|double precision|character varying)(?: ?\([0-9]+(?:, ?[0-9]+)?\))?(?: with(?:out)? time zone)?(?:\[[0-9]*\])*$`)
+var duckDBTypeName = regexp.MustCompile(`(?i)^[ \t]*(?:[a-z][a-z0-9_]*|double[ \t]+precision|character[ \t]+varying)(?:[ \t]*\([ \t]*[0-9]+(?:[ \t]*,[ \t]*[0-9]+)?[ \t]*\))?(?:[ \t]+with(?:out)?[ \t]+time[ \t]+zone)?(?:[ \t]+array)?(?:[ \t]*\[[ \t]*[0-9]*[ \t]*\])*[ \t]*$`)
 
 func init() {
 	bulker.RegisterBulker(DuckDBBulkerTypeId, NewDuckDB)
@@ -104,7 +104,9 @@ func duckDBDsn(config *DuckDBConfig) (string, error) {
 	params := url.Values{}
 	for k, v := range config.Parameters {
 		switch k {
-		case "motherduck_token", "custom_user_agent", "timezone":
+		case "motherduck_token", "custom_user_agent", "timezone",
+			"attach_mode", "saas_mode", "session_name", "session_hint", "dbinstance_inactivity_ttl", "connection_timeout",
+			"motherduck_attach_mode", "motherduck_saas_mode", "motherduck_session_name", "motherduck_session_hint", "motherduck_dbinstance_inactivity_ttl":
 			params.Set(k, v)
 		default:
 			return "", fmt.Errorf("unsupported MotherDuck connection parameter %q", k)
@@ -113,6 +115,10 @@ func duckDBDsn(config *DuckDBConfig) (string, error) {
 	connectionString := "md:" + config.Db
 	if len(params) > 0 {
 		connectionString += "?" + params.Encode()
+	}
+	// the driver parses it the same way, and its error repeats the whole string with the token
+	if _, err := url.Parse(connectionString); err != nil {
+		return "", errors.New("MotherDuck database name contains unsupported characters")
 	}
 	return connectionString, nil
 }

@@ -14,12 +14,12 @@ func duckDBTestConfig(db string, params map[string]string) *DuckDBConfig {
 }
 
 func TestDuckDBDsnEscapesAllowedParameters(t *testing.T) {
-	dsn, err := duckDBDsn(duckDBTestConfig("my_db", map[string]string{"motherduck_token": "a&b=c", "timezone": "UTC"}))
+	dsn, err := duckDBDsn(duckDBTestConfig("my_db", map[string]string{"motherduck_token": "a&b=c", "timezone": "UTC", "attach_mode": "single"}))
 	require.NoError(t, err)
 	parsed, err := url.Parse(dsn)
 	require.NoError(t, err)
 	require.Equal(t, "my_db", parsed.Opaque)
-	require.Equal(t, url.Values{"motherduck_token": {"a&b=c"}, "timezone": {"UTC"}}, parsed.Query())
+	require.Equal(t, url.Values{"motherduck_token": {"a&b=c"}, "timezone": {"UTC"}, "attach_mode": {"single"}}, parsed.Query())
 }
 
 func TestDuckDBDsnRejectsOptionsInDatabaseName(t *testing.T) {
@@ -44,10 +44,10 @@ func TestDuckDBColumnTypesOption(t *testing.T) {
 		require.NoError(t, err)
 		return d.validateOptions([]bulker.StreamOption{option})
 	}
-	for _, name := range []string{"text", "VARCHAR(255)", "DECIMAL(18, 2)", "DECIMAL (18,2)", "double precision", "timestamp(6) with time zone", "INTEGER[]", "character varying(10)", "TIMESTAMP WITHOUT TIME ZONE"} {
+	for _, name := range []string{"text", "VARCHAR(255)", "DECIMAL(18, 2)", "DECIMAL (18,2)", "double precision", "DECIMAL(18,  2)", "decimal ( 18 ,\t2 )", "timestamp(6) with time zone", "INTEGER[]", " INTEGER [ 3 ][] ", "INTEGER ARRAY", "character varying(10)", "TIMESTAMP WITHOUT TIME ZONE"} {
 		require.NoError(t, check(name), name)
 	}
-	for _, name := range []string{"text); SELECT 1; --", "text, b text", "text DEFAULT (1)", "text DEFAULT abs(1)", "bigint CHECK (0)", "text PRIMARY KEY", "text\n", "text 'a'", `STRUCT("a" int)`} {
+	for _, name := range []string{"text); SELECT 1; --", "text, b text", "text DEFAULT (1)", "text DEFAULT abs(1)", "bigint CHECK (0)", "text PRIMARY KEY", "text\n", "text\n[]", "text array DEFAULT (1)", "text [abs(1)]", "text 'a'", `STRUCT("a" int)`} {
 		require.Error(t, check(name), name)
 	}
 	require.Error(t, check([]string{"text", "text); SELECT 1; --"}))
@@ -78,4 +78,14 @@ func TestDuckDBOptionNamesIgnoreCase(t *testing.T) {
 	_, err = lowerCaseKeys(map[string]string{"motherduck_token": "secret-one", "MotherDuck_Token": "secret-two"})
 	require.ErrorContains(t, err, "motherduck_token")
 	require.NotContains(t, err.Error(), "secret")
+}
+
+func TestDuckDBErrorsDoNotRepeatTheToken(t *testing.T) {
+	for _, db := range []string{"my_db\n", "/%zz"} {
+		_, err := NewDuckDB(bulker.Config{Id: "d", BulkerType: DuckDBBulkerTypeId, DestinationConfig: map[string]any{
+			"motherduckToken": "SECRET", "database": db, "defaultSchema": "main",
+		}})
+		require.ErrorContains(t, err, "database name", db)
+		require.NotContains(t, err.Error(), "SECRET")
+	}
 }

@@ -1,10 +1,14 @@
 package sql
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // pgParamName is what libpq and pgx accept as a connection parameter name: a plain identifier, or dot-separated
@@ -41,12 +45,16 @@ func quotePgValue(value string) string {
 var pgClientParams = map[string]bool{
 	"host": true, "hostaddr": true, "port": true, "user": true, "password": true, "database": true, "dbname": true,
 	"passfile": true, "service": true, "servicefile": true,
-	"sslcert": true, "sslkey": true, "sslrootcert": true, "sslpassword": true,
-	"krbspn": true, "krbsrvname": true, "target_session_attrs": true,
+	"sslcert": true, "sslkey": true, "sslrootcert": true,
+	"krbspn": true, "krbsrvname": true,
 }
 
 func checkPgParameters(params map[string]string) error {
-	for name := range params {
+	for name, value := range params {
+		if name == "sslrootcert" && value == "system" {
+			// the system CA pool, not a file
+			continue
+		}
 		if pgClientParams[strings.ToLower(name)] {
 			return fmt.Errorf("connection parameter %q can't be set in \"parameters\"", name)
 		}
@@ -89,4 +97,20 @@ func pgConnectionString(settings []pgSetting, params map[string]string) (string,
 		parts = append(parts, s.Name+"="+quotePgValue(s.Value))
 	}
 	return strings.Join(parts, " "), nil
+}
+
+// parsePgConfig parses a connection string. The error of the driver repeats the string, and hides a password only up to
+// the first quote in it, so the string is taken out and the reason is kept.
+func parsePgConfig(connectionString string) (*pgx.ConnConfig, error) {
+	config, err := pgx.ParseConfig(connectionString)
+	if err == nil {
+		return config, nil
+	}
+	var parseErr *pgconn.ParseConfigError
+	if !errors.As(err, &parseErr) {
+		return nil, errors.New("invalid connection settings")
+	}
+	safe := *parseErr
+	safe.ConnString = "connection settings"
+	return nil, &safe
 }

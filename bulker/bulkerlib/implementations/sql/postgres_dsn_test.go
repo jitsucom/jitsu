@@ -2,8 +2,12 @@ package sql
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -171,7 +175,7 @@ func TestPostgresDatabaseNameCannotAddAHost(t *testing.T) {
 }
 
 func TestPostgresRejectsClientSideParameters(t *testing.T) {
-	for _, name := range []string{"passfile", "servicefile", "sslcert", "SSLKey", "sslrootcert", "host", "password", "target_session_attrs"} {
+	for _, name := range []string{"passfile", "servicefile", "sslcert", "SSLKey", "sslrootcert", "host", "password"} {
 		_, err := NewPostgres(bulker.Config{Id: "p", BulkerType: PostgresBulkerTypeId, DestinationConfig: map[string]any{
 			"host": "127.0.0.1", "port": 1, "database": "db", "username": "u", "password": "p", "defaultSchema": "public",
 			"parameters": map[string]string{name: "private-value"},
@@ -179,7 +183,7 @@ func TestPostgresRejectsClientSideParameters(t *testing.T) {
 		require.ErrorContains(t, err, "can't be set", name)
 		require.NotContains(t, err.Error(), "private-value")
 	}
-	require.NoError(t, checkPgParameters(map[string]string{"sslmode": "require", "application_name": "x", "pg_trgm.similarity_threshold": "1"}))
+	require.NoError(t, checkPgParameters(map[string]string{"sslmode": "require", "application_name": "x", "target_session_attrs": "read-write", "sslrootcert": "system", "pg_trgm.similarity_threshold": "1"}))
 }
 
 func TestPgConnectionStringIgnoresThePasswordFileOfThisHost(t *testing.T) {
@@ -288,4 +292,51 @@ func TestRedshiftAcceptsTypedConfig(t *testing.T) {
 		_, err := NewRedshift(bulker.Config{Id: "r", BulkerType: RedshiftBulkerTypeId, DestinationConfig: destinationConfig})
 		require.ErrorContains(t, err, "connect")
 	}
+}
+
+func TestPostgresAcceptsEncryptedClientKey(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	template := &x509.Certificate{SerialNumber: big.NewInt(1)}
+	cert, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	require.NoError(t, err)
+	//nolint:staticcheck // the format the driver reads
+	block, err := x509.EncryptPEMBlock(rand.Reader, "RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(key), []byte("pass"), x509.PEMCipherAES256)
+	require.NoError(t, err)
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert}))
+
+	config := &PostgresConfig{
+		DataSourceConfig: DataSourceConfig{Parameters: map[string]string{"sslpassword": "pass"}},
+		SSLConfig:        SSLConfig{SSLMode: SSLModeVerifyFull, SSLServerCA: certPEM, SSLClientCert: certPEM, SSLClientKey: string(pem.EncodeToMemory(block))},
+	}
+	require.NoError(t, checkPgParameters(config.Parameters))
+	require.NoError(t, ProcessSSL(t.TempDir(), config))
+	require.Len(t, parsePg(t, baseSettings(), config.Parameters).TLSConfig.Certificates, 1)
+}
+
+func TestPostgresDoesNotChangeTheConfigOfTheCaller(t *testing.T) {
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+	config := PostgresConfig{
+		DataSourceConfig: DataSourceConfig{Host: "127.0.0.1", Port: 1, Db: "db", Username: "u", Password: "p", Schema: "public",
+			Parameters: map[string]string{"application_name": "test"}},
+		SSLConfig: SSLConfig{SSLMode: SSLModeVerifyFull, SSLServerCA: caPEM},
+	}
+	for range 2 {
+		p, err := NewPostgres(bulker.Config{Id: "p", BulkerType: PostgresBulkerTypeId, DestinationConfig: config})
+		require.ErrorContains(t, err, "connect")
+		require.NoError(t, p.(*Postgres).Close())
+		require.Equal(t, map[string]string{"application_name": "test"}, config.Parameters)
+	}
+}
+
+func TestPostgresErrorsDoNotRepeatSecrets(t *testing.T) {
+	config := PostgresConfig{DataSourceConfig: DataSourceConfig{
+		Host: "127.0.0.1", Port: 1, Db: "db", Username: "u", Password: "pw'SECRET one", Schema: "public",
+		Parameters: map[string]string{"sslpassword": "pp'SECRET two", "connect_timeout": "soon"},
+	}}
+	_, err := NewPostgres(bulker.Config{Id: "p", BulkerType: PostgresBulkerTypeId, DestinationConfig: config})
+	require.ErrorContains(t, err, "connect_timeout")
+	require.NotContains(t, err.Error(), "SECRET")
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path"
@@ -14,7 +15,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/cloudsqlconn"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	bulker "github.com/jitsucom/bulker/bulkerlib"
@@ -110,6 +110,8 @@ func NewPostgres(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 	if err := checkPgParameters(config.Parameters); err != nil {
 		return nil, err
 	}
+	// a typed config shares this map with the caller, who may use it again: don't add our settings to theirs
+	config.Parameters = maps.Clone(config.Parameters)
 	//create tmp dir for ssl certs if any
 	tmpDir, err := os.MkdirTemp("", "postgres_"+bulkerConfig.Id)
 	if err != nil && (config.SSLMode == "verify-ca" || config.SSLMode == "verify-full") {
@@ -178,9 +180,9 @@ func NewPostgres(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 			if err != nil {
 				return nil, fmt.Errorf("invalid connection config: %v", err)
 			}
-			pgxConfig, err := pgx.ParseConfig(connectionString)
+			pgxConfig, err := parsePgConfig(connectionString)
 			if err != nil {
-				return nil, fmt.Errorf("failed to parse dsn: %v", err)
+				return nil, err
 			}
 			pgxConfig.DialFunc = func(ctx context.Context, network, instance string) (net.Conn, error) {
 				return dialer.Dial(ctx, cfg.InstanceConnectionName, cloudsqlconn.WithPSC())
@@ -209,10 +211,11 @@ func NewPostgres(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 			//log only what identifies the destination: the password is a customer secret, and
 			//the connection parameters are free-form enough to carry one too (sslpassword, options, ...)
 			logging.Infof("[%s] connecting: %s:%d db=%s schema=%s", bulkerConfig.Id, config.Host, config.Port, config.Db, config.Schema)
-			dataSource, err := sql.Open("pgx", connectionString)
+			pgxConfig, err := parsePgConfig(connectionString)
 			if err != nil {
 				return nil, err
 			}
+			dataSource := stdlib.OpenDB(*pgxConfig)
 			if err := dataSource.PingContext(ctx); err != nil {
 				_ = dataSource.Close()
 				return nil, err

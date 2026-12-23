@@ -22,6 +22,7 @@ import (
 
 	"github.com/ClickHouse/ch-go/compress"
 	"github.com/andybalholm/brotli"
+	bulker "github.com/jitsucom/bulker/bulkerlib"
 	"github.com/stretchr/testify/require"
 )
 
@@ -265,5 +266,18 @@ func TestClickHouseErrorsAreValidText(t *testing.T) {
 			_, _ = w.Write(text)
 		})
 		require.ErrorContains(t, err, "Code: 27. got ? and ?", compression)
+	}
+}
+
+func TestClickHouseErrorsDoNotRepeatThePassword(t *testing.T) {
+	for _, bad := range []map[string]any{{"database": "db\n"}, {"database": "%zz"}, {"hosts": []string{"a b"}}, {"parameters": map[string]string{"dial_timeout": "x\n"}},
+		{"parameters": map[string]string{"http_proxy": "http://user:SECRET/x@proxy:3128"}}, {"parameters": map[string]string{"http_proxy": "http://user:SECRET@proxy:bad"}}} {
+		config := map[string]any{"protocol": "https", "hosts": []string{"127.0.0.1:1"}, "username": "u", "password": "SECRET", "database": "db"}
+		for k, v := range bad {
+			config[k] = v
+		}
+		_, err := NewClickHouse(bulker.Config{Id: "c", BulkerType: ClickHouseBulkerTypeId, DestinationConfig: config})
+		require.ErrorContains(t, err, "invalid ClickHouse connection settings")
+		require.NotContains(t, err.Error(), "SECRET")
 	}
 }

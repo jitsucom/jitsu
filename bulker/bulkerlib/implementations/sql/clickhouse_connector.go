@@ -8,8 +8,11 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/ClickHouse/ch-go/compress"
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -39,6 +42,14 @@ type clickHouseConnector struct {
 func newClickHouseConnector(dsn string) (driver.Connector, error) {
 	options, err := clickhouse.ParseDSN(dsn)
 	if err != nil {
+		// this error repeats the whole string with the password: keep only the reason
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = fmt.Errorf("invalid ClickHouse connection settings: %w", urlErr.Err)
+		} else if strings.Contains(err.Error(), "http_proxy") {
+			// the address of a proxy can have a password too, and even the reason can repeat a part of it
+			err = errors.New("invalid ClickHouse connection settings: http_proxy is not a valid URL")
+		}
 		return nil, err
 	}
 	options.ClientInfo.Comment = []string{"database/sql"}
