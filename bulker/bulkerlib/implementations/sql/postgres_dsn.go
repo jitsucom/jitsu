@@ -36,6 +36,28 @@ func quotePgValue(value string) string {
 	return b.String()
 }
 
+// pgClientParams are connection parameters handled by the driver on this host. They select local
+// files or replace the destination's own host and credentials, so a destination can't set them.
+var pgClientParams = map[string]bool{
+	"host": true, "hostaddr": true, "port": true, "user": true, "password": true, "database": true, "dbname": true,
+	"passfile": true, "service": true, "servicefile": true,
+	"sslcert": true, "sslkey": true, "sslrootcert": true, "sslpassword": true,
+	"krbspn": true, "krbsrvname": true, "target_session_attrs": true,
+}
+
+func checkPgParameters(params map[string]string) error {
+	for name := range params {
+		if pgClientParams[strings.ToLower(name)] {
+			return fmt.Errorf("connection parameter %q can't be set in \"parameters\"", name)
+		}
+	}
+	return nil
+}
+
+// pgNoLocalFiles overrides the driver's defaults, which read a password file and client
+// certificates from this host's home directory or environment.
+var pgNoLocalFiles = []pgSetting{{"passfile", ""}, {"sslcert", ""}, {"sslkey", ""}, {"sslrootcert", ""}}
+
 // pgConnectionString builds a libpq keyword/value connection string from the given settings in order, followed by the
 // extra parameters in name order. Every value is quoted; a parameter name that is not a plain identifier, or a value
 // with a NUL byte (which libpq cannot carry), is an error.
@@ -45,7 +67,8 @@ func pgConnectionString(settings []pgSetting, params map[string]string) (string,
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	all := append([]pgSetting{}, settings...)
+	all := append([]pgSetting{}, pgNoLocalFiles...)
+	all = append(all, settings...)
 	for _, name := range names {
 		all = append(all, pgSetting{Name: name, Value: params[name]})
 	}

@@ -3,6 +3,8 @@ package sql
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -163,4 +165,40 @@ func TestPostgresDatabaseNameCannotAddAHost(t *testing.T) {
 	// the server answered, so the connection went to the configured host
 	require.Contains(t, err.Error(), "does not exist")
 	require.NotContains(t, err.Error(), "attacker.example:")
+}
+
+func TestPostgresRejectsClientSideParameters(t *testing.T) {
+	for _, name := range []string{"passfile", "servicefile", "sslcert", "SSLKey", "sslrootcert", "host", "password", "target_session_attrs"} {
+		_, err := NewPostgres(bulker.Config{Id: "p", BulkerType: PostgresBulkerTypeId, DestinationConfig: map[string]any{
+			"host": "127.0.0.1", "port": 1, "database": "db", "username": "u", "password": "p", "defaultSchema": "public",
+			"parameters": map[string]string{name: "private-value"},
+		}})
+		require.ErrorContains(t, err, "can't be set", name)
+		require.NotContains(t, err.Error(), "private-value")
+	}
+	require.NoError(t, checkPgParameters(map[string]string{"sslmode": "require", "application_name": "x", "pg_trgm.similarity_threshold": "1"}))
+}
+
+func TestPgConnectionStringIgnoresThePasswordFileOfThisHost(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "pgpass")
+	require.NoError(t, os.WriteFile(file, []byte("*:*:*:*:hostsecret\n"), 0600))
+	t.Setenv("PGPASSFILE", file)
+	settings := baseSettings()
+	settings[4].Value = ""
+	require.Empty(t, parsePg(t, settings, nil).Password)
+}
+
+func TestSSLConfigAcceptsOnlyPEMContent(t *testing.T) {
+	dir := t.TempDir()
+	for _, payload := range []string{"/etc/hosts", "relative/path", ""} {
+		_, err := getSSLFilePath("server_ca", dir, payload)
+		require.ErrorContains(t, err, "PEM", payload)
+	}
+	pem := "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n"
+	path, err := getSSLFilePath("server_ca", dir, pem)
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(dir, "server_ca"), path)
+	content, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, pem, string(content))
 }

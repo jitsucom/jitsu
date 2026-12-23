@@ -58,6 +58,12 @@ type RedshiftConfig struct {
 }
 
 func (cfg *RedshiftConfig) Sanitize() {
+	// Driver settings, not destination settings. The config parser still fills them by field name,
+	// and they can replace the assumed role with the identity of this host.
+	cfg.Params = nil
+	cfg.SecretsARN = ""
+	cfg.SharedConfigProfile = ""
+	cfg.SessionToken = ""
 	if cfg.AuthenticationMethod == "iam" {
 		cfg.AccessKeyID = ""
 		cfg.SecretAccessKey = ""
@@ -121,6 +127,8 @@ func (cfg *RedshiftConfig) Validate() error {
 		if cfg.ExternalID == "" {
 			return errors.New("externalID is required")
 		}
+	} else {
+		return errors.New("unsupported authenticationMethod")
 	}
 	return nil
 }

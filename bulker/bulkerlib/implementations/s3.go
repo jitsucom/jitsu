@@ -74,6 +74,8 @@ func (s3c *S3Config) Sanitize() {
 	if s3c.AuthenticationMethod == "iam" {
 		s3c.AccessKeyID = ""
 		s3c.SecretAccessKey = ""
+		// Requests carry temporary credentials for the assumed role: send them to AWS only.
+		s3c.Endpoint = ""
 	} else {
 		s3c.RoleARN = ""
 		s3c.ExternalID = ""

@@ -3,6 +3,7 @@ package sql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -104,6 +105,9 @@ func NewPostgres(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 		return nil, fmt.Errorf("failed to parse destination config: %v", err)
 	}
 	if err := config.Validate(); err != nil {
+		return nil, err
+	}
+	if err := checkPgParameters(config.Parameters); err != nil {
 		return nil, err
 	}
 	//create tmp dir for ssl certs if any
@@ -682,7 +686,7 @@ func (sc *SSLConfig) ValidateSSL() error {
 
 // ProcessSSL serializes SSL payload (ca, client cert, key) into files
 // enriches input DataSourceConfig parameters with SSL config
-// ssl configuration might be file path as well as string content
+// ssl configuration must be PEM content
 func ProcessSSL(dir string, dsc *PostgresConfig) error {
 	dsc.ValidateSSL()
 
@@ -721,11 +725,11 @@ func ProcessSSL(dir string, dsc *PostgresConfig) error {
 	return nil
 }
 
-// getSSLFilePath checks if input payload is filepath - returns it
-// otherwise write payload as a file and returns abs file path
+// getSSLFilePath writes PEM content to a file and returns its path. Paths are not accepted:
+// they would select files of this host.
 func getSSLFilePath(name, dir, payload string) (string, error) {
-	if path.IsAbs(payload) {
-		return payload, nil
+	if !strings.Contains(payload, "-----BEGIN ") {
+		return "", errors.New("PEM content is expected")
 	}
 
 	filepath := path.Join(dir, name)
