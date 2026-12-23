@@ -326,7 +326,7 @@ importers:
         version: 5.10.1
       jest:
         specifier: ^30.5.2
-        version: 30.5.2(@types/node@22.20.3)(babel-plugin-macros@3.1.0)(ts-node@10.9.2(@swc/core@1.15.2(@swc/helpers@0.5.23))(@types/node@22.20.3)(typescript@5.6.3))
+        version: 30.5.2(@types/node@26.0.0)(babel-plugin-macros@3.1.0)(ts-node@10.9.2(@swc/core@1.15.2(@swc/helpers@0.5.23))(@types/node@26.0.0)(typescript@5.6.3))
       json5:
         specifier: ^2.1.0
         version: 2.2.3
@@ -341,7 +341,7 @@ importers:
         version: 11.14.0
       ts-jest:
         specifier: ^29.4.15
-        version: 29.4.15(@babel/core@7.29.7)(@jest/transform@30.5.2)(@jest/types@30.5.1)(babel-jest@30.5.2(@babel/core@7.29.7))(jest-util@30.5.1)(jest@30.5.2(@types/node@22.20.3)(babel-plugin-macros@3.1.0)(ts-node@10.9.2(@swc/core@1.15.2(@swc/helpers@0.5.23))(@types/node@22.20.3)(typescript@5.6.3)))(typescript@5.6.3)
+        version: 29.4.15(@babel/core@7.29.7)(@jest/transform@30.5.2)(@jest/types@30.5.1)(babel-jest@30.5.2(@babel/core@7.29.7))(jest-util@30.5.1)(jest@30.5.2(@types/node@26.0.0)(babel-plugin-macros@3.1.0)(ts-node@10.9.2(@swc/core@1.15.2(@swc/helpers@0.5.23))(@types/node@26.0.0)(typescript@5.6.3)))(typescript@5.6.3)
       tslib:
         specifier: 'catalog:'
         version: 2.8.1
@@ -671,10 +671,10 @@ importers:
         version: 9.1.2(eslint@9.39.4(jiti@2.6.1))
       jest:
         specifier: ^30.5.2
-        version: 30.5.2(@types/node@26.0.0)(babel-plugin-macros@3.1.0)(ts-node@10.9.2(@swc/core@1.15.2(@swc/helpers@0.5.23))(@types/node@26.0.0)(typescript@5.6.3))
+        version: 30.5.2(@types/node@22.20.3)(babel-plugin-macros@3.1.0)(ts-node@10.9.2(@swc/core@1.15.2(@swc/helpers@0.5.23))(@types/node@22.20.3)(typescript@5.6.3))
       ts-jest:
         specifier: ^29.4.15
-        version: 29.4.15(@babel/core@7.29.7)(@jest/transform@30.5.2)(@jest/types@30.5.1)(babel-jest@30.5.2(@babel/core@7.29.7))(jest-util@30.5.1)(jest@30.5.2(@types/node@26.0.0)(babel-plugin-macros@3.1.0)(ts-node@10.9.2(@swc/core@1.15.2(@swc/helpers@0.5.23))(@types/node@26.0.0)(typescript@5.6.3)))(typescript@5.6.3)
+        version: 29.4.15(@babel/core@7.29.7)(@jest/transform@30.5.2)(@jest/types@30.5.1)(babel-jest@30.5.2(@babel/core@7.29.7))(jest-util@30.5.1)(jest@30.5.2(@types/node@22.20.3)(babel-plugin-macros@3.1.0)(ts-node@10.9.2(@swc/core@1.15.2(@swc/helpers@0.5.23))(@types/node@22.20.3)(typescript@5.6.3)))(typescript@5.6.3)
       tslib:
         specifier: 'catalog:'
         version: 2.8.1
@@ -861,6 +861,9 @@ importers:
       ioredis:
         specifier: ^5.9.2
         version: 5.10.1
+      ip2location-nodejs:
+        specifier: ^9.8.0
+        version: 9.8.0
       json5:
         specifier: ^2.2.3
         version: 2.2.3
@@ -5981,6 +5984,11 @@ packages:
   csv-parse@7.0.3:
     resolution: {integrity: sha512-YFd3QM/yo17vH91L1IOZuvl09zM0zEEtdfTcOCKWcMdM++MNaQSyp09slXyFCLaPXvHstQFx/xC8myiFHSMUvw==}
 
+  csv-parser@3.2.1:
+    resolution: {integrity: sha512-v8RPMSglouR9od735SnwSxLBbCJqEPSbgm1R5qfr8yIiMUCEFjox56kRZid0SvgHJEkxeIEu3+a9QS3YRh7CuA==}
+    engines: {node: '>= 10'}
+    hasBin: true
+
   cuid@2.1.8:
     resolution: {integrity: sha512-xiEMER6E7TlTPnDxrM4eRiC6TRgjNX9xzEZ5U/Se2YJKr7Mq4pJn/2XEHjl3STcSh96GmkHPcBXLES8M29wyyg==}
     deprecated: Cuid and other k-sortable and non-cryptographic ids (Ulid, ObjectId, KSUID, all UUIDs) are all insecure. Use @paralleldrive/cuid2 instead.
@@ -7373,6 +7381,9 @@ packages:
   ip-address@10.7.5:
     resolution: {integrity: sha512-t2v0rkILYv9WXmSL7TpAaU3HXgaFYOPUcH3QHgwQ++gpJuH3bqyMy4Fvt/DJCTKwzH3Cf+bAp5W/mFL39KPLzA==}
     engines: {node: '>= 12'}
+
+  ip2location-nodejs@9.8.0:
+    resolution: {integrity: sha512-3O7S1A+eevRkwQwHYdK7ex2PuXAc3EMNJDHT4dkBIUlqE3hB/i5BNbmQImJw4kAj/rslPQHa5In4oTV/N04vRw==}
 
   ip6addr@0.2.5:
     resolution: {integrity: sha512-9RGGSB6Zc9Ox5DpDGFnJdIeF0AsqXzdH+FspCfPPaU/L/4tI6P+5lIoFUFm9JXs9IrJv1boqAaNCQmoDADTSKQ==}
@@ -16725,6 +16736,8 @@ snapshots:
 
   csv-parse@7.0.3: {}
 
+  csv-parser@3.2.1: {}
+
   cuid@2.1.8: {}
 
   d3-array@3.2.4:
@@ -18538,6 +18551,10 @@ snapshots:
       - supports-color
 
   ip-address@10.7.5: {}
+
+  ip2location-nodejs@9.8.0:
+    dependencies:
+      csv-parser: 3.2.1
 
   ip6addr@0.2.5:
     dependencies:
