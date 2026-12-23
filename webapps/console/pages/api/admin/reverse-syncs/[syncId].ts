@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { authorizeSyncctl } from "../../../../lib/server/syncctl-auth";
 import { z } from "zod";
 import { createRoute } from "../../../../lib/api";
 import { db } from "../../../../lib/server/db";
@@ -18,9 +18,7 @@ export default createRoute()
     }),
   })
   .handler(async ({ req, res, query }) => {
-    const expected = Buffer.from(`Bearer ${getServerEnv().SYNCCTL_AUTH_KEY ?? ""}`);
-    const actual = Buffer.from(req.headers.authorization ?? "");
-    if (expected.length <= 7 || actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+    if (!authorizeSyncctl(req.headers.authorization, getServerEnv().SYNCCTL_AUTH_KEYS)) {
       res.status(401).json({ error: "Authorization required" });
       return;
     }
