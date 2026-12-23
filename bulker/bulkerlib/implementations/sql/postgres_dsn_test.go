@@ -183,6 +183,7 @@ func TestPostgresRejectsClientSideParameters(t *testing.T) {
 		require.ErrorContains(t, err, "can't be set", name)
 		require.NotContains(t, err.Error(), "private-value")
 	}
+	require.ErrorContains(t, checkPgParameters(map[string]string{"sslrootcert": "/ca.pem"}), "verify-ca")
 	require.NoError(t, checkPgParameters(map[string]string{"sslmode": "require", "application_name": "x", "target_session_attrs": "read-write", "sslrootcert": "system", "pg_trgm.similarity_threshold": "1"}))
 }
 

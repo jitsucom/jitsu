@@ -55,6 +55,10 @@ func checkPgParameters(params map[string]string) error {
 			// the system CA pool, not a file
 			continue
 		}
+		if name == "sslrootcert" {
+			// with a CA file, sslmode=require checked the server too: sslServerCA does that only in the verify modes
+			return errors.New("connection parameter \"sslrootcert\" can't be set to a file: put the content of the file in \"sslServerCA\" and set \"sslMode\" to verify-ca or verify-full")
+		}
 		if pgClientParams[strings.ToLower(name)] {
 			return fmt.Errorf("connection parameter %q can't be set in \"parameters\"", name)
 		}

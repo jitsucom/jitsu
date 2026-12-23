@@ -702,6 +702,10 @@ func ProcessSSL(dir string, dsc *PostgresConfig) error {
 	switch dsc.SSLMode {
 	case SSLModeRequire, SSLModeDisable:
 		//other parameters aren't required for 'disable' and 'require' mode
+		if dsc.SSLMode == SSLModeRequire && dsc.SSLServerCA != "" {
+			// not applied and not refused: Console hides the field in this mode and can keep an old certificate in it
+			logging.Warnf("sslServerCA is not used with sslMode 'require': set it to verify-ca or verify-full to check the certificate of the server")
+		}
 		return nil
 	case SSLModeVerifyCA, SSLModeVerifyFull:
 		serverCAPath, err := getSSLFilePath("server_ca", dir, dsc.SSLServerCA)
