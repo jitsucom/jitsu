@@ -194,10 +194,19 @@ func main() {
 		}
 		eventsLogService, err := eventslog.NewClickhouseEventsLog(eventsLogConfig)
 		if err != nil {
-			logging.Errorf("Unable to create clickhouse events log: %v", err)
+			// URL parser errors can include the full credential-bearing DSN.
+			logging.Errorf("Unable to create ClickHouse events log. Check the ClickHouse configuration.")
 		} else {
 			abstract.eventsLogService = eventsLogService
 		}
+	}
+	// An empty Secret key must not silently select pgx connection defaults.
+	if os.Getenv("SYNC_RUNTIME_SECRET_ENABLED") == "true" && strings.TrimSpace(abstract.databaseURL) == "" {
+		logging.Errorf("DATABASE_URL must be nonempty")
+		if command == "read" {
+			ReleaseSyncLease() // os.Exit skips the deferred release.
+		}
+		os.Exit(2)
 	}
 	if command == "read" {
 		sidecar = &ReadSideCar{AbstractSideCar: abstract,

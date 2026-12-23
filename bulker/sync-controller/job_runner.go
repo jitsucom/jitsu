@@ -256,6 +256,10 @@ func (j *JobRunner) cleanupPod(name string) {
 	_ = j.clientset.CoreV1().ConfigMaps(j.namespace).Delete(context.Background(), name+"-config", metav1.DeleteOptions{GracePeriodSeconds: &gracePeriodSeconds})
 }
 
+// Retain the missing key name without forwarding arbitrary kubelet messages
+// or the Secret's namespace and name into user-visible task errors.
+var missingSecretKey = regexp.MustCompile(`^couldn't find key ([A-Za-z0-9_.-]{1,253}) in Secret `)
+
 func accumulatePodStatus(status v1.PodStatus) string {
 	stb := strings.Builder{}
 	//gather status from all containers
@@ -266,6 +270,12 @@ func accumulatePodStatus(status v1.PodStatus) string {
 		state := s.State
 		if state.Terminated != nil {
 			stb.WriteString(fmt.Sprintf("[%s] exit code %d message: %s. %s\n", s.Name, state.Terminated.ExitCode, state.Terminated.Reason, state.Terminated.Message))
+		} else if w := state.Waiting; w != nil && w.Reason == "CreateContainerConfigError" {
+			fmt.Fprintf(&stb, "[%s] %s", s.Name, w.Reason)
+			if match := missingSecretKey.FindStringSubmatch(w.Message); match != nil {
+				fmt.Fprintf(&stb, ": missing Secret key %s", match[1])
+			}
+			stb.WriteByte('\n')
 		} else if state.Running != nil {
 			stb.WriteString(fmt.Sprintf("[%s] running\n", s.Name))
 		}

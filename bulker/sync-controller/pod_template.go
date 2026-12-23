@@ -324,6 +324,39 @@ func (c *Config) sourceImageAllowed(pkg string) bool {
 	return c.imageAllowed(named)
 }
 
+// syncCredential projects exactly one controller key into a trusted container.
+// Unconfigured optional credentials stay empty. Never fall back to plaintext.
+func (c *Config) syncCredential(name, key, value string) v1.EnvVar {
+	// A missing token after an envFrom refresh would silently disable quota checks.
+	required := name == "DATABASE_URL" || name == "CONSOLE_TOKEN"
+	if c.SyncRuntimeSecret == "" || (value == "" && !required) {
+		// Kubelet expands literals against previous env entries, including user options.
+		return v1.EnvVar{Name: name, Value: k8sEscape(value)}
+	}
+	return v1.EnvVar{Name: name, ValueFrom: &v1.EnvVarSource{
+		SecretKeyRef: &v1.SecretKeySelector{
+			LocalObjectReference: v1.LocalObjectReference{Name: c.SyncRuntimeSecret},
+			Key:                  key,
+		},
+	}}
+}
+
+// Used for optional credentials and keys validated by init containers.
+// Waiting in kubelet for a missing init key can outlast the admission lease.
+func optionalKeyRef(env v1.EnvVar) v1.EnvVar {
+	if env.ValueFrom != nil {
+		env.ValueFrom.SecretKeyRef.Optional = ptr.To(true)
+	}
+	return env
+}
+
+func (c *Config) syncDatabaseEnv() v1.EnvVar {
+	if c.SidecarDatabaseURL != "" {
+		return c.syncCredential("DATABASE_URL", "SYNCCTL_SIDECAR_DATABASE_URL", c.SidecarDatabaseURL)
+	}
+	return c.syncCredential("DATABASE_URL", "SYNCCTL_DATABASE_URL", c.DatabaseURL)
+}
+
 // buildSyncPodTemplate is the single source of truth for the autonomous
 // (init-container-driven) Pod layout. cron reconciler wraps it in a
 // JobTemplateSpec; manual one-shots wrap it in a bare Pod.
@@ -341,7 +374,6 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 	if named, err := parseConnectorReference(pkg, ver); err == nil {
 		sourceImage = connectorImage(named)
 	}
-	databaseURL := utils.NvlString(c.SidecarDatabaseURL, c.DatabaseURL)
 
 	configMount := v1.VolumeMount{Name: "config", MountPath: "/config"}
 	sharedMount := v1.VolumeMount{Name: "shared", MountPath: "/shared"}
@@ -356,8 +388,10 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		workspaceID = pc.Entry.WorkspaceID
 	}
 	fromID := ""
+	authorized := false
 	if pc.Entry != nil {
 		fromID = pc.Entry.FromID
+		authorized = pc.Entry.Source.Authorized
 	} else if pc.Inline != nil && len(pc.Inline.Source) > 0 {
 		// Inline check/discover: pull `id` out of the source-config wrapper so
 		// oauth-refresh can fetch the Nango connection (`sync-source.${FROM_ID}`).
@@ -370,6 +404,11 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		if err := json.Unmarshal(pc.Inline.Source, &src); err == nil {
 			fromID = src.ID
 		}
+		// Match the exact key used by runOAuthRefresh. Struct decoding folds case.
+		var wrapper map[string]json.RawMessage
+		if json.Unmarshal(pc.Inline.Source, &wrapper) == nil {
+			_ = json.Unmarshal(wrapper["authorized"], &authorized)
+		}
 	}
 	startedBy := pc.startedByOrDefault()
 
@@ -381,11 +420,14 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		{Name: "PACKAGE", Value: pkg},
 		{Name: "PACKAGE_VERSION", Value: ver},
 		{Name: "STORAGE_KEY", Value: storageKey},
-		{Name: "DATABASE_URL", Value: databaseURL},
 		{Name: "KUBE_NAMESPACE", Value: c.KubernetesNamespace},
 		{Name: "POD_NAME", ValueFrom: &v1.EnvVarSource{FieldRef: &v1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
 		{Name: "LOG_LEVEL", Value: c.LogLevel},
 		{Name: "DB_LOG_LEVEL", Value: c.DBLogLevel},
+	}
+
+	if c.SyncRuntimeSecret != "" {
+		baseEnv = append(baseEnv, v1.EnvVar{Name: "SYNC_RUNTIME_SECRET_ENABLED", Value: "true"})
 	}
 
 	// TASK_ID env: for cron reads the descriptor's TaskID is empty by design
@@ -412,11 +454,13 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		admissionEnv := append([]v1.EnvVar{}, baseEnv...)
 		admissionEnv = append(admissionEnv,
 			v1.EnvVar{Name: "CONSOLE_URL", Value: c.ConsoleURL},
-			v1.EnvVar{Name: "CONSOLE_TOKEN", Value: c.ConsoleToken},
 			v1.EnvVar{Name: "JITTER_MAX_SECONDS", Value: strconv.Itoa(jitterMax)},
 			taskIDEnv,
 			v1.EnvVar{Name: "STARTED_BY", Value: startedBy},
 		)
+		if strings.TrimRight(c.ConsoleURL, "/") != "" {
+			admissionEnv = append(admissionEnv, c.syncCredential("CONSOLE_TOKEN", "SYNCCTL_CONSOLE_TOKEN", c.ConsoleToken))
+		}
 		initContainers = append(initContainers, v1.Container{
 			Name:            "admission",
 			Image:           c.SidecarImage,
@@ -435,11 +479,17 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		// destinationConfig.json into the private destination volume
 		// (DESTINATION_CONFIG_PATH), never into /shared, which the source mounts.
 		oauthEnv := append([]v1.EnvVar{}, baseEnv...)
-		oauthEnv = append(oauthEnv,
-			v1.EnvVar{Name: "NANGO_API_HOST", Value: c.NangoAPIHost},
-			v1.EnvVar{Name: "NANGO_SECRET_KEY", Value: c.NangoSecretKey},
-			v1.EnvVar{Name: "GOOGLE_ADS_DEVELOPER_TOKEN", Value: c.GoogleAdsDeveloperToken},
-		)
+		// A scheduled Job can see a newer source Secret than its template.
+		// Let oauth-refresh decide from the mounted config at startup.
+		if (pc.Cron || authorized) && c.NangoAPIHost != "" && c.NangoSecretKey != "" {
+			oauthEnv = append(oauthEnv,
+				v1.EnvVar{Name: "NANGO_API_HOST", Value: c.NangoAPIHost},
+				optionalKeyRef(c.syncCredential("NANGO_SECRET_KEY", "SYNCCTL_NANGO_SECRET_KEY", c.NangoSecretKey)),
+			)
+			if pkg == "airbyte/source-google-ads" {
+				oauthEnv = append(oauthEnv, optionalKeyRef(c.syncCredential("GOOGLE_ADS_DEVELOPER_TOKEN", "SYNCCTL_GOOGLE_ADS_DEVELOPER_TOKEN", c.GoogleAdsDeveloperToken)))
+			}
+		}
 		oauthMounts := []v1.VolumeMount{configMount, sharedMount}
 		if pc.needsDestinationConfig() {
 			oauthEnv = append(oauthEnv, destinationConfigPathEnv)
@@ -503,7 +553,7 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		} else if pc.Inline != nil {
 			optionsJSON = string(pc.Inline.Options)
 		}
-		loadEnv = append(loadEnv, v1.EnvVar{Name: "OPTIONS_JSON", Value: optionsJSON})
+		loadEnv = append(loadEnv, v1.EnvVar{Name: "OPTIONS_JSON", Value: optionsJSON}, optionalKeyRef(c.syncDatabaseEnv()))
 		initContainers = append(initContainers, v1.Container{
 			Name:            "load-catalog-state",
 			Image:           c.SidecarImage,
@@ -561,19 +611,23 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		)
 		// Optional AWS credentials passthrough (kept from the legacy reactive
 		// path — some destinations rely on it).
-		if v := envOrEmpty("AWS_ACCESS_KEY_ID"); v != "" {
-			sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "AWS_ACCESS_KEY_ID", Value: v})
-		}
-		if v := envOrEmpty("AWS_SECRET_ACCESS_KEY"); v != "" {
-			sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "AWS_SECRET_ACCESS_KEY", Value: v})
+		for _, key := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"} {
+			if v := envOrEmpty(key); v != "" {
+				sidecarEnv = append(sidecarEnv, optionalKeyRef(c.syncCredential(key, key, v)))
+			}
 		}
 		if v := envOrEmpty("AWS_DEFAULT_REGION"); v != "" {
 			sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "AWS_DEFAULT_REGION", Value: v})
 		}
 	}
 	if c.ClickhouseURL != "" || c.ClickhouseHost != "" {
+		password := c.syncCredential("CLICKHOUSE_PASSWORD", "SYNCCTL_CLICKHOUSE_PASSWORD", c.ClickhousePassword)
 		if c.ClickhouseURL != "" {
-			sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "CLICKHOUSE_URL", Value: c.ClickhouseURL})
+			// A password in the URL takes precedence over the separate key.
+			if parsed, err := utils.ParseClickhouseURL(c.ClickhouseURL); err == nil && parsed.Password != "" {
+				password = optionalKeyRef(password)
+			}
+			sidecarEnv = append(sidecarEnv, c.syncCredential("CLICKHOUSE_URL", "SYNCCTL_CLICKHOUSE_URL", c.ClickhouseURL))
 		}
 		if c.ClickhouseHost != "" {
 			sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "CLICKHOUSE_HOST", Value: c.ClickhouseHost})
@@ -581,10 +635,14 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		sidecarEnv = append(sidecarEnv,
 			v1.EnvVar{Name: "CLICKHOUSE_DATABASE", Value: c.ClickhouseDatabase},
 			v1.EnvVar{Name: "CLICKHOUSE_USERNAME", Value: c.ClickhouseUsername},
-			v1.EnvVar{Name: "CLICKHOUSE_PASSWORD", Value: c.ClickhousePassword},
+			password,
 			v1.EnvVar{Name: "CLICKHOUSE_SSL", Value: fmt.Sprintf("%t", c.ClickhouseSSL)},
 		)
 	}
+
+	// Kubernetes expands earlier environment variables in later literal values.
+	// Keep credentials after all user-supplied options, including FUNCTIONS_ENV.
+	sidecarEnv = append(sidecarEnv, c.syncDatabaseEnv())
 
 	taskDescriptor := pc.taskDescriptor()
 	annotations := taskDescriptor.ExtractAnnotations()
