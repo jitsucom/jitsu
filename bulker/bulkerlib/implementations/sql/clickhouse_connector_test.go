@@ -6,6 +6,7 @@ import (
 	"compress/zlib"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"io"
 	"math/rand"
@@ -149,6 +150,14 @@ func TestClickHouseLimitsNativelyCompressedErrors(t *testing.T) {
 			http.Error(w, "passerelle indisponible: d\xe9lai", http.StatusBadGateway)
 		})
 		require.ErrorContains(t, err, "passerelle indisponible: d?lai", name)
+		// text with a zero byte, followed by a line end
+		err = pingClickHouse(t, map[string]string{"compress": name}, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			writer := compress.NewWriter(compress.LevelZero, method)
+			_ = writer.Compress([]byte("Code: 27. got \x00 here"))
+			_, _ = w.Write(append(writer.Data, '\n'))
+		})
+		require.ErrorContains(t, err, "Code: 27. got ? here", name)
 		// a damaged block
 		err = pingClickHouse(t, map[string]string{"compress": name}, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -168,12 +177,32 @@ func TestUnpackClickHouseBlocksUsesLimitedMemory(t *testing.T) {
 	// an LZ4 block that claims 128 MB of data
 	lz4Block := append(make([]byte, 16), 0x82, 10, 0, 0, 0, 0, 0, 0, 8, 0)
 
+	// valid LZ4 blocks that declare more data than they have, each a bit more than the one before
+	var growing []byte
+	lz4Writer := compress.NewWriter(compress.LevelZero, compress.LZ4)
+	for i := range 1000 {
+		require.NoError(t, lz4Writer.Compress([]byte("x")))
+		binary.LittleEndian.PutUint32(lz4Writer.Data[21:], uint32(2<<20+i))
+		growing = append(growing, lz4Writer.Data...)
+	}
+
+	// ZSTD frames that declare growing sizes above 2 MB, with one byte of data each
+	var growingZstd []byte
+	for i := range 50000 {
+		frame := binary.LittleEndian.AppendUint32([]byte{0x28, 0xb5, 0x2f, 0xfd, 0xa0}, uint32(2<<20+i))
+		frame = append(frame, 0x08, 0, 0, 'x')
+		block := append(make([]byte, 16), 0x90)
+		block = binary.LittleEndian.AppendUint32(block, uint32(9+len(frame)))
+		block = binary.LittleEndian.AppendUint32(block, 1)
+		growingZstd = append(growingZstd, append(block, frame...)...)
+	}
+
 	for name, raw := range map[string][]byte{
-		"zstd": large, "zstd with a small declared size": understated, "lz4": lz4Block, "many lz4": bytes.Repeat(lz4Block, 1000),
+		"growing zstd": growingZstd, "growing lz4": growing, "zstd": large, "zstd with a small declared size": understated, "lz4": lz4Block, "many lz4": bytes.Repeat(lz4Block, 1000),
 	} {
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		text := unpackClickHouseBlocks(raw, clickHouseMaxErrorBody)
+		text, _ := unpackClickHouseBlocks(bytes.NewReader(raw), clickHouseMaxErrorBody)
 		runtime.ReadMemStats(&after)
 		require.LessOrEqual(t, len(text), clickHouseMaxErrorBody, name)
 		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(16<<20), name)
@@ -184,10 +213,57 @@ func TestUnpackClickHouseBlocksHandlesBrokenInput(t *testing.T) {
 	writer := compress.NewWriter(compress.LevelZero, compress.LZ4)
 	require.NoError(t, writer.Compress([]byte("Code: 60. first")))
 	block := slices.Clone(writer.Data)
-	for n := range block {
-		require.Empty(t, unpackClickHouseBlocks(block[:n], 100), n)
+	unpack := func(raw []byte, limit int) []byte {
+		text, _ := unpackClickHouseBlocks(bytes.NewReader(raw), limit)
+		return text
 	}
-	require.Equal(t, "Code: 60. first", string(unpackClickHouseBlocks(append(slices.Clone(block), block[:20]...), 100)))
-	require.Equal(t, "Code", string(unpackClickHouseBlocks(block, 4)))
-	require.Empty(t, unpackClickHouseBlocks(append(make([]byte, 17), 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0), 100))
+	for n := range block {
+		require.Empty(t, unpack(block[:n], 100), n)
+	}
+	require.Equal(t, "Code: 60. first", string(unpack(append(slices.Clone(block), block[:20]...), 100)))
+	require.Equal(t, "Code", string(unpack(block, 4)))
+	require.Empty(t, unpack(append(make([]byte, 17), 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0), 100))
+}
+
+func TestClickHouseErrorDoesNotWaitForTheRestOfTheBody(t *testing.T) {
+	for name, method := range map[string]compress.Method{"lz4": compress.LZ4, "zstd": compress.ZSTD} {
+		done := make(chan struct{})
+		result := make(chan error, 1)
+		go func() {
+			result <- pingClickHouse(t, map[string]string{"compress": name}, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+				writer := compress.NewWriter(compress.LevelZero, method)
+				_ = writer.Compress([]byte("Code: 60. " + strings.Repeat("x", clickHouseMaxErrorBody)))
+				_, _ = w.Write(writer.Data)
+				w.(http.Flusher).Flush()
+				select {
+				case <-done:
+				case <-r.Context().Done():
+				}
+			})
+		}()
+		select {
+		case err := <-result:
+			require.ErrorContains(t, err, "Code: 60.", name)
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s: the error was not reported until the body ended", name)
+		}
+		close(done)
+	}
+}
+
+func TestClickHouseErrorsAreValidText(t *testing.T) {
+	for _, compression := range []string{"false", "gzip", "lz4", "zstd"} {
+		err := pingClickHouse(t, map[string]string{"compress": compression}, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			text := []byte("Code: 27. got \x00 and \xe9")
+			if compression == "lz4" || compression == "zstd" {
+				writer := compress.NewWriter(compress.LevelZero, compress.LZ4)
+				_ = writer.Compress(text)
+				text = writer.Data
+			}
+			_, _ = w.Write(text)
+		})
+		require.ErrorContains(t, err, "Code: 27. got ? and ?", compression)
+	}
 }

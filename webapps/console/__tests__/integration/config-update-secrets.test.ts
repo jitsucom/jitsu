@@ -698,3 +698,48 @@ describe("other kinds of connection targets", () => {
     await expect(clone({ host: "https://attacker.example" })).rejects.toMatchObject({ status: 400 });
   });
 });
+
+describe("updating an IAM destination saved with another external id", () => {
+  async function seedS3() {
+    const { user, workspace } = await seedWorkspace();
+    const { id } = await deps().prisma.configurationObject.create({
+      data: {
+        workspaceId: workspace.id,
+        type: "destination",
+        config: {
+          type: "destination",
+          name: "old",
+          destinationType: "s3",
+          authenticationMethod: "iam",
+          roleARN: "arn",
+          externalID: "other",
+          bucket: "b",
+          region: "us-east-1",
+        },
+      },
+    });
+    const stored = async () =>
+      (await deps().prisma.configurationObject.findUniqueOrThrow({ where: { id } })).config as any;
+    return { user, workspace, id, stored };
+  }
+
+  it("accepts an unrelated change and sets the workspace id", async () => {
+    const { user, workspace, id, stored } = await seedS3();
+    await svc().update(user, workspace.id, "destination", id, { name: "new" });
+    expect(await stored()).toMatchObject({ name: "new", roleARN: "arn", externalID: workspace.id });
+  });
+
+  it("accepts the stored object sent back as a whole", async () => {
+    const { user, workspace, id, stored } = await seedS3();
+    await svc().update(user, workspace.id, "destination", id, { ...(await stored()), name: "new" });
+    expect(await stored()).toMatchObject({ name: "new", externalID: workspace.id });
+  });
+
+  it("refuses another external id in the change itself", async () => {
+    const { user, workspace, id, stored } = await seedS3();
+    await expect(
+      svc().update(user, workspace.id, "destination", id, { name: "new", externalID: "third" })
+    ).rejects.toMatchObject({ status: 400, message: expect.stringContaining("External ID") });
+    expect(await stored()).toMatchObject({ name: "old", externalID: "other" });
+  });
+});

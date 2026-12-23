@@ -211,6 +211,9 @@ func TestPgConnectionStringKeepsTheTrustSettingsOfTheDeployment(t *testing.T) {
 	require.NotNil(t, cfg.TLSConfig)
 	require.False(t, cfg.TLSConfig.InsecureSkipVerify)
 	require.Equal(t, "db.customer.com", cfg.TLSConfig.ServerName)
+
+	cfg = parsePg(t, baseSettings(), map[string]string{"sslmode": "disable"})
+	require.Nil(t, cfg.TLSConfig)
 }
 
 func TestProcessSSLAcceptsServerCAAlone(t *testing.T) {
@@ -247,4 +250,30 @@ func TestPostgresRemovesTempDirWhenSSLConfigIsRejected(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	require.Empty(t, entries)
+}
+
+func TestRedshiftUsesInlineTLSSettings(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+	for _, tc := range []struct{ mode, ca, err string }{
+		{"verify-full", "not a certificate", "PEM content is expected"},
+		// accepted: these get as far as the connection, which is refused
+		{"verify-full", caPEM, "connect"},
+		{"verify-full", "", "connect"},
+		{"prefer", "", "connect"},
+	} {
+		r, err := NewRedshiftClassic(bulker.Config{Id: "r", BulkerType: RedshiftBulkerTypeId, DestinationConfig: map[string]any{
+			"host": "127.0.0.1", "port": 1, "database": "db", "username": "u", "password": "p", "defaultSchema": "public",
+			"region": "us-east-1", "bucket": "b", "accessKeyId": "id", "secretAccessKey": "secret",
+			"sslMode": tc.mode, "sslServerCA": tc.ca,
+		}})
+		require.Nil(t, r)
+		require.ErrorContains(t, err, tc.err)
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Empty(t, entries)
+	}
 }

@@ -64,10 +64,18 @@ func TestColumnTypesOptionsAreNotSharedBetweenStreams(t *testing.T) {
 }
 
 func TestDuckDBOptionNamesIgnoreCase(t *testing.T) {
-	params := lowerCaseKeys(map[string]string{"TimeZone": "Europe/Berlin"})
+	params, err := lowerCaseKeys(map[string]string{"TimeZone": "Europe/Berlin", "timezone": "Europe/Berlin"})
+	require.NoError(t, err)
 	utils.MapPutIfAbsent(params, "timezone", "UTC")
 	dsn, err := duckDBDsn(duckDBTestConfig("db", params))
 	require.NoError(t, err)
 	require.Equal(t, "md:db?timezone=Europe%2FBerlin", dsn)
-	require.NotNil(t, lowerCaseKeys(nil))
+
+	params, err = lowerCaseKeys(nil)
+	require.NoError(t, err)
+	require.NotNil(t, params)
+
+	_, err = lowerCaseKeys(map[string]string{"motherduck_token": "secret-one", "MotherDuck_Token": "secret-two"})
+	require.ErrorContains(t, err, "motherduck_token")
+	require.NotContains(t, err.Error(), "secret")
 }

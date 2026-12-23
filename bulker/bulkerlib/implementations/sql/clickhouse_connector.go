@@ -111,77 +111,90 @@ func limitClickHouseErrorBody(res *http.Response, nativeBlocks bool) {
 	var body []byte
 	// read errors are ignored: a partial message is better than none
 	if err == nil && nativeBlocks {
-		raw, _ := io.ReadAll(io.LimitReader(reader, clickHouseMaxErrorRead))
-		body = unpackClickHouseBlocks(raw, clickHouseMaxErrorBody)
+		reader = io.LimitReader(reader, clickHouseMaxErrorRead)
+		var rest []byte
+		body, rest = unpackClickHouseBlocks(reader, clickHouseMaxErrorBody)
 		if len(body) == 0 {
 			// not in blocks, for example an error of a proxy
-			body = raw[:min(len(raw), clickHouseMaxErrorBody)]
+			body = rest
+			if bytes.IndexByte(rest, 0) < 0 {
+				body, _ = io.ReadAll(io.LimitReader(io.MultiReader(bytes.NewReader(rest), reader), clickHouseMaxErrorBody))
+			}
 			if bytes.IndexByte(body, 0) >= 0 {
 				// not text: a block that can't be unpacked has zeros in its header
 				body = []byte("the response can't be decoded")
 			}
-			body = bytes.ToValidUTF8(body, []byte("?"))
 		}
+	} else if err == nil {
+		body, _ = io.ReadAll(io.LimitReader(reader, clickHouseMaxErrorBody))
+	}
+	// errors are saved to Postgres, which accepts neither invalid UTF-8 nor zero bytes
+	body = bytes.ReplaceAll(bytes.ToValidUTF8(body, []byte("?")), []byte{0}, []byte("?"))
+	if nativeBlocks {
 		// the driver unpacks the body again, so wrap it in a block without compression
 		writer := compress.NewWriter(compress.LevelZero, compress.None)
 		if err := writer.Compress(body); err == nil {
 			body = writer.Data
 		}
-	} else if err == nil {
-		body, _ = io.ReadAll(io.LimitReader(reader, clickHouseMaxErrorBody))
 	}
 	res.Header.Del("Content-Encoding")
 	res.Body = io.NopCloser(bytes.NewReader(body))
 }
 
-// unpackClickHouseBlocks returns up to limit bytes of text from compressed blocks and stops at the
-// first block it can't unpack. The reader of ch-go is not used because it unpacks a block whole:
+// unpackClickHouseBlocks returns up to limit bytes of text from compressed blocks. It reads block by
+// block and stops when it has enough text, or at the first block it can't unpack: what was read of
+// that block is returned as rest. The reader of ch-go is not used because it unpacks a block whole:
 // a small one can take gigabytes of memory. Each block is: checksum (16 bytes), method (1),
 // size of the block without the checksum (4), size of the unpacked data (4), data.
-func unpackClickHouseBlocks(raw []byte, limit int) []byte {
+func unpackClickHouseBlocks(reader io.Reader, limit int) (text []byte, rest []byte) {
 	const checksumSize, headerSize = 16, 9
+	const methodNone, methodLZ4, methodZSTD = 0x02, 0x82, 0x90
 	decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true),
 		zstd.WithDecoderMaxMemory(clickHouseMaxErrorBlock))
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	defer decoder.Close()
-	var text, buffer []byte
-	for len(text) < limit && len(raw) > checksumSize+headerSize {
-		header := raw[checksumSize:]
+	var block bytes.Buffer
+	for len(text) < limit {
+		block.Reset()
+		if _, err := io.CopyN(&block, reader, checksumSize+headerSize); err != nil {
+			return text, block.Bytes()
+		}
+		header := block.Bytes()[checksumSize:]
+		method := header[0]
 		size := int64(binary.LittleEndian.Uint32(header[1:]))
 		unpackedSize := int64(binary.LittleEndian.Uint32(header[5:]))
-		if size < headerSize || size > int64(len(header)) {
-			break
+		if (method != methodNone && method != methodLZ4 && method != methodZSTD) ||
+			size < headerSize || size > clickHouseMaxErrorRead ||
+			(method == methodLZ4 && unpackedSize > clickHouseMaxErrorBlock) {
+			return text, block.Bytes()
 		}
-		data := header[headerSize:size]
-		switch header[0] {
-		case 0x02: // not compressed
-		case 0x82: // LZ4
-			if unpackedSize > clickHouseMaxErrorBlock {
-				return text
+		if _, err := io.CopyN(&block, reader, size-headerSize); err != nil {
+			return text, block.Bytes()
+		}
+		data := block.Bytes()[checksumSize+headerSize:]
+		switch method {
+		case methodLZ4:
+			// A block has to give as much data as it declares. Otherwise many small ones could each
+			// ask for a large buffer without ever filling the text.
+			unpacked := make([]byte, unpackedSize)
+			if n, err := lz4.UncompressBlock(data, unpacked); err != nil || int64(n) != unpackedSize {
+				return text, block.Bytes()
 			}
-			if int64(len(buffer)) < unpackedSize {
-				buffer = make([]byte, unpackedSize)
-			}
-			n, err := lz4.UncompressBlock(data, buffer[:unpackedSize])
-			if err != nil {
-				return text
-			}
-			data = buffer[:n]
-		case 0x90: // ZSTD
+			data = unpacked
+		case methodZSTD:
 			if err := decoder.Reset(bytes.NewReader(data)); err != nil {
-				return text
+				return text, block.Bytes()
 			}
-			data, _ = io.ReadAll(io.LimitReader(decoder, int64(limit-len(text))))
-			if len(data) == 0 {
-				return text
+			// Stop at a damaged block but keep its text. Otherwise many small ones could each make
+			// the decoder allocate a large buffer.
+			data, err = io.ReadAll(io.LimitReader(decoder, int64(limit-len(text))))
+			if err != nil || len(data) == 0 {
+				return append(text, data...), block.Bytes()
 			}
-		default:
-			return text
 		}
 		text = append(text, data[:min(len(data), limit-len(text))]...)
-		raw = header[size:]
 	}
-	return text
+	return text, nil
 }

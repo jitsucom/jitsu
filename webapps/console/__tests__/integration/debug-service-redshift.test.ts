@@ -171,3 +171,36 @@ it("reports unsupported source authentication without attempting Bulker ingestio
     })
   ).toMatchObject({ ok: false, error: expect.stringContaining("not supported") });
 });
+
+it("tests an IAM destination saved with another external id using the workspace id", async () => {
+  const { user, workspace } = await seedWorkspace();
+  const iam = {
+    type: "destination",
+    name: "iam",
+    destinationType: "s3",
+    authenticationMethod: "iam",
+    roleARN: "arn",
+    externalID: "other",
+    bucket: "b",
+    region: "us-east-1",
+  };
+  const { id } = await deps().prisma.configurationObject.create({
+    data: { workspaceId: workspace.id, type: "destination", config: iam },
+  });
+  const sent: any[] = [];
+  server.use(
+    http.post("http://bulker.test.local/test", async ({ request }) => {
+      sent.push(await request.json());
+      return HttpResponse.json({ ok: true });
+    })
+  );
+  const { svc } = service();
+  for (const opts of [{ id }, { config: { ...iam, id } }]) {
+    expect(await svc.testConnection(user, workspace.id, "destination", opts)).toEqual({ ok: true });
+  }
+  expect(sent.map(s => s.externalID)).toEqual([workspace.id, workspace.id]);
+  await expect(
+    svc.testConnection(user, workspace.id, "destination", { config: { ...iam, id, externalID: "third" } })
+  ).rejects.toMatchObject({ status: 400, message: expect.stringContaining("External ID") });
+  expect(sent).toHaveLength(2);
+});

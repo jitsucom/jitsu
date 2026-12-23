@@ -118,12 +118,16 @@ func duckDBDsn(config *DuckDBConfig) (string, error) {
 }
 
 // lowerCaseKeys brings option names to one spelling: DuckDB ignores their case (TimeZone, timezone)
-func lowerCaseKeys(params map[string]string) map[string]string {
+func lowerCaseKeys(params map[string]string) (map[string]string, error) {
 	res := make(map[string]string, len(params))
 	for k, v := range params {
-		res[strings.ToLower(k)] = v
+		name := strings.ToLower(k)
+		if other, ok := res[name]; ok && other != v {
+			return nil, fmt.Errorf("MotherDuck connection parameter %q is set more than once with different values", name)
+		}
+		res[name] = v
 	}
-	return res
+	return res, nil
 }
 
 func NewDuckDB(bulkerConfig bulker.Config) (bulker.Bulker, error) {
@@ -135,7 +139,11 @@ func NewDuckDB(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 		return nil, err
 	}
 
-	config.Parameters = lowerCaseKeys(config.Parameters)
+	params, err := lowerCaseKeys(config.Parameters)
+	if err != nil {
+		return nil, err
+	}
+	config.Parameters = params
 	if config.MotherDuckToken != "" {
 		utils.MapPutIfAbsent(config.Parameters, "motherduck_token", config.MotherDuckToken)
 		utils.MapPutIfAbsent(config.Parameters, "custom_user_agent", "Jitsu")

@@ -70,6 +70,10 @@ func pgConnectionString(settings []pgSetting, params map[string]string) (string,
 	}
 	sort.Strings(names)
 	all := append([]pgSetting{}, pgNoLocalFiles...)
+	if params["sslmode"] == "disable" {
+		// with PGSSLROOTCERT=system the driver would turn TLS on, against the destination's setting
+		all = append(all, pgSetting{"sslrootcert", ""})
+	}
 	all = append(all, settings...)
 	for _, name := range names {
 		all = append(all, pgSetting{Name: name, Value: params[name]})
