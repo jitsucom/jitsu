@@ -175,6 +175,11 @@ func takeLegacyBoolParam(params map[string]*string, name string) (value, present
 func snowflakeDriverConfig(config *SnowflakeConfig, rsaKey *rsa.PrivateKey) (*sf.Config, error) {
 	params := make(map[string]*string, len(config.Parameters)+1)
 	for k, v := range config.Parameters {
+		// Destination settings must never select files on the Bulker host.
+		switch strings.ToLower(k) {
+		case "tokenfilepath", "clientconfigfile", "tmpdirpath", "connectiondiagnosticsallowlistfile":
+			return nil, errSnowflakeLocalFile
+		}
 		params[k] = v
 	}
 	cfg := &sf.Config{
@@ -249,6 +254,60 @@ func snowflakeDriverConfig(config *SnowflakeConfig, rsaKey *rsa.PrivateKey) (*sf
 	return cfg, nil
 }
 
+var errSnowflakeLocalFile = errors.New("Snowflake destinations cannot configure local file paths")
+
+// Parse exactly once, as gosnowflake.OpenConnector does. Check the effective
+// settings too, since the driver builds the DSN from more than just Params.
+func snowflakeConnectionConfig(config *SnowflakeConfig, rsaKey *rsa.PrivateKey) (*sf.Config, error) {
+	driverConfig, err := snowflakeDriverConfig(config, rsaKey)
+	if err != nil {
+		return nil, err
+	}
+	dsn, err := sf.DSN(driverConfig)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := sf.ParseDSN(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.TokenFilePath != "" || cfg.ClientConfigFile != "" || cfg.TmpDirPath != "" || cfg.ConnectionDiagnosticsAllowlistFile != "" {
+		return nil, errSnowflakeLocalFile
+	}
+	// Diagnostics can read a default local file and exit the entire process.
+	if cfg.ConnectionDiagnosticsEnabled {
+		return nil, errors.New("Snowflake destinations cannot enable driver diagnostics")
+	}
+	// The server's responses decide which local files the driver reads and writes
+	// during PUT, so the peer must be Snowflake itself over verified TLS. Compare
+	// Protocol exactly: the driver concatenates it into the request URL.
+	if cfg.Protocol != "https" {
+		return nil, errors.New("Snowflake destinations must use https")
+	}
+	host := strings.ToLower(cfg.Host)
+	if !strings.HasSuffix(host, ".snowflakecomputing.com") && !strings.HasSuffix(host, ".snowflakecomputing.cn") {
+		return nil, errors.New("Snowflake destinations must use a Snowflake host")
+	}
+	// A proxy for the whole deployment can still be set with HTTPS_PROXY.
+	if cfg.ProxyHost != "" {
+		return nil, errors.New("Snowflake destinations cannot configure a proxy")
+	}
+	// Other methods use the host's cloud identity, URLs from the settings, a
+	// browser or a credential cache shared by all destinations. Checked after
+	// parsing because an "authenticator" parameter overrides the typed field.
+	switch cfg.Authenticator {
+	case sf.AuthTypeSnowflake, sf.AuthTypeJwt, sf.AuthTypeOAuth, sf.AuthTypePat:
+	default:
+		return nil, errors.New("unsupported Snowflake authenticator")
+	}
+	// The driver applies this log level to the whole process.
+	cfg.Tracing = ""
+	// These write session credentials to a cache file on the Bulker host.
+	cfg.ClientRequestMfaToken = sf.ConfigBoolFalse
+	cfg.ClientStoreTemporaryCredential = sf.ConfigBoolFalse
+	return cfg, nil
+}
+
 // NewSnowflake returns configured Snowflake adapter instance
 func NewSnowflake(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 	config := &SnowflakeConfig{}
@@ -277,20 +336,11 @@ func NewSnowflake(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 		}
 	}
 	dbConnectFunction := func(ctx context.Context, config *SnowflakeConfig) (*sql.DB, error) {
-		driverConfig, err := snowflakeDriverConfig(config, rsaKey)
+		cfg, err := snowflakeConnectionConfig(config, rsaKey)
 		if err != nil {
 			return nil, err
 		}
-		connectionString, err := sf.DSN(driverConfig)
-		if err != nil {
-			return nil, err
-		}
-
-		dataSource, err := sql.Open("snowflake", connectionString)
-		if err != nil {
-			return nil, err
-		}
-
+		dataSource := sql.OpenDB(sf.NewConnector(sf.SnowflakeDriver{}, *cfg))
 		if err := dataSource.PingContext(ctx); err != nil {
 			dataSource.Close()
 			return nil, err

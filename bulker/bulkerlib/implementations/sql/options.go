@@ -115,12 +115,11 @@ func WithDeduplicateWindow(deduplicateWindow int) bulker.StreamOption {
 
 func withColumnTypes(o *bulker.ImplementationOption[types.SQLTypes], fields types.SQLTypes) bulker.StreamOption {
 	return func(options *bulker.StreamOptions) {
-		sqlTypes := o.Get(options)
-		if len(sqlTypes) == 0 {
-			o.Set(options, fields)
-		} else {
-			utils.MapPutAll(sqlTypes, fields)
-		}
+		// always a new map: an option is applied to many streams, which must not see each other's types
+		sqlTypes := types.SQLTypes{}
+		utils.MapPutAll(sqlTypes, o.Get(options))
+		utils.MapPutAll(sqlTypes, fields)
+		o.Set(options, sqlTypes)
 	}
 }
 

@@ -2,6 +2,7 @@ package sql
 
 import (
 	"database/sql/driver"
+	"errors"
 	"net"
 	"sort"
 	"strconv"
@@ -34,6 +35,12 @@ func mySQLDriverConfig(config *DataSourceConfig) (*mysql.Config, error) {
 	cfg, err := mysql.ParseDSN("/" + query)
 	if err != nil {
 		return nil, err
+	}
+	// Enforce the driver's file allowlist on the effective options. Checking just
+	// the input map would miss extra options parsed from a parameter value.
+	// Bulker's choice of insert mode does not constrain server file requests.
+	if cfg.AllowAllFiles {
+		return nil, errors.New("MySQL destinations cannot enable unrestricted local file access")
 	}
 	cfg.User = config.Username
 	cfg.Passwd = config.Password

@@ -30,6 +30,12 @@ type RedshiftConfig struct {
 	Password   string            `mapstructure:"password,omitempty" json:"password,omitempty" yaml:"password,omitempty"`
 	Parameters map[string]string `mapstructure:"parameters,omitempty" json:"parameters,omitempty" yaml:"parameters,omitempty"`
 
+	// TLS settings of a password connection, same as for Postgres. Not used by this driver.
+	SSLMode       string `mapstructure:"sslMode,omitempty" json:"sslMode,omitempty" yaml:"sslMode,omitempty"`
+	SSLServerCA   string `mapstructure:"sslServerCA,omitempty" json:"sslServerCA,omitempty" yaml:"sslServerCA,omitempty"`
+	SSLClientCert string `mapstructure:"sslClientCert,omitempty" json:"sslClientCert,omitempty" yaml:"sslClientCert,omitempty"`
+	SSLClientKey  string `mapstructure:"sslClientKey,omitempty" json:"sslClientKey,omitempty" yaml:"sslClientKey,omitempty"`
+
 	Serverless           bool   `mapstructure:"serverless,omitempty" json:"serverless,omitempty" yaml:"serverless,omitempty"`
 	AuthenticationMethod string `mapstructure:"authenticationMethod,omitempty" json:"authenticationMethod,omitempty" yaml:"authenticationMethod,omitempty"`
 
@@ -55,6 +61,16 @@ type RedshiftConfig struct {
 	Folder          string `mapstructure:"folder,omitempty" json:"folder,omitempty" yaml:"folder,omitempty"`
 
 	Params url.Values
+}
+
+// ClearDriverSettings removes settings of the driver that are not settings of a destination. The
+// config parser still fills them by field name, and they can replace the assumed role with the
+// identity of this host.
+func (cfg *RedshiftConfig) ClearDriverSettings() {
+	cfg.Params = nil
+	cfg.SecretsARN = ""
+	cfg.SharedConfigProfile = ""
+	cfg.SessionToken = ""
 }
 
 func (cfg *RedshiftConfig) Sanitize() {
@@ -121,6 +137,8 @@ func (cfg *RedshiftConfig) Validate() error {
 		if cfg.ExternalID == "" {
 			return errors.New("externalID is required")
 		}
+	} else {
+		return errors.New("unsupported authenticationMethod")
 	}
 	return nil
 }

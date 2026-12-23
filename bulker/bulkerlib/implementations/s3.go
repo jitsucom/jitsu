@@ -74,6 +74,8 @@ func (s3c *S3Config) Sanitize() {
 	if s3c.AuthenticationMethod == "iam" {
 		s3c.AccessKeyID = ""
 		s3c.SecretAccessKey = ""
+		// Requests carry temporary credentials for the assumed role: send them to AWS only.
+		s3c.Endpoint = ""
 	} else {
 		s3c.RoleARN = ""
 		s3c.ExternalID = ""
@@ -97,6 +99,9 @@ type S3 struct {
 func NewS3(s3Config *S3Config) (*S3, error) {
 	if err := s3Config.Validate(); err != nil {
 		return nil, err
+	}
+	if s3Config.AuthenticationMethod == "iam" && s3Config.Endpoint != "" {
+		logging.Warnf("S3 endpoint is ignored with IAM authentication: requests go to the AWS endpoint of the region")
 	}
 	s3Config.Sanitize()
 	s3ClientFunc := func(s3Config *S3Config) (*s3.Client, error) {

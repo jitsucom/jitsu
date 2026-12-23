@@ -101,7 +101,12 @@ func NewRedshiftClassic(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	bulkerConfig.DestinationConfig = PostgresConfig{DataSourceConfig: DataSourceConfig{
+	sslConfig := SSLConfig{}
+	// these settings used to be ignored, and without a CA there is nothing to verify the server with
+	if config.SSLServerCA != "" {
+		sslConfig = SSLConfig{SSLMode: config.SSLMode, SSLServerCA: config.SSLServerCA, SSLClientCert: config.SSLClientCert, SSLClientKey: config.SSLClientKey}
+	}
+	bulkerConfig.DestinationConfig = PostgresConfig{SSLConfig: sslConfig, DataSourceConfig: DataSourceConfig{
 		Host:       config.Host,
 		Port:       config.Port,
 		Db:         config.Db,
@@ -112,6 +117,10 @@ func NewRedshiftClassic(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 	}}
 	postgres, err := NewPostgres(bulkerConfig)
 	if err != nil {
+		if postgres != nil {
+			// it holds a directory with the certificates and the private key
+			_ = postgres.(*Postgres).Close()
+		}
 		return nil, err
 	}
 	typecastFunc := func(placeholder string, column types2.SQLColumn) string {
