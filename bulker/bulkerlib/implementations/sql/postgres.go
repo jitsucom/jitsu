@@ -116,6 +116,7 @@ func NewPostgres(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 		return nil, fmt.Errorf("failed to create tmp dir for postgres ssl certs: %v", err)
 	}
 	if err = ProcessSSL(tmpDir, config); err != nil {
+		_ = os.RemoveAll(tmpDir)
 		return nil, err
 	}
 	if config.Parameters == nil {
@@ -672,12 +673,8 @@ func (sc *SSLConfig) ValidateSSL() error {
 			return fmt.Errorf("'sslServerCA' is required parameter for sslMode '%s'", sc.SSLMode)
 		}
 
-		if sc.SSLClientCert == "" {
-			return fmt.Errorf("'sslClientCert' is required parameter for sslMode '%s'", sc.SSLMode)
-		}
-
-		if sc.SSLClientKey == "" {
-			return fmt.Errorf("'sslClientKey' is required parameter for sslMode '%s'", sc.SSLMode)
+		if (sc.SSLClientCert == "") != (sc.SSLClientKey == "") {
+			return fmt.Errorf("'sslClientCert' and 'sslClientKey' must be provided together")
 		}
 	}
 
@@ -688,7 +685,9 @@ func (sc *SSLConfig) ValidateSSL() error {
 // enriches input DataSourceConfig parameters with SSL config
 // ssl configuration must be PEM content
 func ProcessSSL(dir string, dsc *PostgresConfig) error {
-	dsc.ValidateSSL()
+	if err := dsc.ValidateSSL(); err != nil {
+		return err
+	}
 
 	if dsc.SSLMode == SSLModeNotProvided {
 		//default driver ssl mode
@@ -708,6 +707,9 @@ func ProcessSSL(dir string, dsc *PostgresConfig) error {
 		}
 		dsc.Parameters["sslrootcert"] = serverCAPath
 
+		if dsc.SSLClientCert == "" {
+			return nil
+		}
 		clientCertPath, err := getSSLFilePath("client_cert", dir, dsc.SSLClientCert)
 		if err != nil {
 			return fmt.Errorf("error saving client_cert: %v", err)

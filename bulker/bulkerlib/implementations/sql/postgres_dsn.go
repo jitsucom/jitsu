@@ -55,8 +55,10 @@ func checkPgParameters(params map[string]string) error {
 }
 
 // pgNoLocalFiles overrides the driver's defaults, which read a password file and client
-// certificates from this host's home directory or environment.
-var pgNoLocalFiles = []pgSetting{{"passfile", ""}, {"sslcert", ""}, {"sslkey", ""}, {"sslrootcert", ""}}
+// certificates from this host's home directory or environment. sslrootcert (PGSSLROOTCERT) is not
+// here on purpose: it only says which servers the deployment trusts, and an empty value would
+// silently turn off the server verification it asks for.
+var pgNoLocalFiles = []pgSetting{{"passfile", ""}, {"sslcert", ""}, {"sslkey", ""}}
 
 // pgConnectionString builds a libpq keyword/value connection string from the given settings in order, followed by the
 // extra parameters in name order. Every value is quoted; a parameter name that is not a plain identifier, or a value

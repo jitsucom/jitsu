@@ -117,6 +117,15 @@ func duckDBDsn(config *DuckDBConfig) (string, error) {
 	return connectionString, nil
 }
 
+// lowerCaseKeys brings option names to one spelling: DuckDB ignores their case (TimeZone, timezone)
+func lowerCaseKeys(params map[string]string) map[string]string {
+	res := make(map[string]string, len(params))
+	for k, v := range params {
+		res[strings.ToLower(k)] = v
+	}
+	return res
+}
+
 func NewDuckDB(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 	config := &DuckDBConfig{}
 	if err := utils.ParseObject(bulkerConfig.DestinationConfig, config); err != nil {
@@ -126,6 +135,7 @@ func NewDuckDB(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 		return nil, err
 	}
 
+	config.Parameters = lowerCaseKeys(config.Parameters)
 	if config.MotherDuckToken != "" {
 		utils.MapPutIfAbsent(config.Parameters, "motherduck_token", config.MotherDuckToken)
 		utils.MapPutIfAbsent(config.Parameters, "custom_user_agent", "Jitsu")

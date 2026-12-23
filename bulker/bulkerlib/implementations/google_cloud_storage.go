@@ -77,8 +77,6 @@ func (gc *GoogleConfig) Validate() error {
 	default:
 		return errors.New("Google key_file must be string or json object")
 	}
-
-	return nil
 }
 
 func (gc *GoogleConfig) setServiceAccount(keyFile []byte) error {

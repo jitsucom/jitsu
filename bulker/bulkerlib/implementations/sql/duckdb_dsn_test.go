@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	bulker "github.com/jitsucom/bulker/bulkerlib"
+	"github.com/jitsucom/bulker/jitsubase/utils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -60,4 +61,13 @@ func TestColumnTypesOptionsAreNotSharedBetweenStreams(t *testing.T) {
 	second.Add(other)
 	require.Len(t, ColumnTypesOption.Get(first), 1)
 	require.Len(t, ColumnTypesOption.Get(second), 2)
+}
+
+func TestDuckDBOptionNamesIgnoreCase(t *testing.T) {
+	params := lowerCaseKeys(map[string]string{"TimeZone": "Europe/Berlin"})
+	utils.MapPutIfAbsent(params, "timezone", "UTC")
+	dsn, err := duckDBDsn(duckDBTestConfig("db", params))
+	require.NoError(t, err)
+	require.Equal(t, "md:db?timezone=Europe%2FBerlin", dsn)
+	require.NotNil(t, lowerCaseKeys(nil))
 }

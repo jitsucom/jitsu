@@ -57,13 +57,17 @@ type RedshiftConfig struct {
 	Params url.Values
 }
 
-func (cfg *RedshiftConfig) Sanitize() {
-	// Driver settings, not destination settings. The config parser still fills them by field name,
-	// and they can replace the assumed role with the identity of this host.
+// ClearDriverSettings removes settings of the driver that are not settings of a destination. The
+// config parser still fills them by field name, and they can replace the assumed role with the
+// identity of this host.
+func (cfg *RedshiftConfig) ClearDriverSettings() {
 	cfg.Params = nil
 	cfg.SecretsARN = ""
 	cfg.SharedConfigProfile = ""
 	cfg.SessionToken = ""
+}
+
+func (cfg *RedshiftConfig) Sanitize() {
 	if cfg.AuthenticationMethod == "iam" {
 		cfg.AccessKeyID = ""
 		cfg.SecretAccessKey = ""

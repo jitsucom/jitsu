@@ -2,7 +2,9 @@ package sql
 
 import (
 	"context"
+	"encoding/pem"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -201,4 +203,48 @@ func TestSSLConfigAcceptsOnlyPEMContent(t *testing.T) {
 	content, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, pem, string(content))
+}
+
+func TestPgConnectionStringKeepsTheTrustSettingsOfTheDeployment(t *testing.T) {
+	t.Setenv("PGSSLROOTCERT", "system")
+	cfg := parsePg(t, baseSettings(), map[string]string{"sslmode": "require"})
+	require.NotNil(t, cfg.TLSConfig)
+	require.False(t, cfg.TLSConfig.InsecureSkipVerify)
+	require.Equal(t, "db.customer.com", cfg.TLSConfig.ServerName)
+}
+
+func TestProcessSSLAcceptsServerCAAlone(t *testing.T) {
+	ca := httptest.NewTLSServer(nil)
+	defer ca.Close()
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Certificate().Raw}))
+	newConfig := func(ssl SSLConfig) *PostgresConfig {
+		return &PostgresConfig{DataSourceConfig: DataSourceConfig{Parameters: map[string]string{}}, SSLConfig: ssl}
+	}
+	config := newConfig(SSLConfig{SSLMode: SSLModeVerifyFull, SSLServerCA: caPEM})
+	require.NoError(t, ProcessSSL(t.TempDir(), config))
+	cfg := parsePg(t, baseSettings(), config.Parameters)
+	require.NotNil(t, cfg.TLSConfig.RootCAs)
+	require.False(t, cfg.TLSConfig.InsecureSkipVerify)
+	require.Empty(t, cfg.TLSConfig.Certificates)
+
+	for _, ssl := range []SSLConfig{
+		{SSLMode: SSLModeVerifyFull},
+		{SSLMode: SSLModeVerifyFull, SSLServerCA: caPEM, SSLClientCert: caPEM},
+		{SSLMode: SSLModeVerifyCA, SSLServerCA: caPEM, SSLClientKey: caPEM},
+	} {
+		require.Error(t, ProcessSSL(t.TempDir(), newConfig(ssl)))
+	}
+}
+
+func TestPostgresRemovesTempDirWhenSSLConfigIsRejected(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	_, err := NewPostgres(bulker.Config{Id: "p", BulkerType: PostgresBulkerTypeId, DestinationConfig: map[string]any{
+		"host": "127.0.0.1", "port": 1, "database": "db", "username": "u", "password": "p", "defaultSchema": "public",
+		"sslMode": "verify-full", "sslServerCA": "-----BEGIN CERTIFICATE-----", "sslClientCert": "/a/path", "sslClientKey": "/a/path",
+	}})
+	require.ErrorContains(t, err, "client_cert")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
