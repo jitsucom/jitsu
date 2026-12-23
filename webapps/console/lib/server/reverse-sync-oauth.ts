@@ -1,4 +1,3 @@
-import { timingSafeEqual } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import { GoogleAudienceCredentials } from "@jitsu/destination-functions/src/functions/google-ads/audience/meta";
 import { readReverseSync } from "./reverse-sync-export";
@@ -6,13 +5,6 @@ import type { NangoConfig } from "./oauth/nango-config";
 import { readGoogleAudienceConnectionToken } from "./google-audience-oauth";
 import { MicrosoftRuntimeCredentials } from "@jitsu/destination-functions/src/functions/microsoft-ads/meta";
 import { readMicrosoftAdsToken } from "./microsoft-ads-oauth";
-
-export function authorizeReverseRunner(authorization: string | undefined, secret: string | undefined) {
-  if (!secret) return false;
-  const expected = Buffer.from(`Bearer ${secret}`);
-  const actual = Buffer.from(authorization ?? "");
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
-}
 
 /** No caller-supplied Nango connection/integration/host; resolve from the current scoped sync. */
 export async function readReverseSyncToken(

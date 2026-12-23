@@ -3,7 +3,7 @@ import { http, HttpResponse } from "msw";
 import { deps, seedWorkspace } from "./support/harness";
 import { server } from "./support/msw";
 import { readReverseSync } from "../../lib/server/reverse-sync-export";
-import { readReverseSyncToken, authorizeReverseRunner } from "../../lib/server/reverse-sync-oauth";
+import { readReverseSyncToken } from "../../lib/server/reverse-sync-oauth";
 import type { NangoConfig } from "../../lib/server/oauth/nango-config";
 import { seedPendingReverseRun } from "./support/reverse-pending";
 
@@ -145,12 +145,6 @@ describe("reverse sync scoped provider OAuth", () => {
     await expect(readReverseSyncToken(f.prisma, { ...f.input, ...admission }, nango)).rejects.toThrow(
       "OAuth unavailable"
     );
-  });
-  it("requires a nonempty exact service bearer token", () => {
-    expect(authorizeReverseRunner("Bearer private", "private")).toBe(true);
-    for (const actual of [undefined, "", "private", "Bearer privatE", "Bearer private "])
-      expect(authorizeReverseRunner(actual, "private")).toBe(false);
-    expect(authorizeReverseRunner("Bearer ", "")).toBe(false);
   });
   it("returns only a short-lived access token for the destination-owned connection", async () => {
     const f = await fixture();

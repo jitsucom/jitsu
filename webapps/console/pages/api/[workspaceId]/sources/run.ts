@@ -5,7 +5,8 @@ import { ApiError } from "../../../../lib/shared/errors";
 import { getServerLog } from "../../../../lib/server/log";
 
 import { syncService } from "../../../../lib/server/route-services";
-import { isTruish, safeEqual } from "juava";
+import { isTruish } from "juava";
+import { authorizeSyncctl } from "../../../../lib/server/syncctl-auth";
 import { getServerEnv } from "../../../../lib/server/serverEnv";
 
 const log = getServerLog("sync-run");
@@ -56,12 +57,9 @@ export const route = createRoute()
     const { workspaceId } = query;
     //Since we need custom auth for request coming from scheduler, we need to set auth: false,
     //and add custom auth logic here
-    const syncAuthKey = serverEnv.SYNCCTL_AUTH_KEY ?? "";
-    const token = req.headers.authorization ?? "";
     let user: SessionUser | undefined;
     let trigger: "scheduled" | "manual" = "scheduled";
-    // constant-time compare: a compare with !== tells, by its time, how many leading characters of the key were right
-    if (!token || !syncAuthKey || !safeEqual(token.replace("Bearer ", ""), syncAuthKey)) {
+    if (!authorizeSyncctl(req.headers.authorization, serverEnv.SYNCCTL_AUTH_KEYS, { allowRaw: true })) {
       //not a call from scheduler, check ordinary auth
       trigger = "manual";
       user = await getUser(res, req);
