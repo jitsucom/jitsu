@@ -102,12 +102,9 @@ func NewRedshiftClassic(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 		return nil, err
 	}
 	sslConfig := SSLConfig{}
-	if err := utils.ParseObject(bulkerConfig.DestinationConfig, &sslConfig); err != nil {
-		return nil, fmt.Errorf("failed to parse destination config: %v", err)
-	}
-	if sslConfig.SSLServerCA == "" {
-		// these settings used to be ignored, and without a CA there is nothing to verify the server with
-		sslConfig = SSLConfig{}
+	// these settings used to be ignored, and without a CA there is nothing to verify the server with
+	if config.SSLServerCA != "" {
+		sslConfig = SSLConfig{SSLMode: config.SSLMode, SSLServerCA: config.SSLServerCA, SSLClientCert: config.SSLClientCert, SSLClientKey: config.SSLClientKey}
 	}
 	bulkerConfig.DestinationConfig = PostgresConfig{SSLConfig: sslConfig, DataSourceConfig: DataSourceConfig{
 		Host:       config.Host,

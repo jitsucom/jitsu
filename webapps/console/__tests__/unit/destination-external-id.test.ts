@@ -27,3 +27,11 @@ describe("destination inputFilter: IAM external id", () => {
     expect(saved).toMatchObject({ externalID: "other" });
   });
 });
+
+describe("Redshift TLS client key", () => {
+  it("is masked if a stored destination has it", async () => {
+    const stored: any = { id: "d1", type: "destination", workspaceId: "ws", name: "d", destinationType: "redshift" };
+    const shown = await getConfigObjectType("destination").outputFilter({ ...stored, sslClientKey: "secret-key" });
+    expect(JSON.stringify(shown)).not.toContain("secret-key");
+  });
+});

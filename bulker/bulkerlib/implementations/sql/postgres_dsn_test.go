@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	bulker "github.com/jitsucom/bulker/bulkerlib"
+	driver "github.com/jitsucom/bulker/bulkerlib/implementations/sql/redshift_driver"
 	"github.com/stretchr/testify/require"
 )
 
@@ -275,5 +276,16 @@ func TestRedshiftUsesInlineTLSSettings(t *testing.T) {
 		entries, err := os.ReadDir(dir)
 		require.NoError(t, err)
 		require.Empty(t, entries)
+	}
+}
+
+func TestRedshiftAcceptsTypedConfig(t *testing.T) {
+	config := driver.RedshiftConfig{
+		Host: "127.0.0.1", Port: 1, Db: "db", Username: "u", Password: "p", Schema: "public",
+		Region: "us-east-1", Bucket: "b", AccessKeyID: "id", SecretAccessKey: "secret",
+	}
+	for _, destinationConfig := range []any{config, &config} {
+		_, err := NewRedshift(bulker.Config{Id: "r", BulkerType: RedshiftBulkerTypeId, DestinationConfig: destinationConfig})
+		require.ErrorContains(t, err, "connect")
 	}
 }

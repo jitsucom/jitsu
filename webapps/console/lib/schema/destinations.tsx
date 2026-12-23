@@ -836,6 +836,10 @@ export const coreDestinations: DestinationType<any>[] = [
         password: true,
         hidden: obj => obj.authenticationMethod === "iam",
       },
+      // not in the form: Bulker accepts this key, so it must be masked if it is ever stored
+      sslClientKey: {
+        password: true,
+      },
       secretAccessKey: {
         hidden: obj => obj.authenticationMethod === "iam",
         password: true,

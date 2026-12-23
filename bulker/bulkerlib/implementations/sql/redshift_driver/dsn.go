@@ -30,6 +30,12 @@ type RedshiftConfig struct {
 	Password   string            `mapstructure:"password,omitempty" json:"password,omitempty" yaml:"password,omitempty"`
 	Parameters map[string]string `mapstructure:"parameters,omitempty" json:"parameters,omitempty" yaml:"parameters,omitempty"`
 
+	// TLS settings of a password connection, same as for Postgres. Not used by this driver.
+	SSLMode       string `mapstructure:"sslMode,omitempty" json:"sslMode,omitempty" yaml:"sslMode,omitempty"`
+	SSLServerCA   string `mapstructure:"sslServerCA,omitempty" json:"sslServerCA,omitempty" yaml:"sslServerCA,omitempty"`
+	SSLClientCert string `mapstructure:"sslClientCert,omitempty" json:"sslClientCert,omitempty" yaml:"sslClientCert,omitempty"`
+	SSLClientKey  string `mapstructure:"sslClientKey,omitempty" json:"sslClientKey,omitempty" yaml:"sslClientKey,omitempty"`
+
 	Serverless           bool   `mapstructure:"serverless,omitempty" json:"serverless,omitempty" yaml:"serverless,omitempty"`
 	AuthenticationMethod string `mapstructure:"authenticationMethod,omitempty" json:"authenticationMethod,omitempty" yaml:"authenticationMethod,omitempty"`
 
