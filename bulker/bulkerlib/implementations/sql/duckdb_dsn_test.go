@@ -1,0 +1,63 @@
+package sql
+
+import (
+	"net/url"
+	"testing"
+
+	bulker "github.com/jitsucom/bulker/bulkerlib"
+	"github.com/stretchr/testify/require"
+)
+
+func duckDBTestConfig(db string, params map[string]string) *DuckDBConfig {
+	return &DuckDBConfig{DataSourceConfig: DataSourceConfig{Db: db, Parameters: params}}
+}
+
+func TestDuckDBDsnEscapesAllowedParameters(t *testing.T) {
+	dsn, err := duckDBDsn(duckDBTestConfig("my_db", map[string]string{"motherduck_token": "a&b=c", "timezone": "UTC"}))
+	require.NoError(t, err)
+	parsed, err := url.Parse(dsn)
+	require.NoError(t, err)
+	require.Equal(t, "my_db", parsed.Opaque)
+	require.Equal(t, url.Values{"motherduck_token": {"a&b=c"}, "timezone": {"UTC"}}, parsed.Query())
+}
+
+func TestDuckDBDsnRejectsOptionsInDatabaseName(t *testing.T) {
+	for _, db := range []string{"db?threads=1", "db#x", "?threads=1"} {
+		_, err := duckDBDsn(duckDBTestConfig(db, nil))
+		require.ErrorContains(t, err, "database name", db)
+	}
+}
+
+func TestDuckDBDsnRejectsOtherParameters(t *testing.T) {
+	for _, name := range []string{"allow_unsigned_extensions", "extension_directory", "temp_directory", "TimeZone&threads"} {
+		_, err := duckDBDsn(duckDBTestConfig("db", map[string]string{name: "private-value"}))
+		require.ErrorContains(t, err, "unsupported", name)
+		require.NotContains(t, err.Error(), "private-value")
+	}
+}
+
+func TestDuckDBColumnTypesOption(t *testing.T) {
+	d := &DuckDB{}
+	check := func(value any) error {
+		option, err := bulker.ParseOption("columnTypes", map[string]any{"a": value})
+		require.NoError(t, err)
+		return d.validateOptions([]bulker.StreamOption{option})
+	}
+	for _, name := range []string{"text", "VARCHAR(255)", "DECIMAL(18, 2)", "DECIMAL (18,2)", "double precision", "timestamp(6) with time zone", "INTEGER[]", "character varying(10)", "TIMESTAMP WITHOUT TIME ZONE"} {
+		require.NoError(t, check(name), name)
+	}
+	for _, name := range []string{"text); SELECT 1; --", "text, b text", "text DEFAULT (1)", "text DEFAULT abs(1)", "bigint CHECK (0)", "text PRIMARY KEY", "text\n", "text 'a'", `STRUCT("a" int)`} {
+		require.Error(t, check(name), name)
+	}
+	require.Error(t, check([]string{"text", "text); SELECT 1; --"}))
+}
+
+func TestColumnTypesOptionsAreNotSharedBetweenStreams(t *testing.T) {
+	shared, other := WithColumnType("a", "text"), WithColumnType("b", "bigint")
+	first, second := &bulker.StreamOptions{}, &bulker.StreamOptions{}
+	first.Add(shared)
+	second.Add(shared)
+	second.Add(other)
+	require.Len(t, ColumnTypesOption.Get(first), 1)
+	require.Len(t, ColumnTypesOption.Get(second), 2)
+}
