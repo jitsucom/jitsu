@@ -105,8 +105,7 @@ func duckDBDsn(config *DuckDBConfig) (string, error) {
 	for k, v := range config.Parameters {
 		switch k {
 		case "motherduck_token", "custom_user_agent", "timezone",
-			"attach_mode", "saas_mode", "session_name", "session_hint", "dbinstance_inactivity_ttl", "connection_timeout",
-			"motherduck_attach_mode", "motherduck_saas_mode", "motherduck_session_name", "motherduck_session_hint", "motherduck_dbinstance_inactivity_ttl":
+			"motherduck_attach_mode", "motherduck_saas_mode", "motherduck_session_hint", "motherduck_dbinstance_inactivity_ttl":
 			params.Set(k, v)
 		default:
 			return "", fmt.Errorf("unsupported MotherDuck connection parameter %q", k)
@@ -123,11 +122,20 @@ func duckDBDsn(config *DuckDBConfig) (string, error) {
 	return connectionString, nil
 }
 
-// lowerCaseKeys brings option names to one spelling: DuckDB ignores their case (TimeZone, timezone)
-func lowerCaseKeys(params map[string]string) (map[string]string, error) {
+// motherDuckShortNames are options that MotherDuck also documents without the prefix. The Go driver needs the prefix.
+// session_name and connection_timeout are missing on purpose: the extension for our version of DuckDB doesn't have them.
+var motherDuckShortNames = map[string]bool{
+	"attach_mode": true, "saas_mode": true, "session_hint": true, "dbinstance_inactivity_ttl": true,
+}
+
+// normalizeKeys brings option names to one spelling: DuckDB ignores their case (TimeZone, timezone)
+func normalizeKeys(params map[string]string) (map[string]string, error) {
 	res := make(map[string]string, len(params))
 	for k, v := range params {
 		name := strings.ToLower(k)
+		if motherDuckShortNames[name] {
+			name = "motherduck_" + name
+		}
 		if other, ok := res[name]; ok && other != v {
 			return nil, fmt.Errorf("MotherDuck connection parameter %q is set more than once with different values", name)
 		}
@@ -145,7 +153,7 @@ func NewDuckDB(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 		return nil, err
 	}
 
-	params, err := lowerCaseKeys(config.Parameters)
+	params, err := normalizeKeys(config.Parameters)
 	if err != nil {
 		return nil, err
 	}

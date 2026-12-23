@@ -2,6 +2,7 @@ package sql
 
 import (
 	"net/url"
+	"strings"
 	"testing"
 
 	bulker "github.com/jitsucom/bulker/bulkerlib"
@@ -14,12 +15,12 @@ func duckDBTestConfig(db string, params map[string]string) *DuckDBConfig {
 }
 
 func TestDuckDBDsnEscapesAllowedParameters(t *testing.T) {
-	dsn, err := duckDBDsn(duckDBTestConfig("my_db", map[string]string{"motherduck_token": "a&b=c", "timezone": "UTC", "attach_mode": "single"}))
+	dsn, err := duckDBDsn(duckDBTestConfig("my_db", map[string]string{"motherduck_token": "a&b=c", "timezone": "UTC", "motherduck_attach_mode": "single"}))
 	require.NoError(t, err)
 	parsed, err := url.Parse(dsn)
 	require.NoError(t, err)
 	require.Equal(t, "my_db", parsed.Opaque)
-	require.Equal(t, url.Values{"motherduck_token": {"a&b=c"}, "timezone": {"UTC"}, "attach_mode": {"single"}}, parsed.Query())
+	require.Equal(t, url.Values{"motherduck_token": {"a&b=c"}, "timezone": {"UTC"}, "motherduck_attach_mode": {"single"}}, parsed.Query())
 }
 
 func TestDuckDBDsnRejectsOptionsInDatabaseName(t *testing.T) {
@@ -64,18 +65,18 @@ func TestColumnTypesOptionsAreNotSharedBetweenStreams(t *testing.T) {
 }
 
 func TestDuckDBOptionNamesIgnoreCase(t *testing.T) {
-	params, err := lowerCaseKeys(map[string]string{"TimeZone": "Europe/Berlin", "timezone": "Europe/Berlin"})
+	params, err := normalizeKeys(map[string]string{"TimeZone": "Europe/Berlin", "timezone": "Europe/Berlin"})
 	require.NoError(t, err)
 	utils.MapPutIfAbsent(params, "timezone", "UTC")
 	dsn, err := duckDBDsn(duckDBTestConfig("db", params))
 	require.NoError(t, err)
 	require.Equal(t, "md:db?timezone=Europe%2FBerlin", dsn)
 
-	params, err = lowerCaseKeys(nil)
+	params, err = normalizeKeys(nil)
 	require.NoError(t, err)
 	require.NotNil(t, params)
 
-	_, err = lowerCaseKeys(map[string]string{"motherduck_token": "secret-one", "MotherDuck_Token": "secret-two"})
+	_, err = normalizeKeys(map[string]string{"motherduck_token": "secret-one", "MotherDuck_Token": "secret-two"})
 	require.ErrorContains(t, err, "motherduck_token")
 	require.NotContains(t, err.Error(), "secret")
 }
@@ -88,4 +89,16 @@ func TestDuckDBErrorsDoNotRepeatTheToken(t *testing.T) {
 		require.ErrorContains(t, err, "database name", db)
 		require.NotContains(t, err.Error(), "SECRET")
 	}
+}
+
+func TestDuckDBShortOptionNamesGetThePrefix(t *testing.T) {
+	for _, name := range []string{"attach_mode", "Saas_Mode", "session_hint", "dbinstance_inactivity_ttl"} {
+		params, err := normalizeKeys(map[string]string{name: "x"})
+		require.NoError(t, err)
+		dsn, err := duckDBDsn(duckDBTestConfig("db", params))
+		require.NoError(t, err)
+		require.Equal(t, "md:db?motherduck_"+strings.ToLower(name)+"=x", dsn)
+	}
+	_, err := normalizeKeys(map[string]string{"attach_mode": "single", "motherduck_attach_mode": "workspace"})
+	require.ErrorContains(t, err, "motherduck_attach_mode")
 }

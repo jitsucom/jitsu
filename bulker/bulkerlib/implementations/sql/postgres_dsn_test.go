@@ -219,6 +219,8 @@ func TestPgConnectionStringKeepsTheTrustSettingsOfTheDeployment(t *testing.T) {
 
 	cfg = parsePg(t, baseSettings(), map[string]string{"sslmode": "disable"})
 	require.Nil(t, cfg.TLSConfig)
+	_, err := pgConnectionString(baseSettings(), map[string]string{"sslmode": "disable", "sslrootcert": "system"})
+	require.ErrorContains(t, err, "sslrootcert=system can't be used with sslmode=disable")
 }
 
 func TestProcessSSLAcceptsServerCAAlone(t *testing.T) {
