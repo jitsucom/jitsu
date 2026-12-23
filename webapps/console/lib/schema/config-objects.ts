@@ -233,9 +233,17 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       return merged;
     },
 
-    inputFilter: async (obj: DestinationConfig, context) => {
+    inputFilter: async (obj: DestinationConfig, context, workspace) => {
       if (context === "create" && obj.provisioned) {
         throw new ApiError(`Can't create provisioned destination through API (${obj.id})`);
+      }
+      if ((obj as any).authenticationMethod === "iam") {
+        // The external id proves to AWS that the role was granted to this workspace, so it can't be chosen freely
+        const externalID = (obj as any).externalID;
+        if (externalID && externalID !== workspace.id) {
+          throw new ApiError(`External ID must be the workspace id (${workspace.id})`, { status: 400 });
+        }
+        obj = { ...obj, externalID: workspace.id } as DestinationConfig;
       }
       // Remove masked values
       const secretPaths = getDestinationSecretPaths(obj.destinationType);
