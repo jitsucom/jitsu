@@ -82,7 +82,7 @@ describe("resolveEntitlements", () => {
       ["Syncs", syncs],
     ] as const) {
       const check = assertPaidAccess(user, WS.id, feature);
-      if (allowed) await expect(check).resolves.toBeUndefined();
+      if (allowed) await expect(check).resolves.toMatchObject({ planId: plan });
       else await expect(check).rejects.toMatchObject({ status: 403 });
     }
   });

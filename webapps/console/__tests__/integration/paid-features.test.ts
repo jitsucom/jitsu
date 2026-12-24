@@ -266,7 +266,9 @@ it("enforces an explicit Sync grant's minimum interval on create, upsert and pat
   await expect(config.updateLink(user, workspaceId, id, { data: data("0 1,23 * * *") })).rejects.toMatchObject({
     status: 400,
   });
-  await config.updateLink(user, workspaceId, id, { data: data("0 1,23 * * 1") });
+  for (const days of ["*", "*/1", "?/1"]) {
+    await config.updateLink(user, workspaceId, id, { data: data(`0 1,23 ${days} * MON`) });
+  }
   await config.updateLink(user, workspaceId, id, { data: data("") });
 });
 

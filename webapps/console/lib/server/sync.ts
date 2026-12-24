@@ -410,7 +410,10 @@ export function validateSyncSchedule(
 
   let fields: CronFieldCollection;
   try {
-    fields = CronExpressionParser.parse(schedule, { tz }).fields;
+    // Kubernetes treats */1 and ?/1 as wildcards when it combines the
+    // day-of-month and weekday fields. cron-parser otherwise treats them as lists.
+    const normalized = schedule.replace(/([*?])\/0*1(?=\s|$)/g, "$1");
+    fields = CronExpressionParser.parse(normalized, { tz }).fields;
   } catch (e: any) {
     throw new Error(`Invalid cron schedule "${schedule}": ${e?.message || e}`);
   }
