@@ -1,3 +1,5 @@
+import { PaidFeatureNotice } from "../Billing/PaidFeatureGate";
+import type { WorkspaceEntitlementsResult } from "../../lib/entitlements";
 import styles from "./ServicesCatalog.module.css";
 
 import { FaDatabase, FaDocker } from "react-icons/fa";
@@ -61,13 +63,27 @@ export function getServiceIcon(source: SourceType, icons: Record<string, string>
   );
 }
 
-export const ServicesCatalog: React.FC<{ onClick: (packageType, packageId: string, version?: string) => void }> = ({
-  onClick,
-}) => {
+export const ServicesCatalog: React.FC<{
+  access: WorkspaceEntitlementsResult;
+  signal?: AbortSignal;
+  onClick: (packageType, packageId: string, version?: string) => void;
+}> = ({ access, signal, onClick }) => {
   const { data, isLoading, error } = useApi<{ sources: SourceType[] }>(`/api/sources?mode=meta`);
   const customImages = useConfigObjectList("custom-image");
   const sourcesIconsLoader = useApi<{ sources: SourceType[] }>(`/api/sources?mode=icons-only`);
   const workspace = useWorkspace();
+  const [selection, setSelection] = React.useState<{ source: SourceType; signal?: AbortSignal } | null>(null);
+  const selected = selection?.signal === signal ? selection?.source : null;
+  // The catalog may load before billing. Keep the latest click through a lookup or retry.
+  React.useEffect(() => {
+    if (!selected || signal?.aborted || access.syncs !== true) return;
+    setSelection(null);
+    onClick(
+      selected.packageType,
+      selected.packageId,
+      selected.meta.connectorSubtype === "custom image" ? selected.meta.dockerImageTag : undefined
+    );
+  }, [access.syncs, onClick, selected, signal]);
   const [filter, setFilter] = React.useState("");
   const appconfig = useAppConfig();
   const sourcesIcons: Record<string, string> = sourcesIconsLoader.data
@@ -98,6 +114,7 @@ export const ServicesCatalog: React.FC<{ onClick: (packageType, packageId: strin
   const groups = groupByType(sources);
   return (
     <div className="p-6 flex flex-col flex-shrink w-full h-full overflow-y-auto">
+      {selected && <PaidFeatureNotice access={access} feature="Syncs" />}
       <div key={"filter"} className={"m-4"}>
         <Input
           allowClear
@@ -139,13 +156,7 @@ export const ServicesCatalog: React.FC<{ onClick: (packageType, packageId: strin
                       <div
                         key={source.id}
                         className={`flex items-center cursor-pointer relative w-72 border border-textDisabled ${"hover:scale-105 hover:border-primary"} transition ease-in-out rounded-lg px-4 py-4 space-x-4 m-4`}
-                        onClick={() =>
-                          onClick(
-                            source.packageType,
-                            source.packageId,
-                            source.meta?.connectorSubtype === "custom image" ? source.meta?.dockerImageTag : undefined
-                          )
-                        }
+                        onClick={() => setSelection({ source, signal })}
                       >
                         <div className={`${styles.icon} flex`}>{getServiceIcon(source, sourcesIcons)}</div>
                         <div>

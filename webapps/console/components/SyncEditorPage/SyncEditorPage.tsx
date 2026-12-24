@@ -20,7 +20,6 @@ import { LabelEllipsis } from "../LabelEllipsis/LabelEllipsis";
 import { createDisplayName } from "../../lib/zod";
 import xor from "lodash/xor";
 import timezones from "timezones-list";
-import { useBilling } from "../Billing/BillingProvider";
 import { WLink } from "../Workspace/WLink";
 import { useStoreReload } from "../../lib/store";
 import capitalize from "lodash/capitalize";
@@ -68,9 +67,9 @@ const scheduleOptions = [
     minuteFrequency: 1,
   },
   {
+    // The server checks the entered expression on save.
     label: "Custom",
     value: "custom",
-    minuteFrequency: 0,
   },
 ];
 
@@ -132,16 +131,17 @@ function ServiceSelector(props: SelectorProps<ServiceConfig>) {
 }
 
 function SyncEditor({
+  minimumSyncIntervalMinutes,
   services,
   destinations,
   links,
 }: {
+  minimumSyncIntervalMinutes?: number;
   services: ServiceConfig[];
   destinations: DestinationConfig[];
   links: z.infer<typeof ConfigurationObjectLinkDbModel>[];
 }) {
   const router = useRouter();
-  const billing = useBilling();
   const appConfig = useAppConfig();
   const existingLink = router.query.id ? links.find(link => link.id === router.query.id) : undefined;
 
@@ -679,16 +679,23 @@ function SyncEditor({
       : undefined,
   ].filter(Boolean) as EditorItem[];
   if (appConfig.syncs.scheduler.enabled) {
-    const disableScheduling =
-      billing.enabled && !billing.loading && typeof billing.settings.maximumSyncFrequency === "undefined";
+    const disableScheduling = minimumSyncIntervalMinutes === undefined;
     configItems.push({
       name: "Schedule",
       documentation: "Select schedule to run sync",
       component: disableScheduling ? (
         <div className="text-xs font-normal text-textLight">
-          <div>Your plan allows to only manual runs.</div>
+          <div>Your plan allows manual runs only.</div>
+          {syncOptions.schedule && (
+            <div>
+              Current schedule <code>{syncOptions.schedule}</code>
+              <Button disabled={!canEdit} type="link" onClick={() => updateOptions({ schedule: "" })}>
+                Disable schedule
+              </Button>
+            </div>
+          )}
           <WLink className="underline flex space-x-3 items-center" href="/settings/billing">
-            Please upgrade to any paid plan to enable scheduled runs
+            View plans with scheduled runs
             <ExternalLink className="w-4 h-4" />
           </WLink>
         </div>
@@ -698,10 +705,9 @@ function SyncEditor({
           className="w-80"
           options={scheduleOptions.map(({ minuteFrequency, ...rest }) => {
             const optionDisabled =
-              billing.enabled &&
-              !billing.loading &&
-              typeof billing.settings.maximumSyncFrequency !== "undefined" &&
-              minuteFrequency < billing.settings.maximumSyncFrequency;
+              minimumSyncIntervalMinutes !== undefined &&
+              minuteFrequency !== undefined &&
+              minuteFrequency < minimumSyncIntervalMinutes;
             return {
               ...rest,
               label: `${rest.label} ${optionDisabled ? "(Plan upgrade required)" : ""}`,
@@ -720,7 +726,7 @@ function SyncEditor({
         />
       ),
     });
-    if (showCustomSchedule) {
+    if (showCustomSchedule && !disableScheduling) {
       configItems.push({
         name: "Schedule (Cron)",
         documentation: (
@@ -731,7 +737,11 @@ function SyncEditor({
         ),
         component: (
           <div className="w-80">
-            <Input value={syncOptions.schedule} onChange={e => updateOptions({ schedule: e.target.value })} />
+            <Input
+              disabled={!canEdit}
+              value={syncOptions.schedule}
+              onChange={e => updateOptions({ schedule: e.target.value })}
+            />
           </div>
         ),
       });
@@ -743,7 +753,7 @@ function SyncEditor({
           "Select timezone for scheduler. E.g. 'Every day' setting runs sync at 00:00 in selected timezone",
         component: (
           <Select
-            disabled={!canEdit}
+            disabled={!canEdit || disableScheduling}
             showSearch={true}
             popupMatchSelectWidth={false}
             className="w-80"

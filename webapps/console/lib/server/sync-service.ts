@@ -1,3 +1,4 @@
+import { assertPaidAccess } from "./plan-gate";
 import type { PrismaClient } from "@prisma/client";
 import type { Pool } from "pg";
 import type { ClickHouseClient } from "@clickhouse/client";
@@ -310,9 +311,11 @@ export class SyncService {
   async getConnectorSpec(
     user: SessionUser,
     workspaceId: string,
-    opts: { package: string; version: string; force?: boolean }
+    opts: { package: string; version: string; force?: boolean },
+    req?: NextApiRequest
   ): Promise<SyncOpResult> {
     const authorizedWorkspaceId = await this.preflightWorkspaceId(user, workspaceId);
+    await assertPaidAccess(user, authorizedWorkspaceId, "Syncs", req);
     assertConnectorImageAllowed(opts);
     const { url, authHeaders } = this.syncctl();
     try {
@@ -360,9 +363,11 @@ export class SyncService {
   async discoverStreams(
     user: SessionUser,
     workspaceId: string,
-    opts: { serviceId: string; refresh?: boolean; force?: boolean }
+    opts: { serviceId: string; refresh?: boolean; force?: boolean },
+    req?: NextApiRequest
   ): Promise<SyncOpResult> {
     const authorizedWorkspaceId = await this.preflightWorkspaceId(user, workspaceId);
+    await assertPaidAccess(user, authorizedWorkspaceId, "Syncs", req);
     const { url, authHeaders } = this.syncctl();
     try {
       const { service, storageKey } = await this.getServiceWithStorageKey(authorizedWorkspaceId, opts.serviceId);
@@ -429,9 +434,11 @@ export class SyncService {
   async triggerSourceCheck(
     user: SessionUser,
     workspaceId: string,
-    opts: { serviceId?: string; config?: any; storageKey?: string }
+    opts: { serviceId?: string; config?: any; storageKey?: string },
+    req?: NextApiRequest
   ): Promise<SyncOpResult> {
     const authorizedWorkspaceId = await this.preflightWorkspaceId(user, workspaceId);
+    await assertPaidAccess(user, authorizedWorkspaceId, "Syncs", req);
     const { url, authHeaders } = this.syncctl();
     let source: any;
     let storageKey: string;
@@ -537,9 +544,11 @@ export class SyncService {
   async resetSyncState(
     user: SessionUser,
     workspaceId: string,
-    opts: { syncId: string; stream?: string }
+    opts: { syncId: string; stream?: string },
+    req?: NextApiRequest
   ): Promise<SyncOpResult> {
     await verifyAccess(user, workspaceId);
+    await assertPaidAccess(user, workspaceId, "Syncs", req);
     const sync = await this.getSync(workspaceId, opts.syncId);
     if (!sync) {
       return { ok: false, error: "sync not found" };
@@ -570,9 +579,11 @@ export class SyncService {
   async setSyncState(
     user: SessionUser,
     workspaceId: string,
-    opts: { syncId: string; stream: string; state: any }
+    opts: { syncId: string; stream: string; state: any },
+    req?: NextApiRequest
   ): Promise<SyncOpResult> {
     await verifyAccess(user, workspaceId);
+    await assertPaidAccess(user, workspaceId, "Syncs", req);
     const sync = await this.getSync(workspaceId, opts.syncId);
     if (!sync) {
       return { ok: false, error: "sync not found" };

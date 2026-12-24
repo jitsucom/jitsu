@@ -9,7 +9,7 @@ vi.mock("juava", async importOriginal => {
 
 vi.mock("../../lib/server/ee", () => ({
   isEEAvailable: () => true,
-  getEeConnection: () => ({ host: "https://ee.test/" }),
+  getEeServerConnection: () => ({ host: "https://ee.test/" }),
   serviceTokenHeaders: () => ({}),
   eeAuthHeadersOrServiceToken: () => ({}),
 }));

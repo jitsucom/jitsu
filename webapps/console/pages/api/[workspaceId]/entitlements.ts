@@ -7,6 +7,10 @@ import { requireDefined } from "juava";
 /** null means access could not be determined, not that an upgrade is required. */
 export const WorkspaceEntitlements = z.object({
   customDomains: z.boolean().nullable(),
+  functions: z.boolean().nullable(),
+  syncs: z.boolean().nullable(),
+  minimumSyncIntervalMinutes: z.number().optional(),
+  disabledBySettings: z.array(z.enum(["Functions", "Syncs"])),
   identityStitching: z.boolean().nullable(),
 });
 

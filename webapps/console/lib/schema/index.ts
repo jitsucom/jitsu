@@ -151,6 +151,10 @@ const BillingSettingsShape = z.object({
   renewAfterExpiration: z.boolean().default(false).optional(),
   //if subscription starts some time in the future, for enterprise plans only
   futureSubscriptionDate: z.string().optional(),
+  // Only JSON booleans override plan defaults. Ignore malformed values without
+  // breaking the other billing settings for this workspace.
+  functionsEnabled: z.boolean().optional().catch(undefined),
+  syncsEnabled: z.boolean().optional().catch(undefined),
   profileBuilderEnabled: z.boolean().default(false).optional(),
   /** Live Events observability export (JITSU-138); comes from stripe plan
    * metadata via billing/settings, like the other per-feature flags */

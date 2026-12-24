@@ -1,4 +1,4 @@
-import type { PrismaClient } from "@prisma/client";
+import { Prisma, type ConfigurationObjectLink, type PrismaClient } from "@prisma/client";
 import type { NextApiRequest } from "next";
 import { deepCopy, randomId, requireDefined, rpc } from "juava";
 import { SessionUser, SyncOptionsType } from "../schema";
@@ -13,7 +13,13 @@ import { getCoreDestinationTypeNonStrict, MASKED_SECRET } from "../schema/destin
 import { hasAdminProfile, isPlatformAdmin, keyWorkspaceScope, verifyAccess, verifyAccessWithRole } from "../api";
 import { describeValidationIssues, prepareZodObjectForDeserialization, validationIssues } from "../zod";
 import { ApiError } from "../shared/errors";
-import { assertCustomDomainsAllowed, assertIdentityStitchingAllowed } from "./plan-gate";
+import {
+  addsFunction,
+  assertConfigWriteAllowed,
+  assertPaidAccess,
+  assertCustomDomainsAllowed,
+  assertIdentityStitchingAllowed,
+} from "./plan-gate";
 import { configObjectAuditLog } from "./audit-log";
 import { productTelemetryEnabled, trackTelemetryEvent, withProductAnalytics } from "./telemetry";
 import { scheduleSync, validateSyncSchedule } from "./sync";
@@ -268,6 +274,7 @@ export class ConfigObjectsService {
       await this.prisma.workspace.findFirst({ where: { id: workspaceId } }),
       `Workspace ${workspaceId} not found`
     );
+    await assertConfigWriteAllowed(user, workspaceId, type, opts.req);
     const configObjectType = getConfigObjectType(type);
     // Inject type/workspaceId so parseObject sees a complete object. `id` is
     // caller-dependent: the HTTP route requires the client to send it (the base
@@ -395,6 +402,7 @@ export class ConfigObjectsService {
     if (!object) {
       throw new ApiError(`${type} with id ${id} does not exist`, { status: 404 });
     }
+    await assertConfigWriteAllowed(user, workspaceId, type, opts.req);
     // Snapshot before merge — `merge` may mutate `object.config` in place.
     const prevVersion = deepCopy(object.config);
     const merged = await configObjectType.merge(object.config, { ...body, id, workspaceId });
@@ -585,13 +593,7 @@ export class ConfigObjectsService {
       });
     }
 
-    if (type === "sync" && data) {
-      try {
-        validateSyncSchedule(data);
-      } catch (e: any) {
-        throw new ApiError(e.message, { status: 400 });
-      }
-    }
+    if (type === "sync") await this.checkSyncWrite(user, workspaceId, data, opts.req);
 
     if (opts.strict) {
       await this.validateLinkData(workspaceId, type, toId, data);
@@ -610,6 +612,9 @@ export class ConfigObjectsService {
     }
     if (existingLink?.type === "reverse-sync") {
       throw new ApiError("Use the Reverse ETL sync endpoint to change this connection", { status: 400 });
+    }
+    if (existingLink && (existingLink.type ?? "push") !== type) {
+      throw new ApiError("A connection's type cannot be changed", { status: 400 });
     }
 
     const co = this.prisma.configurationObject;
@@ -634,15 +639,11 @@ export class ConfigObjectsService {
     }
     // JITSU-228: refuse switching Identity Stitching on without the entitlement.
     await assertIdentityStitchingAllowed(user, workspaceId, data, existingLink?.data, opts.req);
+    if (addsFunction(data, existingLink?.data)) await assertPaidAccess(user, workspaceId, "Functions", opts.req);
 
     let createdOrUpdated: any;
     if (existingLink) {
-      createdOrUpdated = await this.mutateEventLink(workspaceId, existingLink.toId, existingLink.type ?? "push", tx =>
-        tx.configurationObjectLink.update({
-          where: { id: existingLink.id },
-          data: { data, deleted: false, workspaceId },
-        })
-      );
+      createdOrUpdated = await this.saveExistingLink(existingLink, data);
       await configObjectAuditLog(
         user,
         workspaceId,
@@ -723,19 +724,12 @@ export class ConfigObjectsService {
       });
     }
     const data = patch.data !== undefined ? patch.data : existing.data;
-    if (type === "sync" && data) {
-      try {
-        validateSyncSchedule(data);
-      } catch (e: any) {
-        throw new ApiError(e.message, { status: 400 });
-      }
-    }
+    if (type === "sync") await this.checkSyncWrite(user, workspaceId, data, opts.req);
     await this.validateLinkData(workspaceId, type, existing.toId, data);
     // JITSU-228: a connection that already has it keeps it; only turning it on is gated.
     await assertIdentityStitchingAllowed(user, workspaceId, data, existing.data, opts.req);
-    const updated = await this.mutateEventLink(workspaceId, existing.toId, type, tx =>
-      tx.configurationObjectLink.update({ where: { id: existing.id }, data: { data } })
-    );
+    if (addsFunction(data, existing.data)) await assertPaidAccess(user, workspaceId, "Functions", opts.req);
+    const updated = await this.saveExistingLink(existing, data);
     await configObjectAuditLog(
       user,
       workspaceId,
@@ -746,6 +740,38 @@ export class ConfigObjectsService {
       opts.req
     );
     return { id: updated.id, updated: true };
+  }
+
+  private async checkSyncWrite(
+    user: SessionUser,
+    workspaceId: string,
+    data: SyncOptionsType | undefined,
+    req?: NextApiRequest
+  ) {
+    const billing = await assertPaidAccess(user, workspaceId, "Syncs", req);
+    try {
+      validateSyncSchedule(data, billing?.maximumSyncFrequency);
+    } catch (e: any) {
+      throw new ApiError(e.message, { status: 400 });
+    }
+  }
+
+  private async saveExistingLink(existing: ConfigurationObjectLink, data: any) {
+    // Compare the actual JSON in the UPDATE. Two edits can share an updatedAt
+    // millisecond. A stale save must never put back a detached Function.
+    return this.mutateEventLink(existing.workspaceId, existing.toId, existing.type ?? "push", async tx => {
+      const [updated] = await tx.configurationObjectLink.updateManyAndReturn({
+        where: {
+          id: existing.id,
+          workspaceId: existing.workspaceId,
+          deleted: false,
+          data: { equals: existing.data ?? Prisma.AnyNull },
+        },
+        data: { data, deleted: false },
+      });
+      if (!updated) throw new ApiError("Connection changed. Reload it and retry your edit.", { status: 409 });
+      return updated;
+    });
   }
 
   /**

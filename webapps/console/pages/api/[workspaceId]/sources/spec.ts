@@ -32,12 +32,17 @@ export const route = createRoute()
     }),
     result: resultType,
   })
-  .handler(async ({ user, query }) => {
-    return syncService().getConnectorSpec(user, query.workspaceId, {
-      package: query.package,
-      version: query.version,
-      force: isTruish(query.force),
-    });
+  .handler(async ({ user, query, req }) => {
+    return syncService().getConnectorSpec(
+      user,
+      query.workspaceId,
+      {
+        package: query.package,
+        version: query.version,
+        force: isTruish(query.force),
+      },
+      req
+    );
   });
 
 export default route.toNextApiHandler();

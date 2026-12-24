@@ -1,3 +1,5 @@
+import { useEntitlements } from "../../lib/entitlements";
+import { PaidEditorGate } from "../../components/Billing/PaidFeatureGate";
 import { WorkspacePageLayout } from "../../components/PageLayout/WorkspacePageLayout";
 import { ConfigEditor, ConfigEditorProps } from "../../components/ConfigObjectEditor/ConfigEditor";
 import { ServiceConfig } from "../../lib/schema";
@@ -82,11 +84,14 @@ const ConnectionsHint: React.FC<{ connections: any[]; service: ServiceConfig }> 
 const ServicesList: React.FC<{}> = () => {
   const workspace = useWorkspace();
 
+  // Ant keeps the catalog mounted with its previous props during the exit animation.
+  const [catalogSession, setCatalogSession] = React.useState(() => new AbortController());
   const [showCatalog, setShowCatalog] = useQueryStringState<boolean>("showCatalog", {
     defaultValue: false,
     ...serialization.bool,
   });
   const router = useRouter();
+  const access = useEntitlements(showCatalog || !!router.query.id);
   const appconfig = useAppConfig();
   const links = useConfigObjectLinks();
 
@@ -224,6 +229,7 @@ const ServicesList: React.FC<{}> = () => {
       }
     },
     addAction: () => {
+      setCatalogSession(new AbortController());
       setShowCatalog(true);
     },
     editorTitle: (obj: ServiceConfig, isNew: boolean, meta) => {
@@ -267,9 +273,17 @@ const ServicesList: React.FC<{}> = () => {
       },
     ],
   };
+  if (router.query.id) {
+    return (
+      <PaidEditorGate key={workspace.id + ":" + router.query.id} access={access} feature="Syncs">
+        <ConfigEditor {...(config as any)} />
+      </PaidEditorGate>
+    );
+  }
   return (
     <>
       <Modal
+        destroyOnHidden
         styles={{
           body: {
             overflowY: "auto",
@@ -283,10 +297,15 @@ const ServicesList: React.FC<{}> = () => {
         open={showCatalog}
         style={{ minWidth: 1000 }}
         width="90vw"
-        onCancel={() => setShowCatalog(false)}
+        onCancel={() => {
+          catalogSession.abort();
+          setShowCatalog(false);
+        }}
         footer={null}
       >
         <ServicesCatalog
+          access={access}
+          signal={catalogSession.signal}
           onClick={async (packageType, packageId, version) => {
             await setShowCatalog(false).then(() =>
               router.push(

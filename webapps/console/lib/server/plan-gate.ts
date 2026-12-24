@@ -1,3 +1,4 @@
+import isEqual from "lodash/isEqual";
 import { NextApiRequest } from "next";
 import { getLog, rpc } from "juava";
 import { ApiError } from "../shared/errors";
@@ -8,7 +9,7 @@ import {
   hasIdentityStitching,
   IDENTITY_STITCHING_FUNCTION_ID,
 } from "../shared/plan-features";
-import { eeAuthHeadersOrServiceToken, getEeConnection, isEEAvailable, serviceTokenHeaders } from "./ee";
+import { eeAuthHeadersOrServiceToken, getEeServerConnection, isEEAvailable, serviceTokenHeaders } from "./ee";
 
 const log = getLog("plan-gate");
 
@@ -40,7 +41,7 @@ const PLAN_UNVERIFIED = "Could not verify your subscription plan. Please try aga
 /** Billing settings for a workspace, straight from ee-api. Fails closed. */
 async function fetchPlan(workspaceId: string, user: SessionUser, req?: NextApiRequest) {
   try {
-    const settings: any = await rpc(`${getEeConnection().host}api/billing/settings`, {
+    const settings: any = await rpc(`${getEeServerConnection().host}api/billing/settings`, {
       method: "GET",
       query: { workspaceId, email: user.email },
       headers: {
@@ -107,13 +108,16 @@ export async function assertCustomDomainsAllowed(
  * billing provider, this uses EE availability independently of Firebase.
  * A lookup failure returns unknown instead of an upgrade-required verdict.
  */
-export async function resolveEntitlements(
-  user: SessionUser,
-  workspace: { id: string },
-  req?: NextApiRequest
-): Promise<{ customDomains: boolean | null; identityStitching: boolean | null }> {
+export async function resolveEntitlements(user: SessionUser, workspace: { id: string }, req?: NextApiRequest) {
   if (!isEEAvailable()) {
-    return { customDomains: true, identityStitching: true };
+    return {
+      customDomains: true,
+      identityStitching: true,
+      functions: true,
+      syncs: true,
+      minimumSyncIntervalMinutes: 0,
+      disabledBySettings: [],
+    };
   }
   let billing: Awaited<ReturnType<typeof fetchPlan>> | undefined;
   try {
@@ -122,11 +126,17 @@ export async function resolveEntitlements(
     // null is "unknown", not "denied". The caller renders neither an upgrade
     // prompt nor an entitlement; the write gate still fails closed with 503, so
     // nothing is granted by this uncertainty.
-    return { customDomains: null, identityStitching: null };
+    return { customDomains: null, identityStitching: null, functions: null, syncs: null, disabledBySettings: [] };
   }
   return {
     customDomains: canUseCustomDomains(billing),
     identityStitching: canUseIdentityStitching(billing),
+    functions: hasPaidAccess(billing, "Functions"),
+    syncs: hasPaidAccess(billing, "Syncs"),
+    minimumSyncIntervalMinutes: billing.maximumSyncFrequency ?? (billing.syncsEnabled === true ? 0 : undefined),
+    disabledBySettings: (["Functions", "Syncs"] as const).filter(
+      feature => featureOverride(billing, feature) === false
+    ),
   };
 }
 
@@ -185,4 +195,62 @@ export async function assertIdentityStitchingAllowed(
       { status: 403 }
     );
   }
+}
+
+// parseBillingSettings resolves unrestricted workspaces to $admin and
+// future contracts to Free. Keep this aligned with billing's Sync quota.
+function featureOverride(billing: ReturnType<typeof parseBillingSettings>, feature: "Functions" | "Syncs") {
+  return feature === "Functions" ? billing.functionsEnabled : billing.syncsEnabled;
+}
+
+function hasPaidAccess(billing: ReturnType<typeof parseBillingSettings>, feature: "Functions" | "Syncs") {
+  return featureOverride(billing, feature) ?? (!!billing.planId && billing.planId !== "free");
+}
+
+export async function assertPaidAccess(
+  user: SessionUser,
+  workspaceId: string,
+  feature: "Functions" | "Syncs",
+  req?: NextApiRequest
+) {
+  if (!isEEAvailable()) return;
+  const billing = await fetchPlan(workspaceId, user, req);
+  if (!hasPaidAccess(billing, feature)) {
+    const message =
+      featureOverride(billing, feature) !== false
+        ? `${feature} require a paid plan. Upgrade your workspace to continue.`
+        : `${feature} are disabled for this workspace.`;
+    throw new ApiError(message, { status: 403 });
+  }
+  return billing;
+}
+
+export async function assertConfigWriteAllowed(
+  user: SessionUser,
+  workspaceId: string,
+  type: string,
+  req?: NextApiRequest
+) {
+  if (type === "function") await assertPaidAccess(user, workspaceId, "Functions", req);
+  if (type === "service") await assertPaidAccess(user, workspaceId, "Syncs", req);
+}
+
+function userFunctions(data: any): unknown[] {
+  return Array.isArray(data?.functions)
+    ? data.functions.filter((f: any) => typeof f?.functionId === "string" && f.functionId.startsWith("udf."))
+    : [];
+}
+
+// Keep existing pipelines working. A removal is safe, but duplicating,
+// replacing or changing an attachment requires paid access. Built-ins have
+// their own rules and can be interleaved with user-defined functions.
+export function addsFunction(next: unknown, previous: unknown): boolean {
+  const before = userFunctions(previous);
+  let index = 0;
+  for (const fn of userFunctions(next)) {
+    while (index < before.length && !isEqual(before[index], fn)) index++;
+    if (index === before.length) return true;
+    index++;
+  }
+  return false;
 }

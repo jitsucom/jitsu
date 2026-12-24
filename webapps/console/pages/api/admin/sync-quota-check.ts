@@ -23,7 +23,7 @@ const serverEnv = getServerEnv();
 // Auth: SYNCCTL_AUTH_KEY bearer. EE JWT signing stays in the console process
 // — sidecar pods don't need the EE private key.
 //
-// 200 on pass, 403 on quota exceeded. EE-unreachable / billing-server-down
+// 200 with ok=false on quota denial. EE-unreachable / billing-server-down
 // falls through to admission (fail-open inside `checkQuota`) so a billing
 // blip doesn't paralyze every scheduled sync.
 export default createRoute()

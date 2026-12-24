@@ -112,7 +112,7 @@ function isNegotiatedPlan(billing: PlanFeatureFacts): boolean {
  * jitsu-cloud-billing: getActivePlan returns a product only for an
  * `active`/`past_due` subscription carrying the current object_tag, and a
  * custom contract dated in the future returns `planId: "free"` before its start
- * date. Both therefore resolve to denied.
+ * date. Both resolve to denied unless billing explicitly exempts the workspace.
  *
  * The *intended policy* behind accepting that is access starting when the
  * customer is billed, with early or trial access granted explicitly. What is
@@ -121,9 +121,8 @@ function isNegotiatedPlan(billing: PlanFeatureFacts): boolean {
  * resolver, which it does on the ordinary path because ee-api spreads
  * `customSettings` over the plan. It does **not** reach here for a contract
  * dated in the future — that early return builds its own object and drops
- * `customSettings`, `noRestrictions` and the negotiated markers — so the
- * *billing-flag* route to early access is unavailable for a not-yet-started
- * contract. Fixing that belongs in ee-api, not here. There is deliberately no
+ * `customSettings` and the negotiated markers. The separate `noRestrictions`
+ * override still exempts the workspace. There is deliberately no
  * workspace-level escape hatch outside billing for either Custom Domains or
  * Identity Stitching.
  */

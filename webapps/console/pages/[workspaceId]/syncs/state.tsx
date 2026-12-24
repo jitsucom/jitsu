@@ -1,3 +1,5 @@
+import { useEntitlements } from "../../../lib/entitlements";
+import { PaidFeatureNotice } from "../../../components/Billing/PaidFeatureGate";
 import { WorkspacePageLayout } from "../../../components/PageLayout/WorkspacePageLayout";
 import React, { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/router";
@@ -18,7 +20,9 @@ function StateEditor() {
   const links = useConfigObjectLinks({ withData: true });
   const workspace = useWorkspace();
   const role = useWorkspaceRole();
-  const canEdit = role.editEntities;
+  const access = useEntitlements();
+  const syncsEnabled = access.syncs === true;
+  const canEdit = syncsEnabled && role.editEntities;
 
   const existingLink = requireDefined(
     router.query.id ? links.find(link => link.id === router.query.id) : undefined,
@@ -43,6 +47,7 @@ function StateEditor() {
   const [catalogError, setCatalogError] = useState<any>(undefined);
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [loadingState, setLoadingState] = useState(true);
+  const [stateError, setStateError] = useState<Error>();
 
   const [refreshCatalog, setRefreshCatalog] = useState(0);
 
@@ -76,26 +81,29 @@ function StateEditor() {
   );
 
   useEffect(() => {
-    (async () => {
-      try {
-        setLoadingState(true);
-        const state = await rpc(`/api/${workspace.id}/sources/state?syncId=${router.query.id}`);
-        if (state.ok) {
-          setState(state.state);
-          setEditedState({});
-        } else {
-          feedbackError("Failed to load state: " + state.error, { placement: "top" });
-        }
-      } catch (error: any) {
-        feedbackError("Failed to load state: " + error.message, { placement: "top" });
-      } finally {
-        setLoadingState(false);
-      }
-    })();
+    let cancelled = false;
+    setLoadingState(true);
+    setStateError(undefined);
+    rpc(`/api/${workspace.id}/sources/state?syncId=${router.query.id}`)
+      .then(result => {
+        if (cancelled) return;
+        if (!result.ok) throw new Error(result.error || "Could not load saved states");
+        setState(result.state);
+        setEditedState({});
+      })
+      .catch(error => {
+        if (!cancelled) setStateError(error);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingState(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [router.query.id, workspace.id]);
 
   useEffect(() => {
-    if (catalog) {
+    if (!syncsEnabled || catalog) {
       return;
     }
     let cancelled = false;
@@ -119,7 +127,9 @@ function StateEditor() {
               return;
             }
             await new Promise(resolve => setTimeout(resolve, 2000));
+            if (cancelled) return;
             const resp = await rpc(`/api/${workspace.id}/sources/discover?serviceId=${existingLink.fromId}`);
+            if (cancelled) return;
             if (!resp.pending) {
               if (typeof resp.error !== "undefined") {
                 setCatalogError(resp.error);
@@ -133,7 +143,7 @@ function StateEditor() {
           setCatalogError(`Cannot load catalog for ${existingLink.fromId} error: Timeout`);
         }
       } catch (error) {
-        setCatalogError(error);
+        if (!cancelled) setCatalogError(error);
       } finally {
         if (!cancelled) {
           setLoadingCatalog(false);
@@ -143,7 +153,7 @@ function StateEditor() {
     return () => {
       cancelled = true;
     };
-  }, [workspace.id, existingLink.fromId, refreshCatalog, catalog]);
+  }, [syncsEnabled, workspace.id, existingLink.fromId, refreshCatalog, catalog]);
 
   return (
     <div className="max-w-5xl grow">
@@ -156,7 +166,25 @@ function StateEditor() {
           <div className={"text-lg"}>Saved states</div>
         </div>
         <div className={`w-full h-full flex flex-col border rounded`}>
-          {loadingCatalog || loadingState ? (
+          {stateError ? (
+            <SimpleErrorCard title="Failed to load saved states" error={stateError} />
+          ) : !syncsEnabled ? (
+            <>
+              {access.syncs === null && <PaidFeatureNotice access={access} feature="Syncs" />}
+              {loadingState ? (
+                <LoadingAnimation />
+              ) : Object.keys(state).length ? (
+                Object.entries(state).map(([name, cursor]) => (
+                  <div key={name} className="border-b p-3">
+                    <h3>{name}</h3>
+                    <pre className="overflow-auto">{cursor}</pre>
+                  </div>
+                ))
+              ) : (
+                <div className="p-3">No saved states</div>
+              )}
+            </>
+          ) : loadingCatalog || loadingState ? (
             <LoadingAnimation
               className={"h-96"}
               title={"Loading connector catalog..."}
@@ -302,10 +330,11 @@ function StateEditor() {
 }
 
 const StorePage = () => {
+  const router = useRouter();
   return (
     <WorkspacePageLayout>
       <div className="flex justify-center">
-        <StateEditor />
+        <StateEditor key={[router.query.workspaceId, router.query.id].join(":")} />
       </div>
     </WorkspacePageLayout>
   );

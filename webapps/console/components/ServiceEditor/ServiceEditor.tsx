@@ -192,12 +192,19 @@ export const ServiceEditor: React.FC<ServiceEditorProps> = props => {
         res = await getConfigApi(workspace.id, "service").update(obj.id, obj);
       } else {
         feedbackError(`Can't save service without id`);
+        return;
       }
       if (res?.success || res?.id) {
-        // trigger loading catalog in background (k8s)
-        await rpc(`/api/${workspace.id}/sources/discover?serviceId=${res?.id || obj.id}`);
+        // The service has already been saved. Discovery can independently
+        // fail or return a pending result while the catalog loads.
+        try {
+          const discovery = await rpc(`/api/${workspace.id}/sources/discover?serviceId=${res?.id || obj.id}`);
+          if (discovery?.error) throw new Error(discovery.error);
+        } catch (error) {
+          feedbackError("Service saved, but stream discovery failed", { error });
+        }
       }
-      await reloadStore();
+      await reloadStore().catch(error => feedbackError("Service saved, but the list could not refresh", { error }));
       push(`/${workspace.slugOrId}/services`);
     };
     try {
@@ -214,8 +221,12 @@ export const ServiceEditor: React.FC<ServiceEditorProps> = props => {
           okText: "Save anyway",
           okType: "danger",
           cancelText: "Cancel",
-          onOk: () => {
-            _save(testRes.error);
+          onOk: async () => {
+            try {
+              await _save(testRes.error);
+            } catch (error) {
+              feedbackError("Can't save service", { error });
+            }
           },
         });
         return;

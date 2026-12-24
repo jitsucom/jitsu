@@ -93,7 +93,7 @@ export function displayTaskRunError(workspace: WorkspaceContext, error: { error:
         <div className="text-red-500 font-bold mb-2">Quota exceeded</div>
         <div className="text-sm my-2">{error.error}</div>
         <Link href={`/${workspace.slugOrId}/settings/billing`} className="flex items-center space-x-2 underline">
-          Please, update your plan here <ExternalLink className="w-4 h-4" />{" "}
+          View billing settings <ExternalLink className="w-4 h-4" />{" "}
         </Link>
       </div>,
       { placement: "top" }

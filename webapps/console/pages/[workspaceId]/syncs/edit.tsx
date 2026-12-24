@@ -1,3 +1,6 @@
+import { useRouter } from "next/router";
+import { useEntitlements } from "../../../lib/entitlements";
+import { PaidEditorGate } from "../../../components/Billing/PaidFeatureGate";
 import { WorkspacePageLayout } from "../../../components/PageLayout/WorkspacePageLayout";
 import { useAppConfig, useWorkspace } from "../../../lib/context";
 import React from "react";
@@ -11,6 +14,8 @@ import { ConfigurationObjectLinkDbModel } from "../../../prisma/schema";
 
 const Loader = () => {
   const workspace = useWorkspace();
+  const access = useEntitlements();
+  const router = useRouter();
   const appconfig = useAppConfig();
 
   const links = useConfigObjectLinks({ withData: true });
@@ -27,22 +32,33 @@ const Loader = () => {
     );
   }
 
+  if (access.syncs === false && !router.query.id && !router.query.serviceId) {
+    return <Redirect replace href={`/${workspace.slugOrId}/services?showCatalog=true`} />;
+  }
+
   const bulkerDsts = destinations.filter(d => {
     const dest = getCoreDestinationTypeNonStrict(d.destinationType);
     return dest && (dest.usesBulker || dest.syncs || dest.id === "webhook");
   });
   //protection from faulty redirects to this page
-  if (services.length === 0) {
-    return <Redirect href={`/${workspace.slugOrId}/services`} />;
-  } else if (bulkerDsts.length === 0) {
-    return <Redirect href={`/${workspace.slugOrId}/destinations`} />;
+  if (access.syncs && services.length === 0) {
+    return <Redirect replace href={`/${workspace.slugOrId}/services`} />;
+  } else if (access.syncs && bulkerDsts.length === 0) {
+    return <Redirect replace href={`/${workspace.slugOrId}/destinations`} />;
   }
   return (
-    <SyncEditorPage
-      services={services}
-      destinations={bulkerDsts}
-      links={links as z.infer<typeof ConfigurationObjectLinkDbModel>[]}
-    />
+    <PaidEditorGate
+      key={[workspace.id, router.query.id, router.query.serviceId].join(":")}
+      access={access}
+      feature="Syncs"
+    >
+      <SyncEditorPage
+        minimumSyncIntervalMinutes={access.minimumSyncIntervalMinutes}
+        services={services}
+        destinations={bulkerDsts}
+        links={links as z.infer<typeof ConfigurationObjectLinkDbModel>[]}
+      />
+    </PaidEditorGate>
   );
 };
 

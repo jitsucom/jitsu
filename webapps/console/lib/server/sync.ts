@@ -1,6 +1,6 @@
 import { db } from "./db";
 import { ConfigurationObject, ConfigurationObjectLink } from "@prisma/client";
-import { CronExpressionParser } from "cron-parser";
+import { CronExpressionParser, type CronFieldCollection } from "cron-parser";
 import { LogFactory, randomId, requireDefined, rpc } from "juava";
 import { getServerLog } from "./log";
 import { getAppEndpoint } from "../domains";
@@ -142,22 +142,26 @@ export async function checkQuota(opts: {
     if (!quotaCheckResult.ok) {
       if (!opts.user) {
         const taskId = opts.taskId ?? randomUUID();
-        //scheduled run. We need to create a failed task so user can see the error
-        await createOrUpdateTask({
-          taskId,
-          syncId: opts.syncId,
-          status: "SKIPPED",
-          startedBy: opts.startedBy,
-          description: `Quota exceeded: ${quotaCheckResult.error}`,
-          pkg: opts.package,
-          version: opts.version,
-        });
-        await dbLog({
-          taskId,
-          syncId: opts.syncId,
-          message: `Quota exceeded: ${quotaCheckResult.error}`,
-          level: "ERROR",
-        });
+        // An audit write failure must never turn a known denial into admission.
+        try {
+          await createOrUpdateTask({
+            taskId,
+            syncId: opts.syncId,
+            status: "SKIPPED",
+            startedBy: opts.startedBy,
+            description: `Quota exceeded: ${quotaCheckResult.error}`,
+            pkg: opts.package,
+            version: opts.version,
+          });
+          await dbLog({
+            taskId,
+            syncId: opts.syncId,
+            message: `Quota exceeded: ${quotaCheckResult.error}`,
+            level: "ERROR",
+          });
+        } catch (e) {
+          log.atError().withCause(e).log("Could not record skipped Sync", opts.syncId);
+        }
       }
       return {
         ok: false,
@@ -252,6 +256,21 @@ export async function scheduleSync({
     const serviceConfig = service.config as any;
     // Reject before cancelling a running task, checking quota or clearing full-sync state.
     assertConnectorImageAllowed(serviceConfig);
+    if (isEEAvailable()) {
+      const checkResult = await checkQuota({
+        user,
+        req,
+        trigger,
+        workspaceId,
+        syncId: sync.id,
+        package: serviceConfig.package,
+        version: serviceConfig.version,
+        startedBy,
+      });
+      if (checkResult) {
+        return checkResult;
+      }
+    }
     // Manual triggers still admission-gate on a pre-existing RUNNING row to
     // avoid double-starting a sync (the scheduled bearer path skips this
     // because syncctl handles the already-running case itself).
@@ -287,21 +306,6 @@ export async function scheduleSync({
       }
     }
 
-    if (isEEAvailable()) {
-      const checkResult = await checkQuota({
-        user,
-        req,
-        trigger,
-        workspaceId,
-        syncId: sync.id,
-        package: serviceConfig.package,
-        version: serviceConfig.version,
-        startedBy,
-      });
-      if (checkResult) {
-        return checkResult;
-      }
-    }
     // fullSync: console still purges saved state directly. Syncctl's
     // load-catalog-state init reads source_state from the DB; deleting here
     // makes the next read start fresh without needing a new syncctl param.
@@ -387,19 +391,13 @@ export async function scheduleSync({
  *
  * Empty/missing schedule means "manual-only sync" — not an error.
  */
-export function validateSyncSchedule(data: { schedule?: string; timezone?: string } | undefined | null): void {
+export function validateSyncSchedule(
+  data: { schedule?: string; timezone?: string } | undefined | null,
+  minimumMinutes = 0
+): void {
   if (!data) return;
   const schedule = data.schedule?.trim();
   if (!schedule) return; // manual-only sync, no schedule to validate
-
-  // Reject the legacy "Disabled" sentinel that older UI code may still emit
-  // as the value "" — already handled above. Also reject obvious junk early
-  // before letting cron-parser produce a less-clear error.
-  if (schedule.startsWith("@")) {
-    // cron-parser supports @yearly/@monthly/@weekly/@daily/@hourly etc.;
-    // pass through to the parser. k8s CronJob spec ALSO accepts these per
-    // batch/v1 cron schedule format.
-  }
 
   const tz = data.timezone?.trim() || "Etc/UTC";
   // Validate IANA tz name first so the error message is targeted; cron-parser
@@ -410,9 +408,97 @@ export function validateSyncSchedule(data: { schedule?: string; timezone?: strin
     throw new Error(`Invalid timezone "${tz}". Use an IANA tz name like "America/New_York" or "Etc/UTC".`);
   }
 
+  let fields: CronFieldCollection;
   try {
-    CronExpressionParser.parse(schedule, { tz });
+    // cron-parser accepts a numeric prefix in malformed steps like */12-18.
+    // Kubernetes requires the entire step to be a positive integer.
+    for (const item of schedule.split(/[\s,]+/)) {
+      const slash = item.indexOf("/");
+      if (slash < 0) continue;
+      // Match the 64-bit Kubernetes parser without rounding through a JS number.
+      const step = item.slice(slash + 1).replace(/^0+/, "");
+      const maxStep = "9223372036854775807";
+      if (!/^\d+$/.test(step) || step.length > maxStep.length || (step.length === maxStep.length && step > maxStep)) {
+        throw new Error("Cron steps must be positive integers up to " + maxStep + ".");
+      }
+    }
+    // Kubernetes treats */1 and ?/1 as wildcards when it combines the
+    // day-of-month and weekday fields. cron-parser otherwise treats them as lists.
+    const normalized = schedule.replace(/([*?])\/0*1(?=,|\s|$)/g, "$1");
+    const parts = normalized.split(/\s+/);
+    if (minimumMinutes > 0 && parts.length === 5) {
+      // Kubernetes stops weekday steps at Saturday. cron-parser also includes
+      // 7 (Sunday), so e.g. MON/2 would spuriously run on Sunday.
+      parts[4] = parts[4].replace(/(^|,)(0*[0-6]|sun|mon|tue|wed|thu|fri|sat)\/(\d+)(?=,|$)/gi, "$1$2-6/$3");
+      // A wildcard anywhere in a day list sets Kubernetes' wildcard bit.
+      // Check the other entries independently before collapsing the list.
+      for (const i of [2, 4]) {
+        const entries = parts[i].split(",");
+        const rest = entries.filter(entry => entry !== "*" && entry !== "?");
+        if (entries.length > 1 && rest.length < entries.length) {
+          if (rest.includes("")) throw new Error("Empty cron list item");
+          if (rest.length) {
+            const check = ["0", "0", "*", "*", "*"];
+            check[i] = rest.join(",");
+            CronExpressionParser.parse(check.join(" "), { tz });
+          }
+          parts[i] = "*";
+        }
+      }
+    }
+    fields = CronExpressionParser.parse(parts.join(" "), { tz }).fields;
   } catch (e: any) {
     throw new Error(`Invalid cron schedule "${schedule}": ${e?.message || e}`);
   }
+  if (minimumMinutes <= 0) return;
+  if (!schedule.startsWith("@") && schedule.split(/\s+/).length !== 5) {
+    throw new Error("Use a five-field cron schedule.");
+  }
+  if (runsTooOften(fields, minimumMinutes)) {
+    throw new Error(`Syncs must be scheduled at least ${minimumMinutes} minutes apart for this workspace.`);
+  }
+}
+
+// Measure nominal wall-clock minutes like the UI presets (a daily job is
+// daily even across DST). The same set of times occurs on every matching
+// date. Checking just the next two runs would miss uneven lists and steps.
+function runsTooOften(fields: CronFieldCollection, minimum: number): boolean {
+  let first = -1;
+  let last = -1;
+  // Overlapping entries like 0,*/12 can yield two zeroes in cron-parser.
+  // Kubernetes schedules a single run at each distinct wall-clock time.
+  const hours = new Set(fields.hour.values);
+  const minutes = new Set(fields.minute.values);
+  for (const hour of hours) {
+    for (const minute of minutes) {
+      const slot = hour * 60 + minute;
+      if (last >= 0 && slot - last < minimum) return true;
+      if (first < 0) first = slot;
+      last = slot;
+    }
+  }
+  if (1440 + first - last >= minimum) return false;
+
+  // Only a possible cross-midnight violation needs calendar checks. The
+  // Gregorian calendar repeats after 400 years. Include the wrap to the
+  // next cycle so sparse monthly and weekly schedules are checked exactly.
+  const { dayOfMonth, dayOfWeek, month } = fields;
+  const restrictedDays = !dayOfMonth.isWildcard && !dayOfWeek.isWildcard;
+  const months = new Set<number>(month.values);
+  const dates = new Set(dayOfMonth.values.map(Number));
+  const weekdays = new Set(dayOfWeek.values.map(Number));
+  const date = new Date(Date.UTC(2000, 0, 1));
+  const cycle = 146097;
+  let firstDay = -1;
+  let previous = -1;
+  for (let day = 0; day < cycle; day++, date.setUTCDate(date.getUTCDate() + 1)) {
+    if (!months.has(date.getUTCMonth() + 1)) continue;
+    const dom = dates.has(date.getUTCDate());
+    const dow = weekdays.has(date.getUTCDay());
+    if (!(restrictedDays ? dom || dow : dom && dow)) continue;
+    if (previous >= 0 && (day - previous) * 1440 + first - last < minimum) return true;
+    if (firstDay < 0) firstDay = day;
+    previous = day;
+  }
+  return firstDay >= 0 && (cycle + firstDay - previous) * 1440 + first - last < minimum;
 }
