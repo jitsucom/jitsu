@@ -27,6 +27,7 @@
     "@mongodb-js/zstd": "^7.0.0",
     "mongodb": "^7.9.0",
     "ioredis": "^5.9.2",
+    "ip2location-nodejs": "^9.8.0",
     "@clickhouse/client": "^1.18.3",
     "@clickhouse/client-web": "^1.18.3",
     "node-sql-parser": "^5.3.13",
