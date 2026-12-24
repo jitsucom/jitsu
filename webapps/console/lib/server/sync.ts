@@ -410,6 +410,16 @@ export function validateSyncSchedule(
 
   let fields: CronFieldCollection;
   try {
+    // cron-parser accepts a numeric prefix in malformed steps like */12-18.
+    // Kubernetes requires the entire step to be a positive integer.
+    for (const item of schedule.split(/[\s,]+/)) {
+      const slash = item.indexOf("/");
+      if (slash < 0) continue;
+      const step = item.slice(slash + 1);
+      if (!/^\d+$/.test(step) || !Number.isSafeInteger(Number(step)) || Number(step) < 1) {
+        throw new Error("Cron steps must be positive integers.");
+      }
+    }
     // Kubernetes treats */1 and ?/1 as wildcards when it combines the
     // day-of-month and weekday fields. cron-parser otherwise treats them as lists.
     const normalized = schedule.replace(/([*?])\/0*1(?=,|\s|$)/g, "$1");
