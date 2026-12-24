@@ -1,6 +1,6 @@
+import { requireFound } from "../../../lib/shared/errors";
 import { assertNotLimitedKey, createRoute } from "../../../lib/api";
 import { z } from "zod";
-import { requireDefined } from "juava";
 import { db } from "../../../lib/server/db";
 import { membershipAuditLog } from "../../../lib/server/audit-log";
 
@@ -30,7 +30,7 @@ export default createRoute()
           details: `Token ${body.invitationToken} was used by you, but you don't have an access to this workspace anymore`,
         };
       } else {
-        const workspace = requireDefined(
+        const workspace = requireFound(
           await db.prisma().workspace.findFirst({ where: { id: token.workspaceId } }),
           `workspace with id ${token.workspaceId} not found`
         );
@@ -48,7 +48,7 @@ export default createRoute()
       return { accepted: false, details: `You already have an access to ${currentAccess.workspace.name} workspace` };
     }
 
-    const workspace = requireDefined(
+    const workspace = requireFound(
       await db.prisma().workspace.findFirst({ where: { id: token.workspaceId } }),
       `workspace with id ${token.workspaceId} not found`
     );

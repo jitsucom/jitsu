@@ -16,9 +16,10 @@ import {
   safeParseWithDate,
   validationIssues,
 } from "./zod";
-import { ApiError } from "./shared/errors";
+import { ApiError, requireFound } from "./shared/errors";
 import { getServerLog } from "./server/log";
 import { runWithRequestContext } from "./server/request-context";
+import { errorReference, hidesErrorDetails, unexpectedErrorBody } from "./server/error-response";
 import { getFirebaseUser, isFirebaseEnabled } from "./server/firebase-server";
 import { randomUUID } from "crypto";
 import jwt from "jsonwebtoken";
@@ -460,33 +461,37 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
       // a password or a connector credential. A failed request says where and what kind of failure, never the value:
       // neither the response nor the log gets the body.
       let body = undefined;
-      if (req.body && handler.types?.body) {
-        // the message of a JSON parser quotes the start of what it could not read, so it is not passed on
+      // A route with a body schema checks the body whenever one was sent, so a JSON `null`, `0` or `false` gets the 400
+      // for the fields it lacks and does not reach the handler as `undefined`. No body at all (`undefined`, or the empty
+      // string some clients send) is left as it was, because routes without a required body are called that way.
+      const bodySent = !!req.body || (!!handler.types?.body && req.body !== undefined && req.body !== "");
+      if (bodySent) {
+        // Parsed before looking at the schema: a body that is not JSON is the caller's mistake on every route, with or
+        // without a body schema.
+        //
+        // What the caller sent stays out of the response and out of the log line the handler writes for it (it prints the
+        // response object): the body may be a password or a connector credential, and the parser's own message quotes
+        // the start of the text it choked on. The failure says where, not what.
         let parsedBody: any;
         try {
-          parsedBody = prepareZodObjectForDeserialization(parseIfNeeded(req.body));
+          parsedBody = parseIfNeeded(req.body);
         } catch {
-          // A plain Error, as the parser's own SyntaxError was: the generic branch of the handler answers it (HTTP 500 with `error`,
-          // `details` and `stackArray`), so the answer keeps its shape, and the message does not carry the body.
-          throw new Error(`Can't parse request body for ${req.method} ${loggableUrl(req.url)}`);
+          throw new ApiError(`Body ${req.method} ${loggableUrl(req.url)} is not valid JSON`, { status: 400 });
         }
-        const parseResult = handler.types?.body.safeParse(parsedBody);
+        if (handler.types?.body) {
+          const parseResult = handler.types.body.safeParse(prepareZodObjectForDeserialization(parsedBody));
 
-        if (!parseResult.success) {
-          throw new ApiError(`Can't parse request body for ${req.method} ${loggableUrl(req.url)}`, {
-            status: 400,
-            responseObject: {
-              zodError: validationIssues(parseResult.error),
-            },
-          });
-        }
-        body = parseResult.data;
-      } else if (req.body) {
-        try {
-          body = parseIfNeeded(req.body);
-        } catch {
-          // neither the response nor the log gets the body, or what the parser says about it
-          throw new ApiError(`Body ${req.method} ${loggableUrl(req.url)} is not a JSON object`);
+          if (!parseResult.success) {
+            throw new ApiError(`Can't parse request body for ${req.method} ${loggableUrl(req.url)}`, {
+              status: 400,
+              responseObject: {
+                zodError: validationIssues(parseResult.error),
+              },
+            });
+          }
+          body = parseResult.data;
+        } else {
+          body = parsedBody;
         }
       }
       let query: any = undefined;
@@ -535,12 +540,29 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
         res.json(result || { success: true });
       }
     } catch (e: any) {
+      const status = isApiError(e) ? e.status || 500 : 500;
+      if (status === 500 && hidesErrorDetails()) {
+        // An unexpected failure: the caller gets a reference, the log gets everything under the same reference.
+        const reference = errorReference();
+        log
+          .atError()
+          .withCause(e)
+          .log(
+            `Request for ${req.method} ${loggableUrl(req.url)} failed, reference=${reference}${
+              // the path of a validation issue can hold a name the caller or the warehouse chose: written out like the other lines
+              isApiError(e)
+                ? ` - ${escapeControlCharacters(JSON.stringify(loggableResponseObject(e.responseObject)))}`
+                : ""
+            }`
+          );
+        res.status(500).send(unexpectedErrorBody(reference));
+        return;
+      }
       if (isApiError(e)) {
         const errorBody = {
           message: e?.message || "Unknown Error",
           ...e.responseObject,
         };
-        const status = e.status || 500;
         if (status === 500) {
           errorBody.stack = e.stack;
           log
@@ -557,7 +579,7 @@ export function nextJsApiHandler(api: Api): NextApiHandler {
             .log(
               `Request for ${req.method} ${loggableUrl(req.url)} failed - ${escapeControlCharacters(
                 JSON.stringify(loggableResponseObject(e.responseObject))
-              )}: ${errorBody.message}`
+              )}: ${escapeControlCharacters(String(errorBody.message))}`
             );
         }
         res.status(status).send(errorBody);
@@ -656,7 +678,7 @@ export function looksLikeCuid(id: string) {
 }
 
 export async function getWorkspace(workspaceId: string | undefined) {
-  return requireDefined(
+  return requireFound(
     await db.prisma().workspace.findFirst({
       where: {
         OR: [

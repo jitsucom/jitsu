@@ -1,7 +1,7 @@
+import { requireFound } from "../../../../../lib/shared/errors";
 import { createRoute, verifyAccess, verifyAccessWithRole } from "../../../../../lib/api";
 import { z } from "zod";
 import { db } from "../../../../../lib/server/db";
-import { requireDefined } from "juava";
 import {
   containsMaskedHeaderValues,
   defaultObservabilityExportsSettings,
@@ -14,7 +14,7 @@ import { workspaceAuditLog } from "../../../../../lib/server/audit-log";
 import { ApiError } from "../../../../../lib/shared/errors";
 
 async function getWorkspace(workspaceIdOrSlug: string) {
-  return requireDefined(
+  return requireFound(
     await db.prisma().workspace.findFirst({ where: { OR: [{ id: workspaceIdOrSlug }, { slug: workspaceIdOrSlug }] } }),
     `Workspace ${workspaceIdOrSlug} not found`
   );

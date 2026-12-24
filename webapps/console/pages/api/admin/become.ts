@@ -2,14 +2,16 @@
  * Pre-existing implicit-`any` debt, exempted when the unsafe-any gate was
  * introduced for pages/api/admin (JITSU-158 action item 3). Fix the `any`
  * flows in this file, then remove this header - do not add new ones. */
+import { ApiError } from "../../../lib/shared/errors";
 import { assertNotLimitedKey, createRoute } from "../../../lib/api";
 import { z } from "zod";
-import { assertDefined, assertTrue, requireDefined } from "juava";
+import { assertDefined, requireDefined } from "juava";
 import { firebase, isFirebaseEnabled } from "../../../lib/server/firebase-server";
 import { db } from "../../../lib/server/db";
 import { SessionUser } from "../../../lib/schema";
 import { assertInteractiveAdminSession } from "../../../lib/server/admin-become";
 import { impersonationAuditLog } from "../../../lib/server/audit-log";
+import { orMissingUser } from "../../../lib/server/firebase-errors";
 
 async function check(user: SessionUser) {
   assertInteractiveAdminSession(user);
@@ -18,7 +20,9 @@ async function check(user: SessionUser) {
     await db.prisma().userProfile.findUnique({ where: { id: user.internalId } }),
     `User ${user.internalId} does not exist`
   );
-  assertTrue(userModel.admin, `User ${user.internalId} is not admin`);
+  if (!userModel.admin) {
+    throw new ApiError(`User ${user.internalId} is not admin`, { status: 403 });
+  }
 }
 
 export default createRoute()
@@ -36,7 +40,8 @@ export default createRoute()
     assertNotLimitedKey(user);
     await check(user);
 
-    const firebaseUser = await firebase().auth().getUser(body.externalId);
+    // The admin's user list can be open while an account is deleted: that is a 404, not an unexpected failure.
+    const firebaseUser = await orMissingUser(() => firebase().auth().getUser(body.externalId), body.externalId);
     // `impersonatedBy` makes create-session cap the resulting session at one hour
     const token = await firebase().auth().createCustomToken(firebaseUser.uid, {
       internalId: firebaseUser.customClaims?.internalId,

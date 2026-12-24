@@ -1,9 +1,10 @@
 import { createRoute } from "../../../lib/api";
 import { z } from "zod";
-import { rpc } from "juava";
-import { db } from "../../../lib/server/db";
-import { connectorImagePolicy } from "../../../lib/server/connector-images";
+import { ApiResponseError, rpc } from "juava";
 import { ApiError } from "../../../lib/shared/errors";
+import { db } from "../../../lib/server/db";
+import { assertConnectorPackage } from "../../../lib/server/connector-package";
+import { connectorImagePolicy } from "../../../lib/server/connector-images";
 import { externalSources, jitsuSources } from "./index";
 
 export default createRoute()
@@ -17,10 +18,11 @@ export default createRoute()
   .handler(async ({ req, query }) => {
     const type = query.type || "airbyte";
     const packageId = query.package;
+    // Before the database lookup and the outbound request, which carry the package in their path: a caller's mistake
+    // (a type other than airbyte, a package that is not an image name) is a 400.
+    assertConnectorPackage(type, packageId);
+    // A well-formed package that this deployment does not allow is not found.
     if (!connectorImagePolicy().allowsPackage(packageId)) throw new ApiError("Connector not found", { status: 404 });
-    if (type !== "airbyte") {
-      throw new Error(`Only airbyte is supported, not ${type}`);
-    }
     let error: any = null;
     let isMit = false;
     const connectorPackage = await db.prisma().connectorPackage.findFirst({ where: { packageType: type, packageId } });
@@ -51,6 +53,11 @@ export default createRoute()
           versions: tags,
         };
       } catch (e) {
+        // A package the registry does not have is the caller's mistake and retrying cannot change it. Only the
+        // registry's own failures (the 500s the loop is for) are retried and, if they persist, reported as 500.
+        if (e instanceof ApiResponseError && e.status === 404) {
+          throw new ApiError("Package not found", { status: 404 });
+        }
         error = e;
         await new Promise(resolve => setTimeout(resolve, 1000));
       }

@@ -27,7 +27,9 @@ export default createRoute()
       syncId: z.string(),
       stream: z.string(),
     }),
-    body: z.object({}).passthrough().optional(),
+    // No body, an empty one and a JSON `null` all mean "reset": `null` was always accepted here (the body check used to
+    // skip it), and the shared body validation now sees it.
+    body: z.object({}).passthrough().nullish(),
     result: resultType,
   })
   .handler(async ({ user, query, body }) => {

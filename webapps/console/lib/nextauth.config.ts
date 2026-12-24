@@ -171,7 +171,7 @@ export async function getOrCreateUser(opts: {
   });
   if (!user) {
     if (serverEnv.DISABLE_SIGNUP) {
-      throw new ApiError("Sign up is disabled", { responseObject: { code: "signup-disabled" } });
+      throw new ApiError("Sign up is disabled", { status: 403, responseObject: { code: "signup-disabled" } });
     }
     // Disposable domains are refused for every provider. Only reached for a new
     // profile, so returning users are never affected. create-user passes
