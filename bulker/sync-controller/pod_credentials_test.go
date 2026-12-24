@@ -20,6 +20,7 @@ func credentialTestConfig(t *testing.T) *Config {
 	cfg.SyncRuntimeSecret = "sync-runtime"
 	cfg.DatabaseURL = "marker-db"
 	cfg.ClickhouseHost = "clickhouse"
+	cfg.ClickhouseUsername = "marker-ch-user"
 	cfg.ClickhousePassword = "marker-ch"
 	cfg.ConsoleURL = "http://console"
 	cfg.ConsoleToken = "marker-console"
@@ -56,6 +57,7 @@ func TestSyncRuntimeSecretScope(t *testing.T) {
 				assertNoInlineCredentials(t, pod)
 				want := map[string]string{
 					"sidecar/DATABASE_URL":        "SYNCCTL_DATABASE_URL",
+					"sidecar/CLICKHOUSE_USERNAME": "SYNCCTL_CLICKHOUSE_USERNAME",
 					"sidecar/CLICKHOUSE_PASSWORD": "SYNCCTL_CLICKHOUSE_PASSWORD",
 				}
 				if oauth {
@@ -123,21 +125,32 @@ func TestSyncRuntimeSecretOverrides(t *testing.T) {
 		t.Fatal("missing runtime check for empty database Secret")
 	}
 	cfg.SidecarDatabaseURL = "marker-sidecar-db"
-	for url, optional := range map[string]bool{"https://user:marker-password@host/db": true, "https://host/db": false} {
-		cfg.ClickhouseURL = url
+	for _, tc := range []struct {
+		url                                string
+		usernameOptional, passwordOptional bool
+	}{
+		{"https://host/db", false, false},
+		{"https://user@host/db", true, false},
+		{"https://:marker-password@host/db", false, true},
+		{"https://user:marker-password@host/db", true, true},
+	} {
+		cfg.ClickhouseURL = tc.url
 		pod = buildSyncPodTemplate(cfg, pc, "job-config")
 		assertNoInlineCredentials(t, pod)
-		var ref *v1.SecretKeySelector
+		got := map[string]bool{}
 		for _, e := range container(t, pod.Spec, "sidecar").Env {
-			if e.Name == "CLICKHOUSE_PASSWORD" && e.ValueFrom != nil {
-				ref = e.ValueFrom.SecretKeyRef
+			if (e.Name == "CLICKHOUSE_USERNAME" || e.Name == "CLICKHOUSE_PASSWORD") && e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil {
+				ref := e.ValueFrom.SecretKeyRef
+				got[e.Name] = ref.Optional != nil && *ref.Optional
 			}
 		}
-		if ref == nil || (ref.Optional != nil && *ref.Optional) != optional {
-			t.Errorf("expected ClickHouse password optional=%t", optional)
+		want := map[string]bool{"CLICKHOUSE_USERNAME": tc.usernameOptional, "CLICKHOUSE_PASSWORD": tc.passwordOptional}
+		if !maps.Equal(got, want) {
+			t.Errorf("optional ClickHouse references = %v, want %v", got, want)
 		}
 	}
 	cfg.ClickhouseURL = "marker-ch-url"
+	cfg.ClickhouseUsername = ""
 	cfg.ClickhousePassword = ""
 	pod = buildSyncPodTemplate(cfg, pc, "job-config")
 	assertNoInlineCredentials(t, pod)
@@ -150,14 +163,15 @@ func TestSyncRuntimeSecretOverrides(t *testing.T) {
 		}
 	}
 	if refs["sidecar/DATABASE_URL"] != "SYNCCTL_SIDECAR_DATABASE_URL" || refs["load-catalog-state/DATABASE_URL"] != "SYNCCTL_SIDECAR_DATABASE_URL" ||
-		refs["sidecar/CLICKHOUSE_URL"] != "SYNCCTL_CLICKHOUSE_URL" || refs["sidecar/CLICKHOUSE_PASSWORD"] != "" {
+		refs["sidecar/CLICKHOUSE_URL"] != "SYNCCTL_CLICKHOUSE_URL" || refs["sidecar/CLICKHOUSE_USERNAME"] != "" || refs["sidecar/CLICKHOUSE_PASSWORD"] != "" {
 		t.Errorf("unexpected references for overrides and empty credentials: %v", refs)
 	}
 
 	cfg.SyncRuntimeSecret = ""
+	cfg.ClickhouseUsername = "marker-legacy-user"
 	legacy := buildSyncPodTemplate(cfg, pc, "job-config")
 	sidecar := container(t, legacy.Spec, "sidecar")
-	for key, value := range map[string]string{"DATABASE_URL": cfg.SidecarDatabaseURL, "CLICKHOUSE_URL": cfg.ClickhouseURL, "AWS_SECRET_ACCESS_KEY": "marker-key"} {
+	for key, value := range map[string]string{"DATABASE_URL": cfg.SidecarDatabaseURL, "CLICKHOUSE_URL": cfg.ClickhouseURL, "CLICKHOUSE_USERNAME": cfg.ClickhouseUsername, "AWS_SECRET_ACCESS_KEY": "marker-key"} {
 		if got, ok := envValue(sidecar, key); !ok || got != value {
 			t.Errorf("legacy %s changed", key)
 		}
@@ -204,6 +218,8 @@ func TestSyncRuntimeSecretReconcilesExistingCronJobs(t *testing.T) {
 	}
 	entry.Source.Authorized = true
 	cfg.DatabaseURL = "marker-rotated"
+	cfg.ClickhouseUsername = "marker-rotated-user"
+	cfg.ClickhousePassword = "marker-rotated-password"
 	if hash != ctl.configHash(entry) {
 		t.Fatal("rotating a referenced value should not change the template")
 	}

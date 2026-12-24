@@ -621,11 +621,17 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		}
 	}
 	if c.ClickhouseURL != "" || c.ClickhouseHost != "" {
+		username := c.syncCredential("CLICKHOUSE_USERNAME", "SYNCCTL_CLICKHOUSE_USERNAME", c.ClickhouseUsername)
 		password := c.syncCredential("CLICKHOUSE_PASSWORD", "SYNCCTL_CLICKHOUSE_PASSWORD", c.ClickhousePassword)
 		if c.ClickhouseURL != "" {
-			// A password in the URL takes precedence over the separate key.
-			if parsed, err := utils.ParseClickhouseURL(c.ClickhouseURL); err == nil && parsed.Password != "" {
-				password = optionalKeyRef(password)
+			// GetClickhouseConfig falls back to each separate key independently.
+			if parsed, err := utils.ParseClickhouseURL(c.ClickhouseURL); err == nil {
+				if parsed.Username != "" {
+					username = optionalKeyRef(username)
+				}
+				if parsed.Password != "" {
+					password = optionalKeyRef(password)
+				}
 			}
 			sidecarEnv = append(sidecarEnv, c.syncCredential("CLICKHOUSE_URL", "SYNCCTL_CLICKHOUSE_URL", c.ClickhouseURL))
 		}
@@ -634,7 +640,7 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		}
 		sidecarEnv = append(sidecarEnv,
 			v1.EnvVar{Name: "CLICKHOUSE_DATABASE", Value: c.ClickhouseDatabase},
-			v1.EnvVar{Name: "CLICKHOUSE_USERNAME", Value: c.ClickhouseUsername},
+			username,
 			password,
 			v1.EnvVar{Name: "CLICKHOUSE_SSL", Value: fmt.Sprintf("%t", c.ClickhouseSSL)},
 		)
