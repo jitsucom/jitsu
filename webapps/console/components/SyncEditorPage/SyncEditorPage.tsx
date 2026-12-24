@@ -685,9 +685,17 @@ function SyncEditor({
       documentation: "Select schedule to run sync",
       component: disableScheduling ? (
         <div className="text-xs font-normal text-textLight">
-          <div>Your plan allows to only manual runs.</div>
+          <div>Your plan allows manual runs only.</div>
+          {syncOptions.schedule && (
+            <div>
+              Current schedule <code>{syncOptions.schedule}</code>
+              <Button disabled={!canEdit} type="link" onClick={() => updateOptions({ schedule: "" })}>
+                Disable schedule
+              </Button>
+            </div>
+          )}
           <WLink className="underline flex space-x-3 items-center" href="/settings/billing">
-            Please upgrade to any paid plan to enable scheduled runs
+            View plans with scheduled runs
             <ExternalLink className="w-4 h-4" />
           </WLink>
         </div>
@@ -745,7 +753,7 @@ function SyncEditor({
           "Select timezone for scheduler. E.g. 'Every day' setting runs sync at 00:00 in selected timezone",
         component: (
           <Select
-            disabled={!canEdit}
+            disabled={!canEdit || disableScheduling}
             showSearch={true}
             popupMatchSelectWidth={false}
             className="w-80"
