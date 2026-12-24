@@ -72,6 +72,8 @@ it("allows unrelated edits after downgrade while rejecting new Function attachme
   );
   const row = await prisma.configurationObjectLink.findUniqueOrThrow({ where: { id } });
   expect(row.data).toEqual({ functions: [fn], disabled: false });
+  await config.updateLink(user, workspaceId, id, { data: { functions: [] } });
+  await expect(config.updateLink(user, workspaceId, id, { data: { functions: [fn] } })).rejects.toMatchObject(denied);
 });
 
 it("denies Free source operations and Sync writes before starting work", async () => {

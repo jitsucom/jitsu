@@ -861,21 +861,45 @@ function ConnectionEditor({
           contentLeftPadding={false}
         >
           <PaidFeatureNotice access={entitlements} feature="Functions" />
-          <FunctionsSelector
-            disabled={!canEdit || entitlements.paidFeatures !== true}
-            functions={functions}
-            stream={streams.find(s => s.id === srcId) || streams[0]}
-            destination={destinations.find(d => d.id === dstId) || destinations[0]}
-            selectedFunctions={connectionOptions.functions}
-            onChange={enabledFunctions => {
-              const nonUdfs = (connectionOptions.functions ?? []).filter(f => !f.functionId.startsWith("udf."));
-              const enabledF = enabledFunctions.map(f => ({ functionId: `udf.${f.id}` }));
-              if (nonUdfs.length > 0) {
-                enabledF.push(...nonUdfs);
-              }
-              updateOptions({ functions: enabledF });
-            }}
-          />
+          {entitlements.paidFeatures !== true ? (
+            connectionOptions.functions?.map((ref, index) => {
+              if (!ref.functionId.startsWith("udf.")) return null;
+              const fn = functions.find(f => "udf." + f.id === ref.functionId);
+              return (
+                <div key={index} className="flex items-center justify-between p-2 border-b">
+                  <span>{fn?.name ?? ref.functionId}</span>
+                  {canEdit && entitlements.paidFeatures === false && (
+                    <JitsuButton
+                      type="text"
+                      danger
+                      requiredPermission="editEntities"
+                      onClick={() =>
+                        updateOptions({ functions: connectionOptions.functions?.filter((_, i) => i !== index) })
+                      }
+                    >
+                      Detach
+                    </JitsuButton>
+                  )}
+                </div>
+              );
+            })
+          ) : (
+            <FunctionsSelector
+              disabled={!canEdit}
+              functions={functions}
+              stream={streams.find(s => s.id === srcId) || streams[0]}
+              destination={destinations.find(d => d.id === dstId) || destinations[0]}
+              selectedFunctions={connectionOptions.functions}
+              onChange={enabledFunctions => {
+                const nonUdfs = (connectionOptions.functions ?? []).filter(f => !f.functionId.startsWith("udf."));
+                const enabledF = enabledFunctions.map(f => ({ functionId: `udf.${f.id}` }));
+                if (nonUdfs.length > 0) {
+                  enabledF.push(...nonUdfs);
+                }
+                updateOptions({ functions: enabledF });
+              }}
+            />
+          )}
         </Expandable>
         <Expandable
           initiallyExpanded={!!connectionOptions.functions?.length}

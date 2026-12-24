@@ -1,3 +1,5 @@
+import { useEntitlements } from "../../lib/entitlements";
+import { PaidEditorGate } from "../Billing/PaidFeatureGate";
 import { WorkspacePageLayout } from "../PageLayout/WorkspacePageLayout";
 import React, { useCallback, useEffect, useReducer, useState } from "react";
 import {
@@ -128,7 +130,10 @@ const statuses: Record<
   },
 };
 
-const Header: React.FC<{ status: ProfileBuilderStatus | "loading"; pbEnabled: boolean }> = ({ status, pbEnabled }) => {
+const Header: React.FC<{ status: ProfileBuilderStatus | "loading" | "locked"; pbEnabled: boolean }> = ({
+  status,
+  pbEnabled,
+}) => {
   let statusDetails = statuses[status];
   if (status !== "loading" && !pbEnabled) {
     statusDetails = statuses["locked"];
@@ -686,6 +691,19 @@ const Overlay: React.FC<{ children?: React.ReactNode; visible: boolean; classNam
 
 export function ProfileBuilderPage() {
   const workspace = useWorkspace();
+  const access = useEntitlements();
+  return (
+    <WorkspacePageLayout screen={true} contentClassName={"!py-6"}>
+      {access.paidFeatures === false && <Header status="locked" pbEnabled={false} />}
+      <PaidEditorGate key={workspace.id} access={access} feature="Functions">
+        <ProfileBuilderEditor />
+      </PaidEditorGate>
+    </WorkspacePageLayout>
+  );
+}
+
+function ProfileBuilderEditor() {
+  const workspace = useWorkspace();
   const role = useWorkspaceRole();
   const canEdit = role.editEntities;
   const functions = useConfigObjectList("function").filter(f => f.kind !== "profile");
@@ -950,7 +968,7 @@ export function ProfileBuilderPage() {
   }
 
   return (
-    <WorkspacePageLayout screen={true} contentClassName={"!py-6"}>
+    <>
       <div className="relative flex flex-col h-full">
         <Overlay
           visible={isLoading}
@@ -1273,6 +1291,6 @@ export function ProfileBuilderPage() {
           </Splitter.Panel>
         </Splitter>
       </div>
-    </WorkspacePageLayout>
+    </>
   );
 }

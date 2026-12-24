@@ -47,6 +47,7 @@ function StateEditor() {
   const [catalogError, setCatalogError] = useState<any>(undefined);
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [loadingState, setLoadingState] = useState(true);
+  const [stateError, setStateError] = useState<Error>();
 
   const [refreshCatalog, setRefreshCatalog] = useState(0);
 
@@ -80,22 +81,25 @@ function StateEditor() {
   );
 
   useEffect(() => {
-    (async () => {
-      try {
-        setLoadingState(true);
-        const state = await rpc(`/api/${workspace.id}/sources/state?syncId=${router.query.id}`);
-        if (state.ok) {
-          setState(state.state);
-          setEditedState({});
-        } else {
-          feedbackError("Failed to load state: " + state.error, { placement: "top" });
-        }
-      } catch (error: any) {
-        feedbackError("Failed to load state: " + error.message, { placement: "top" });
-      } finally {
-        setLoadingState(false);
-      }
-    })();
+    let cancelled = false;
+    setLoadingState(true);
+    setStateError(undefined);
+    rpc(`/api/${workspace.id}/sources/state?syncId=${router.query.id}`)
+      .then(result => {
+        if (cancelled) return;
+        if (!result.ok) throw new Error(result.error || "Could not load saved states");
+        setState(result.state);
+        setEditedState({});
+      })
+      .catch(error => {
+        if (!cancelled) setStateError(error);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingState(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [router.query.id, workspace.id]);
 
   useEffect(() => {
@@ -162,7 +166,9 @@ function StateEditor() {
           <div className={"text-lg"}>Saved states</div>
         </div>
         <div className={`w-full h-full flex flex-col border rounded`}>
-          {!paid ? (
+          {stateError ? (
+            <SimpleErrorCard title="Failed to load saved states" error={stateError} />
+          ) : !paid ? (
             <>
               {access.paidFeatures === null && <PaidFeatureNotice access={access} feature="Syncs" />}
               {loadingState ? (
@@ -324,10 +330,11 @@ function StateEditor() {
 }
 
 const StorePage = () => {
+  const router = useRouter();
   return (
     <WorkspacePageLayout>
       <div className="flex justify-center">
-        <StateEditor />
+        <StateEditor key={[router.query.workspaceId, router.query.id].join(":")} />
       </div>
     </WorkspacePageLayout>
   );
