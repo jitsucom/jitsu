@@ -626,14 +626,19 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 	}
 	if c.ClickhouseURL != "" || c.ClickhouseHost != "" {
 		username := v1.EnvVar{Name: "CLICKHOUSE_USERNAME", Value: c.ClickhouseUsername}
+		password := v1.EnvVar{Name: "CLICKHOUSE_PASSWORD", Value: k8sEscape(c.ClickhousePassword)}
 		if c.SyncRuntimeSecret != "" {
-			// A rotation can add a username key or move it into the runtime URL.
+			// Always reference both keys so a passwordless account can rotate to a
+			// named user without waiting for another template reconciliation.
 			username = c.syncSecretRef("CLICKHOUSE_USERNAME", "SYNCCTL_CLICKHOUSE_USERNAME")
+			password = c.syncSecretRef("CLICKHOUSE_PASSWORD", "SYNCCTL_CLICKHOUSE_PASSWORD")
 			if c.ClickhouseUsername == "" || c.ClickhouseURL != "" {
 				username = optionalKeyRef(username)
 			}
+			if c.ClickhousePassword == "" {
+				password = optionalKeyRef(password)
+			}
 		}
-		password := c.syncCredential("CLICKHOUSE_PASSWORD", "SYNCCTL_CLICKHOUSE_PASSWORD", c.ClickhousePassword)
 		if c.ClickhouseURL != "" {
 			// A password in the URL takes precedence over the separate key.
 			if parsed, err := utils.ParseClickhouseURL(c.ClickhouseURL); err == nil && parsed.Password != "" {

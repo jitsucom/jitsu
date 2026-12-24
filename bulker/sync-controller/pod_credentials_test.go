@@ -126,21 +126,25 @@ func TestSyncRuntimeSecretOverrides(t *testing.T) {
 	}
 	cfg.SidecarDatabaseURL = "marker-sidecar-db"
 	for _, tc := range []struct {
-		url, username                      string
+		url, username, password            string
 		usernameOptional, passwordOptional bool
 	}{
-		{"", "marker-ch-user", false, false},
-		// New pods must pick up a username added alongside a rotated password.
-		{"", "", true, false},
-		{"https://host/db", "", true, false},
+		{"", "marker-ch-user", "marker-ch", false, false},
+		// New pods must see both keys even if they were absent at startup.
+		{"", "", "", true, true},
+		{"", "marker-ch-user", "", false, true},
+		{"", "", "marker-ch", true, false},
+		{"https://host/db", "", "", true, true},
+		{"https://host/db", "", "marker-ch", true, false},
 		// A runtime URL may supply a username after the controller renders the pod.
-		{"https://host/db", "marker-ch-user", true, false},
-		{"https://user@host/db", "marker-ch-user", true, false},
-		{"https://:marker-password@host/db", "marker-ch-user", true, true},
-		{"https://user:marker-password@host/db", "marker-ch-user", true, true},
+		{"https://host/db", "marker-ch-user", "marker-ch", true, false},
+		{"https://user@host/db", "marker-ch-user", "marker-ch", true, false},
+		{"https://:marker-password@host/db", "marker-ch-user", "marker-ch", true, true},
+		{"https://user:marker-password@host/db", "marker-ch-user", "marker-ch", true, true},
 	} {
 		cfg.ClickhouseURL = tc.url
 		cfg.ClickhouseUsername = tc.username
+		cfg.ClickhousePassword = tc.password
 		pod = buildSyncPodTemplate(cfg, pc, "job-config")
 		assertNoInlineCredentials(t, pod)
 		got := map[string]bool{}
@@ -169,7 +173,7 @@ func TestSyncRuntimeSecretOverrides(t *testing.T) {
 		}
 	}
 	if refs["sidecar/DATABASE_URL"] != "SYNCCTL_SIDECAR_DATABASE_URL" || refs["load-catalog-state/DATABASE_URL"] != "SYNCCTL_SIDECAR_DATABASE_URL" ||
-		refs["sidecar/CLICKHOUSE_URL"] != "SYNCCTL_CLICKHOUSE_URL" || refs["sidecar/CLICKHOUSE_USERNAME"] != "SYNCCTL_CLICKHOUSE_USERNAME" || refs["sidecar/CLICKHOUSE_PASSWORD"] != "" {
+		refs["sidecar/CLICKHOUSE_URL"] != "SYNCCTL_CLICKHOUSE_URL" || refs["sidecar/CLICKHOUSE_USERNAME"] != "SYNCCTL_CLICKHOUSE_USERNAME" || refs["sidecar/CLICKHOUSE_PASSWORD"] != "SYNCCTL_CLICKHOUSE_PASSWORD" {
 		t.Errorf("unexpected references for overrides and empty credentials: %v", refs)
 	}
 
