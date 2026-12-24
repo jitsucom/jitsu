@@ -453,8 +453,12 @@ export function validateSyncSchedule(
 function runsTooOften(fields: CronFieldCollection, minimum: number): boolean {
   let first = -1;
   let last = -1;
-  for (const hour of fields.hour.values) {
-    for (const minute of fields.minute.values) {
+  // Overlapping entries like 0,*/12 can yield two zeroes in cron-parser.
+  // Kubernetes schedules a single run at each distinct wall-clock time.
+  const hours = new Set(fields.hour.values);
+  const minutes = new Set(fields.minute.values);
+  for (const hour of hours) {
+    for (const minute of minutes) {
       const slot = hour * 60 + minute;
       if (last >= 0 && slot - last < minimum) return true;
       if (first < 0) first = slot;
