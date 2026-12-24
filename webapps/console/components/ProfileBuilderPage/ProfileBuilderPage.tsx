@@ -732,16 +732,16 @@ function SavedProfiles() {
               const { code, draft } = fn?.config ?? {};
               return (
                 <div key={functionId}>
-                  {code && (
+                  {typeof code === "string" && (
                     <>
                       <h4>Published code</h4>
-                      <pre className="overflow-auto">{code}</pre>
+                      <pre className="overflow-auto">{code || "Empty published code"}</pre>
                     </>
                   )}
-                  {draft && draft !== code && (
+                  {typeof draft === "string" && draft !== code && (
                     <>
                       <h4>Saved draft</h4>
-                      <pre className="overflow-auto">{draft}</pre>
+                      <pre className="overflow-auto">{draft || "Empty draft"}</pre>
                     </>
                   )}
                 </div>
