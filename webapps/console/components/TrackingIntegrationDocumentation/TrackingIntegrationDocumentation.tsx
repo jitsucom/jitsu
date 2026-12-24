@@ -14,7 +14,7 @@ import { FaGlobe, FaNodeJs, FaReact } from "react-icons/fa";
 import { NPMManual } from "./NPMPackage";
 import { Other } from "./Other";
 import { useAppConfig } from "../../lib/context";
-import { ReactNode, useState } from "react";
+import { ReactNode, useEffect, useRef, useState } from "react";
 import { HiSelector } from "react-icons/hi";
 import { HTTPManual } from "./HTTPApi";
 import { Plug } from "lucide-react";
@@ -50,35 +50,63 @@ export const DomainSelector: React.FC<{
   onChange: (domain: string) => void;
 }> = props => {
   const [dropdownOpen, setDropdownOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!dropdownOpen) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setDropdownOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, [dropdownOpen]);
+
+  const items = props.domains.map(d => ({
+    key: d,
+    label: (
+      <span className="flex items-center">
+        <span className="w-4">{d === props.domain ? "→" : " "}</span>
+        <code>{d}</code>
+      </span>
+    ),
+  }));
+
   return (
     <div className="flex items-center space-x-1">
       <code>{props.domain}</code>
       <Dropdown
         open={dropdownOpen}
+        onOpenChange={setDropdownOpen}
         trigger={["click"]}
         placement="bottomRight"
         arrow
-        dropdownRender={() => (
-          <div className="shadow px-4 py-4 bg-backgroundLight">
-            {props.domains.map(d => (
-              <div
-                key={d}
-                className="pb-2 cursor-pointer flex items-center"
-                onClick={() => {
-                  props.onChange(d);
-                  setDropdownOpen(false);
-                }}
-              >
-                <div className="w-4">{d === props.domain ? "→" : " "}</div>
-                <code>{d}</code>
-              </div>
-            ))}
-          </div>
-        )}
+        menu={{
+          items,
+          onClick: ({ key, domEvent }) => {
+            domEvent.preventDefault();
+            props.onChange(key);
+            setDropdownOpen(false);
+            triggerRef.current?.focus();
+          },
+        }}
       >
-        <div className="cursor-pointer" onClick={() => setDropdownOpen(!dropdownOpen)}>
-          <HiSelector />
-        </div>
+        <button
+          ref={triggerRef}
+          type="button"
+          aria-label="Select tracking domain"
+          aria-haspopup="menu"
+          aria-expanded={dropdownOpen}
+          className="inline-flex items-center justify-center border-0 p-0.5 cursor-pointer rounded focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+        >
+          <HiSelector aria-hidden="true" />
+        </button>
       </Dropdown>
     </div>
   );
