@@ -412,12 +412,27 @@ export function validateSyncSchedule(
   try {
     // Kubernetes treats */1 and ?/1 as wildcards when it combines the
     // day-of-month and weekday fields. cron-parser otherwise treats them as lists.
-    const normalized = schedule.replace(/([*?])\/0*1(?=\s|$)/g, "$1");
+    const normalized = schedule.replace(/([*?])\/0*1(?=,|\s|$)/g, "$1");
     const parts = normalized.split(/\s+/);
     if (minimumMinutes > 0 && parts.length === 5) {
       // Kubernetes stops weekday steps at Saturday. cron-parser also includes
       // 7 (Sunday), so e.g. MON/2 would spuriously run on Sunday.
       parts[4] = parts[4].replace(/(^|,)(0*[0-6]|sun|mon|tue|wed|thu|fri|sat)\/(\d+)(?=,|$)/gi, "$1$2-6/$3");
+      // A wildcard anywhere in a day list sets Kubernetes' wildcard bit.
+      // Check the other entries independently before collapsing the list.
+      for (const i of [2, 4]) {
+        const entries = parts[i].split(",");
+        const rest = entries.filter(entry => entry !== "*" && entry !== "?");
+        if (entries.length > 1 && rest.length < entries.length) {
+          if (rest.includes("")) throw new Error("Empty cron list item");
+          if (rest.length) {
+            const check = ["0", "0", "*", "*", "*"];
+            check[i] = rest.join(",");
+            CronExpressionParser.parse(check.join(" "), { tz });
+          }
+          parts[i] = "*";
+        }
+      }
     }
     fields = CronExpressionParser.parse(parts.join(" "), { tz }).fields;
   } catch (e: any) {

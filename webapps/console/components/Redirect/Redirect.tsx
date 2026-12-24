@@ -3,11 +3,12 @@ import { useRouter } from "next/router";
 import { LoadingAnimation } from "../GlobalLoader/GlobalLoader";
 import { captureReturnUrl, addReturnUrlToSignin } from "../../lib/auth-redirect";
 
-export const Redirect: React.FC<{ href: string; title?: string }> = ({ title, href }) => {
+export const Redirect: React.FC<{ href: string; title?: string; replace?: boolean }> = ({ title, href, replace }) => {
   const router = useRouter();
   useEffect(() => {
-    router.push(href);
-  }, [router, href]);
+    if (replace) router.replace(href);
+    else router.push(href);
+  }, [router, href, replace]);
   return <LoadingAnimation title={title ?? `Redirecting...`} />;
 };
 

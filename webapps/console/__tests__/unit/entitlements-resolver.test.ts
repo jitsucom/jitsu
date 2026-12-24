@@ -122,6 +122,7 @@ it("allows self-hosted without contacting billing", async () => {
   expect(await resolveEntitlements(user, WS)).toEqual({
     functions: true,
     syncs: true,
+    minimumSyncIntervalMinutes: 0,
     disabledBySettings: [],
     customDomains: true,
     identityStitching: true,

@@ -20,7 +20,6 @@ import { LabelEllipsis } from "../LabelEllipsis/LabelEllipsis";
 import { createDisplayName } from "../../lib/zod";
 import xor from "lodash/xor";
 import timezones from "timezones-list";
-import { useBilling } from "../Billing/BillingProvider";
 import { WLink } from "../Workspace/WLink";
 import { useStoreReload } from "../../lib/store";
 import capitalize from "lodash/capitalize";
@@ -132,16 +131,17 @@ function ServiceSelector(props: SelectorProps<ServiceConfig>) {
 }
 
 function SyncEditor({
+  minimumSyncIntervalMinutes,
   services,
   destinations,
   links,
 }: {
+  minimumSyncIntervalMinutes?: number;
   services: ServiceConfig[];
   destinations: DestinationConfig[];
   links: z.infer<typeof ConfigurationObjectLinkDbModel>[];
 }) {
   const router = useRouter();
-  const billing = useBilling();
   const appConfig = useAppConfig();
   const existingLink = router.query.id ? links.find(link => link.id === router.query.id) : undefined;
 
@@ -679,11 +679,7 @@ function SyncEditor({
       : undefined,
   ].filter(Boolean) as EditorItem[];
   if (appConfig.syncs.scheduler.enabled) {
-    const disableScheduling =
-      billing.enabled &&
-      !billing.loading &&
-      billing.settings.syncsEnabled !== true &&
-      typeof billing.settings.maximumSyncFrequency === "undefined";
+    const disableScheduling = minimumSyncIntervalMinutes === undefined;
     configItems.push({
       name: "Schedule",
       documentation: "Select schedule to run sync",
@@ -701,11 +697,9 @@ function SyncEditor({
           className="w-80"
           options={scheduleOptions.map(({ minuteFrequency, ...rest }) => {
             const optionDisabled =
-              billing.enabled &&
-              !billing.loading &&
-              typeof billing.settings.maximumSyncFrequency !== "undefined" &&
+              minimumSyncIntervalMinutes !== undefined &&
               minuteFrequency !== undefined &&
-              minuteFrequency < billing.settings.maximumSyncFrequency;
+              minuteFrequency < minimumSyncIntervalMinutes;
             return {
               ...rest,
               label: `${rest.label} ${optionDisabled ? "(Plan upgrade required)" : ""}`,
@@ -724,7 +718,7 @@ function SyncEditor({
         />
       ),
     });
-    if (showCustomSchedule) {
+    if (showCustomSchedule && !disableScheduling) {
       configItems.push({
         name: "Schedule (Cron)",
         documentation: (

@@ -110,7 +110,14 @@ export async function assertCustomDomainsAllowed(
  */
 export async function resolveEntitlements(user: SessionUser, workspace: { id: string }, req?: NextApiRequest) {
   if (!isEEAvailable()) {
-    return { customDomains: true, identityStitching: true, functions: true, syncs: true, disabledBySettings: [] };
+    return {
+      customDomains: true,
+      identityStitching: true,
+      functions: true,
+      syncs: true,
+      minimumSyncIntervalMinutes: 0,
+      disabledBySettings: [],
+    };
   }
   let billing: Awaited<ReturnType<typeof fetchPlan>> | undefined;
   try {
@@ -126,6 +133,7 @@ export async function resolveEntitlements(user: SessionUser, workspace: { id: st
     identityStitching: canUseIdentityStitching(billing),
     functions: hasPaidAccess(billing, "Functions"),
     syncs: hasPaidAccess(billing, "Syncs"),
+    minimumSyncIntervalMinutes: billing.maximumSyncFrequency ?? (billing.syncsEnabled === true ? 0 : undefined),
     disabledBySettings: (["Functions", "Syncs"] as const).filter(
       feature => featureOverride(billing, feature) === false
     ),

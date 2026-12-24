@@ -1,4 +1,4 @@
-import { PaidEditorGate, PaidFeatureNotice } from "../../components/Billing/PaidFeatureGate";
+import { PaidEditorGate } from "../../components/Billing/PaidFeatureGate";
 import { useEntitlements } from "../../lib/entitlements";
 import { useConfigObjectList } from "../../lib/store";
 import { WorkspacePageLayout } from "../../components/PageLayout/WorkspacePageLayout";
@@ -60,23 +60,7 @@ const FunctionsList: React.FC<{}> = () => {
   const workspace = useWorkspace();
   const access = useEntitlements(!!router.query.id);
   const functions = useConfigObjectList("function");
-  if (router.query.id && access.functions === false) {
-    const existing = functions.find(f => f.id === router.query.id && f.kind !== "profile");
-    return (
-      <div className="space-y-4 overflow-auto p-4">
-        <Link href={`/${workspace.slugOrId}/functions`} className="text-primary">
-          Back to Functions
-        </Link>
-        <PaidFeatureNotice access={access} feature="Functions" />
-        {existing && (
-          <>
-            <h2 className="font-bold">{existing.name}</h2>
-            <pre className="overflow-auto text-sm">{existing.code}</pre>
-          </>
-        )}
-      </div>
-    );
-  }
+  const existing = functions.find(f => f.id === router.query.id && f.kind !== "profile");
   const config: ConfigEditorProps<FunctionConfig> = {
     editorComponent: () => FunctionsDebugger,
     objectType: FunctionConfig,
@@ -158,9 +142,24 @@ const FunctionsList: React.FC<{}> = () => {
   };
   const editor = <ConfigEditor {...(config as any)} />;
   return router.query.id ? (
-    <PaidEditorGate key={workspace.id + ":" + router.query.id} access={access} feature="Functions">
-      {editor}
-    </PaidEditorGate>
+    <>
+      <PaidEditorGate key={workspace.id + ":" + router.query.id} access={access} feature="Functions">
+        {editor}
+      </PaidEditorGate>
+      {access.functions !== true && !access.loading && (
+        <div className="space-y-4 overflow-auto p-4">
+          <Link href={`/${workspace.slugOrId}/functions`} className="text-primary">
+            Back to Functions
+          </Link>
+          {existing && (
+            <>
+              <h2 className="font-bold">{existing.name}</h2>
+              <pre className="overflow-auto text-sm">{existing.code}</pre>
+            </>
+          )}
+        </div>
+      )}
+    </>
   ) : (
     editor
   );

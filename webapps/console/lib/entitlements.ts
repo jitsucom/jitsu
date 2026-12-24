@@ -12,6 +12,8 @@ export type WorkspaceEntitlementsResult = {
   identityStitching: Entitlement;
   functions: Entitlement;
   syncs: Entitlement;
+  /** Missing means manual only. Zero allows any interval. */
+  minimumSyncIntervalMinutes?: number;
   disabledBySettings: ("Functions" | "Syncs")[];
 };
 
@@ -49,6 +51,7 @@ export function useEntitlements(enabled = true): WorkspaceEntitlementsResult {
     customDomains: data.customDomains ?? null,
     functions: data.functions ?? null,
     syncs: data.syncs ?? null,
+    minimumSyncIntervalMinutes: data.minimumSyncIntervalMinutes,
     disabledBySettings: data.disabledBySettings ?? [],
     identityStitching: data.identityStitching ?? null,
   };

@@ -700,7 +700,7 @@ export function ProfileBuilderPage() {
       <PaidEditorGate key={workspace.id} access={access} feature="Functions">
         <ProfileBuilderEditor />
       </PaidEditorGate>
-      {access.functions === false && <SavedProfiles />}
+      {access.functions !== true && !access.loading && <SavedProfiles />}
     </WorkspacePageLayout>
   );
 }

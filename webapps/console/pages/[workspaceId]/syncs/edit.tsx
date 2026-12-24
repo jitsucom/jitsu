@@ -33,7 +33,7 @@ const Loader = () => {
   }
 
   if (access.syncs === false && !router.query.id && !router.query.serviceId) {
-    return <Redirect href={`/${workspace.slugOrId}/services?showCatalog=true`} />;
+    return <Redirect replace href={`/${workspace.slugOrId}/services?showCatalog=true`} />;
   }
 
   const bulkerDsts = destinations.filter(d => {
@@ -42,9 +42,9 @@ const Loader = () => {
   });
   //protection from faulty redirects to this page
   if (access.syncs && services.length === 0) {
-    return <Redirect href={`/${workspace.slugOrId}/services`} />;
+    return <Redirect replace href={`/${workspace.slugOrId}/services`} />;
   } else if (access.syncs && bulkerDsts.length === 0) {
-    return <Redirect href={`/${workspace.slugOrId}/destinations`} />;
+    return <Redirect replace href={`/${workspace.slugOrId}/destinations`} />;
   }
   return (
     <PaidEditorGate
@@ -53,6 +53,7 @@ const Loader = () => {
       feature="Syncs"
     >
       <SyncEditorPage
+        minimumSyncIntervalMinutes={access.minimumSyncIntervalMinutes}
         services={services}
         destinations={bulkerDsts}
         links={links as z.infer<typeof ConfigurationObjectLinkDbModel>[]}

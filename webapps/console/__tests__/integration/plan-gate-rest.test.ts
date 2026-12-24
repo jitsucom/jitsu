@@ -295,6 +295,16 @@ describe("workspace entitlements endpoint", () => {
       syncs: false,
       disabledBySettings: [],
     });
+    onPlan("free", { syncsEnabled: true });
+    expect((await getEntitlements(bearer, workspace.id)).body).toMatchObject({
+      syncs: true,
+      minimumSyncIntervalMinutes: 0,
+    });
+    onPlan("free", { syncsEnabled: true, maximumSyncFrequency: 180 });
+    expect((await getEntitlements(bearer, workspace.id)).body).toMatchObject({
+      syncs: true,
+      minimumSyncIntervalMinutes: 180,
+    });
     onPlan("starter", { functionsEnabled: false });
     expect((await getEntitlements(bearer, workspace.id)).body).toMatchObject({
       functions: false,
