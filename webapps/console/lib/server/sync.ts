@@ -142,22 +142,26 @@ export async function checkQuota(opts: {
     if (!quotaCheckResult.ok) {
       if (!opts.user) {
         const taskId = opts.taskId ?? randomUUID();
-        //scheduled run. We need to create a failed task so user can see the error
-        await createOrUpdateTask({
-          taskId,
-          syncId: opts.syncId,
-          status: "SKIPPED",
-          startedBy: opts.startedBy,
-          description: `Quota exceeded: ${quotaCheckResult.error}`,
-          pkg: opts.package,
-          version: opts.version,
-        });
-        await dbLog({
-          taskId,
-          syncId: opts.syncId,
-          message: `Quota exceeded: ${quotaCheckResult.error}`,
-          level: "ERROR",
-        });
+        // An audit write failure must never turn a known denial into admission.
+        try {
+          await createOrUpdateTask({
+            taskId,
+            syncId: opts.syncId,
+            status: "SKIPPED",
+            startedBy: opts.startedBy,
+            description: `Quota exceeded: ${quotaCheckResult.error}`,
+            pkg: opts.package,
+            version: opts.version,
+          });
+          await dbLog({
+            taskId,
+            syncId: opts.syncId,
+            message: `Quota exceeded: ${quotaCheckResult.error}`,
+            level: "ERROR",
+          });
+        } catch (e) {
+          log.atError().withCause(e).log("Could not record skipped Sync", opts.syncId);
+        }
       }
       return {
         ok: false,
@@ -252,6 +256,21 @@ export async function scheduleSync({
     const serviceConfig = service.config as any;
     // Reject before cancelling a running task, checking quota or clearing full-sync state.
     assertConnectorImageAllowed(serviceConfig);
+    if (isEEAvailable()) {
+      const checkResult = await checkQuota({
+        user,
+        req,
+        trigger,
+        workspaceId,
+        syncId: sync.id,
+        package: serviceConfig.package,
+        version: serviceConfig.version,
+        startedBy,
+      });
+      if (checkResult) {
+        return checkResult;
+      }
+    }
     // Manual triggers still admission-gate on a pre-existing RUNNING row to
     // avoid double-starting a sync (the scheduled bearer path skips this
     // because syncctl handles the already-running case itself).
@@ -287,21 +306,6 @@ export async function scheduleSync({
       }
     }
 
-    if (isEEAvailable()) {
-      const checkResult = await checkQuota({
-        user,
-        req,
-        trigger,
-        workspaceId,
-        syncId: sync.id,
-        package: serviceConfig.package,
-        version: serviceConfig.version,
-        startedBy,
-      });
-      if (checkResult) {
-        return checkResult;
-      }
-    }
     // fullSync: console still purges saved state directly. Syncctl's
     // load-catalog-state init reads source_state from the DB; deleting here
     // makes the next read start fresh without needing a new syncctl param.

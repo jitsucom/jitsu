@@ -10,7 +10,7 @@ import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal 
 import { httpAgent, httpsAgent } from "./http-agent";
 import { getServerEnv } from "./serverEnv";
 import { getServerLog } from "./log";
-import { assertCustomDomainsAllowed } from "./plan-gate";
+import { assertConfigWriteAllowed, assertPaidAccess, assertCustomDomainsAllowed } from "./plan-gate";
 import { createWarehouseReader } from "@jitsu/warehouse-query";
 import { warehouseErrorMessage } from "./warehouse-errors";
 
@@ -74,6 +74,7 @@ export class DebugService {
     // domain provisioning is one), so it requires the same permission as a
     // configuration write.
     await verifyAccessWithRole(user, workspaceId, "editEntities");
+    await assertConfigWriteAllowed(user, workspaceId, type, opts.req);
     const workspace = requireDefined(
       await this.prisma.workspace.findFirst({ where: { id: workspaceId } }),
       `Workspace ${workspaceId} not found`
@@ -181,6 +182,7 @@ export class DebugService {
     }
   ): Promise<FunctionRunResult> {
     await verifyAccessWithRole(user, workspaceId, "editEntities");
+    await assertPaidAccess(user, workspaceId, "Functions");
     let code = opts.code;
     let functionName = opts.functionName;
     if (code === undefined) {
@@ -235,6 +237,7 @@ export class DebugService {
     }
   ): Promise<FunctionRunResult> {
     await verifyAccessWithRole(user, workspaceId, "editEntities");
+    await assertPaidAccess(user, workspaceId, "Functions");
     const pb = await this.prisma.profileBuilder.findFirst({
       where: { id: opts.profileBuilderId, workspaceId, deleted: false },
       include: { functions: { include: { function: true } } },

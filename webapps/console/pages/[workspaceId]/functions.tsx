@@ -1,3 +1,6 @@
+import { PaidFeatureNotice } from "../../components/Billing/PaidFeatureGate";
+import { useEntitlements } from "../../lib/entitlements";
+import { useConfigObjectList } from "../../lib/store";
 import { WorkspacePageLayout } from "../../components/PageLayout/WorkspacePageLayout";
 import { ConfigEditor, ConfigEditorProps } from "../../components/ConfigObjectEditor/ConfigEditor";
 import { FunctionConfig } from "../../lib/schema";
@@ -55,6 +58,25 @@ export const FunctionTitle: React.FC<{
 const FunctionsList: React.FC<{}> = () => {
   const router = useRouter();
   const workspace = useWorkspace();
+  const access = useEntitlements();
+  const functions = useConfigObjectList("function");
+  if (router.query.id && access.paidFeatures !== true) {
+    const existing = functions.find(f => f.id === router.query.id && f.kind !== "profile");
+    return (
+      <div className="space-y-4 overflow-auto p-4">
+        <Link href={`/${workspace.slugOrId}/functions`} className="text-primary">
+          Back to Functions
+        </Link>
+        <PaidFeatureNotice access={access} feature="Functions" />
+        {existing && (
+          <>
+            <h2 className="font-bold">{existing.name}</h2>
+            <pre className="overflow-auto text-sm">{existing.code}</pre>
+          </>
+        )}
+      </div>
+    );
+  }
   const config: ConfigEditorProps<FunctionConfig> = {
     editorComponent: () => FunctionsDebugger,
     objectType: FunctionConfig,

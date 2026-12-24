@@ -1,3 +1,4 @@
+import { SyncEditorGate } from "../../../components/Billing/PaidFeatureGate";
 import { WorkspacePageLayout } from "../../../components/PageLayout/WorkspacePageLayout";
 import React, { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/router";
@@ -305,7 +306,9 @@ const StorePage = () => {
   return (
     <WorkspacePageLayout>
       <div className="flex justify-center">
-        <StateEditor />
+        <SyncEditorGate>
+          <StateEditor />
+        </SyncEditorGate>
       </div>
     </WorkspacePageLayout>
   );

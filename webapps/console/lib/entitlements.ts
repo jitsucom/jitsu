@@ -10,6 +10,7 @@ export type WorkspaceEntitlementsResult = {
   retry: () => void;
   customDomains: Entitlement;
   identityStitching: Entitlement;
+  paidFeatures: Entitlement;
 };
 
 /**
@@ -17,7 +18,7 @@ export type WorkspaceEntitlementsResult = {
  * Show upgrade messaging only for false, enable new gated actions only for
  * true, and offer loading/retry feedback for null. Existing configurations
  * remain editable. When billing is unreachable the server returns null for
- * both entitlements, never an upgrade-required verdict.
+ * the entitlements, never an upgrade-required verdict.
  */
 export function useEntitlements(): WorkspaceEntitlementsResult {
   const workspace = useWorkspace();
@@ -26,13 +27,21 @@ export function useEntitlements(): WorkspaceEntitlementsResult {
     void refetch();
   };
   if (isLoading || isError || !data) {
-    return { loading: isLoading || isFetching, failed: isError, retry, customDomains: null, identityStitching: null };
+    return {
+      loading: isLoading || isFetching,
+      failed: isError,
+      retry,
+      customDomains: null,
+      identityStitching: null,
+      paidFeatures: null,
+    };
   }
   return {
     loading: isFetching,
     failed: false,
     retry,
     customDomains: data.customDomains ?? null,
+    paidFeatures: data.paidFeatures ?? null,
     identityStitching: data.identityStitching ?? null,
   };
 }

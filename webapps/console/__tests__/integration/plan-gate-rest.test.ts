@@ -270,11 +270,12 @@ describe("workspace entitlements endpoint", () => {
     onPlan("free");
     const free = await getEntitlements(bearer, workspace.id);
     expect(free.statusCode).toBe(200);
-    expect(free.body).toEqual({ customDomains: false, identityStitching: false });
+    expect(free.body).toEqual({ paidFeatures: false, customDomains: false, identityStitching: false });
     onPlan("free", { customDomainsEnabled: true, identityStitchingEnabled: true });
     expect((await getEntitlements(bearer, workspace.id)).body).toEqual({
       customDomains: true,
       identityStitching: true,
+      paidFeatures: false,
     });
   });
   it("rejects anonymous and non-member requests before fetching billing", async () => {
@@ -296,7 +297,7 @@ describe("workspace entitlements endpoint", () => {
     server.use(http.get("http://ee.test.local/api/billing/settings", () => new HttpResponse(null, { status: 503 })));
     const res = await getEntitlements(await apiKeyFor(user.internalId), workspace.id);
     expect(res.statusCode).toBe(200);
-    expect(res.body).toEqual({ customDomains: null, identityStitching: null });
+    expect(res.body).toEqual({ paidFeatures: null, customDomains: null, identityStitching: null });
   });
   it("locks a Free workspace carrying `misc` like any other Free workspace", async () => {
     const { user, workspace } = await seedWorkspace();
@@ -308,7 +309,7 @@ describe("workspace entitlements endpoint", () => {
     );
     const res = await getEntitlements(await apiKeyFor(user.internalId), workspace.id);
     expect(res.statusCode).toBe(200);
-    expect(res.body).toEqual({ customDomains: false, identityStitching: false });
+    expect(res.body).toEqual({ paidFeatures: false, customDomains: false, identityStitching: false });
   });
 });
 
@@ -363,6 +364,7 @@ describe("the stream test endpoint cannot bypass plan or role gates", () => {
 it("forwards image policy refusals from discovery but keeps missing-service polling compatible", async () => {
   const { user, workspace } = await seedWorkspace();
   const workspaceId = workspace.id;
+  onPlan("starter");
   vi.stubEnv("SYNC_DENIED_IMAGES", "airbyte/source-file");
   const { id } = await deps().prisma.configurationObject.create({
     data: { workspaceId, type: "service", config: { package: "airbyte/source-file", version: "1", credentials: {} } },

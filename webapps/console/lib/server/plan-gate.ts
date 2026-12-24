@@ -1,3 +1,4 @@
+import isEqual from "lodash/isEqual";
 import { NextApiRequest } from "next";
 import { getLog, rpc } from "juava";
 import { ApiError } from "../shared/errors";
@@ -111,9 +112,9 @@ export async function resolveEntitlements(
   user: SessionUser,
   workspace: { id: string },
   req?: NextApiRequest
-): Promise<{ customDomains: boolean | null; identityStitching: boolean | null }> {
+): Promise<{ customDomains: boolean | null; identityStitching: boolean | null; paidFeatures: boolean | null }> {
   if (!isEEAvailable()) {
-    return { customDomains: true, identityStitching: true };
+    return { customDomains: true, identityStitching: true, paidFeatures: true };
   }
   let billing: Awaited<ReturnType<typeof fetchPlan>> | undefined;
   try {
@@ -122,11 +123,12 @@ export async function resolveEntitlements(
     // null is "unknown", not "denied". The caller renders neither an upgrade
     // prompt nor an entitlement; the write gate still fails closed with 503, so
     // nothing is granted by this uncertainty.
-    return { customDomains: null, identityStitching: null };
+    return { customDomains: null, identityStitching: null, paidFeatures: null };
   }
   return {
     customDomains: canUseCustomDomains(billing),
     identityStitching: canUseIdentityStitching(billing),
+    paidFeatures: hasPaidAccess(billing),
   };
 }
 
@@ -185,4 +187,52 @@ export async function assertIdentityStitchingAllowed(
       { status: 403 }
     );
   }
+}
+
+// parseBillingSettings resolves unrestricted workspaces to $admin and
+// future contracts to Free. Keep this aligned with billing's Sync quota.
+function hasPaidAccess(billing: { planId: string }) {
+  return !!billing.planId && billing.planId !== "free";
+}
+
+export async function assertPaidAccess(
+  user: SessionUser,
+  workspaceId: string,
+  feature: "Functions" | "Syncs",
+  req?: NextApiRequest
+) {
+  if (!isEEAvailable()) return;
+  if (!hasPaidAccess(await fetchPlan(workspaceId, user, req))) {
+    throw new ApiError(`${feature} require a paid plan. Upgrade your workspace to continue.`, { status: 403 });
+  }
+}
+
+export async function assertConfigWriteAllowed(
+  user: SessionUser,
+  workspaceId: string,
+  type: string,
+  req?: NextApiRequest
+) {
+  if (type === "function") await assertPaidAccess(user, workspaceId, "Functions", req);
+  if (type === "service") await assertPaidAccess(user, workspaceId, "Syncs", req);
+}
+
+function userFunctions(data: any): unknown[] {
+  return Array.isArray(data?.functions)
+    ? data.functions.filter((f: any) => typeof f?.functionId === "string" && f.functionId.startsWith("udf."))
+    : [];
+}
+
+// Keep existing pipelines working. A removal is safe, but duplicating,
+// replacing or changing an attachment requires paid access. Built-ins have
+// their own rules and can be interleaved with user-defined functions.
+export function addsFunction(next: unknown, previous: unknown): boolean {
+  const before = userFunctions(previous);
+  let index = 0;
+  for (const fn of userFunctions(next)) {
+    while (index < before.length && !isEqual(before[index], fn)) index++;
+    if (index === before.length) return true;
+    index++;
+  }
+  return false;
 }

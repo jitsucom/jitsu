@@ -1,3 +1,4 @@
+import { assertPaidAccess } from "./plan-gate";
 import type { PrismaClient } from "@prisma/client";
 import type { Pool } from "pg";
 import type { ClickHouseClient } from "@clickhouse/client";
@@ -313,6 +314,7 @@ export class SyncService {
     opts: { package: string; version: string; force?: boolean }
   ): Promise<SyncOpResult> {
     const authorizedWorkspaceId = await this.preflightWorkspaceId(user, workspaceId);
+    await assertPaidAccess(user, authorizedWorkspaceId, "Syncs");
     assertConnectorImageAllowed(opts);
     const { url, authHeaders } = this.syncctl();
     try {
@@ -363,6 +365,7 @@ export class SyncService {
     opts: { serviceId: string; refresh?: boolean; force?: boolean }
   ): Promise<SyncOpResult> {
     const authorizedWorkspaceId = await this.preflightWorkspaceId(user, workspaceId);
+    await assertPaidAccess(user, authorizedWorkspaceId, "Syncs");
     const { url, authHeaders } = this.syncctl();
     try {
       const { service, storageKey } = await this.getServiceWithStorageKey(authorizedWorkspaceId, opts.serviceId);
@@ -432,6 +435,7 @@ export class SyncService {
     opts: { serviceId?: string; config?: any; storageKey?: string }
   ): Promise<SyncOpResult> {
     const authorizedWorkspaceId = await this.preflightWorkspaceId(user, workspaceId);
+    await assertPaidAccess(user, authorizedWorkspaceId, "Syncs");
     const { url, authHeaders } = this.syncctl();
     let source: any;
     let storageKey: string;
@@ -540,6 +544,7 @@ export class SyncService {
     opts: { syncId: string; stream?: string }
   ): Promise<SyncOpResult> {
     await verifyAccess(user, workspaceId);
+    await assertPaidAccess(user, workspaceId, "Syncs");
     const sync = await this.getSync(workspaceId, opts.syncId);
     if (!sync) {
       return { ok: false, error: "sync not found" };
@@ -573,6 +578,7 @@ export class SyncService {
     opts: { syncId: string; stream: string; state: any }
   ): Promise<SyncOpResult> {
     await verifyAccess(user, workspaceId);
+    await assertPaidAccess(user, workspaceId, "Syncs");
     const sync = await this.getSync(workspaceId, opts.syncId);
     if (!sync) {
       return { ok: false, error: "sync not found" };

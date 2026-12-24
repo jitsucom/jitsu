@@ -1,3 +1,4 @@
+import { assertPaidAccess } from "../../../../lib/server/plan-gate";
 import { z } from "zod";
 import type { NextApiRequest } from "next";
 import { createRoute, verifyAccessWithRole } from "../../../../lib/api";
@@ -75,6 +76,7 @@ const upsertHandler = async (ctx: any) => {
     query: { workspaceId },
   } = ctx;
   await verifyAccessWithRole(user, workspaceId, "editEntities");
+  await assertPaidAccess(user, workspaceId, "Functions", req);
   const parseResult = safeParseWithDate(ProfileBuilderDbModel, body.profileBuilder);
   if (!parseResult.success) {
     // The body holds what the caller sent, and the handler returns the response object and writes it to the log: say where

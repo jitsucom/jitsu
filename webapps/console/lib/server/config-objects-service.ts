@@ -13,7 +13,13 @@ import { getCoreDestinationTypeNonStrict, MASKED_SECRET } from "../schema/destin
 import { hasAdminProfile, isPlatformAdmin, keyWorkspaceScope, verifyAccess, verifyAccessWithRole } from "../api";
 import { describeValidationIssues, prepareZodObjectForDeserialization, validationIssues } from "../zod";
 import { ApiError } from "../shared/errors";
-import { assertCustomDomainsAllowed, assertIdentityStitchingAllowed } from "./plan-gate";
+import {
+  addsFunction,
+  assertConfigWriteAllowed,
+  assertPaidAccess,
+  assertCustomDomainsAllowed,
+  assertIdentityStitchingAllowed,
+} from "./plan-gate";
 import { configObjectAuditLog } from "./audit-log";
 import { productTelemetryEnabled, trackTelemetryEvent, withProductAnalytics } from "./telemetry";
 import { scheduleSync, validateSyncSchedule } from "./sync";
@@ -268,6 +274,7 @@ export class ConfigObjectsService {
       await this.prisma.workspace.findFirst({ where: { id: workspaceId } }),
       `Workspace ${workspaceId} not found`
     );
+    await assertConfigWriteAllowed(user, workspaceId, type, opts.req);
     const configObjectType = getConfigObjectType(type);
     // Inject type/workspaceId so parseObject sees a complete object. `id` is
     // caller-dependent: the HTTP route requires the client to send it (the base
@@ -395,6 +402,7 @@ export class ConfigObjectsService {
     if (!object) {
       throw new ApiError(`${type} with id ${id} does not exist`, { status: 404 });
     }
+    await assertConfigWriteAllowed(user, workspaceId, type, opts.req);
     // Snapshot before merge — `merge` may mutate `object.config` in place.
     const prevVersion = deepCopy(object.config);
     const merged = await configObjectType.merge(object.config, { ...body, id, workspaceId });
@@ -585,6 +593,7 @@ export class ConfigObjectsService {
       });
     }
 
+    if (type === "sync") await assertPaidAccess(user, workspaceId, "Syncs", opts.req);
     if (type === "sync" && data) {
       try {
         validateSyncSchedule(data);
@@ -611,6 +620,9 @@ export class ConfigObjectsService {
     if (existingLink?.type === "reverse-sync") {
       throw new ApiError("Use the Reverse ETL sync endpoint to change this connection", { status: 400 });
     }
+    if (existingLink && (existingLink.type ?? "push") !== type) {
+      throw new ApiError("A connection's type cannot be changed", { status: 400 });
+    }
 
     const co = this.prisma.configurationObject;
     const source = await co.findFirst({ where: { workspaceId, type: fromType, id: fromId, deleted: false } });
@@ -634,6 +646,7 @@ export class ConfigObjectsService {
     }
     // JITSU-228: refuse switching Identity Stitching on without the entitlement.
     await assertIdentityStitchingAllowed(user, workspaceId, data, existingLink?.data, opts.req);
+    if (addsFunction(data, existingLink?.data)) await assertPaidAccess(user, workspaceId, "Functions", opts.req);
 
     let createdOrUpdated: any;
     if (existingLink) {
@@ -722,6 +735,7 @@ export class ConfigObjectsService {
         status: 400,
       });
     }
+    if (type === "sync") await assertPaidAccess(user, workspaceId, "Syncs", opts.req);
     const data = patch.data !== undefined ? patch.data : existing.data;
     if (type === "sync" && data) {
       try {
@@ -733,6 +747,7 @@ export class ConfigObjectsService {
     await this.validateLinkData(workspaceId, type, existing.toId, data);
     // JITSU-228: a connection that already has it keeps it; only turning it on is gated.
     await assertIdentityStitchingAllowed(user, workspaceId, data, existing.data, opts.req);
+    if (addsFunction(data, existing.data)) await assertPaidAccess(user, workspaceId, "Functions", opts.req);
     const updated = await this.mutateEventLink(workspaceId, existing.toId, type, tx =>
       tx.configurationObjectLink.update({ where: { id: existing.id }, data: { data } })
     );

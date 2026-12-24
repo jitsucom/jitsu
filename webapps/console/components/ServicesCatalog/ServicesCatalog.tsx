@@ -1,3 +1,5 @@
+import { PaidFeatureNotice } from "../Billing/PaidFeatureGate";
+import { useEntitlements } from "../../lib/entitlements";
 import styles from "./ServicesCatalog.module.css";
 
 import { FaDatabase, FaDocker } from "react-icons/fa";
@@ -68,6 +70,8 @@ export const ServicesCatalog: React.FC<{ onClick: (packageType, packageId: strin
   const customImages = useConfigObjectList("custom-image");
   const sourcesIconsLoader = useApi<{ sources: SourceType[] }>(`/api/sources?mode=icons-only`);
   const workspace = useWorkspace();
+  const access = useEntitlements();
+  const [selected, setSelected] = React.useState(false);
   const [filter, setFilter] = React.useState("");
   const appconfig = useAppConfig();
   const sourcesIcons: Record<string, string> = sourcesIconsLoader.data
@@ -98,6 +102,7 @@ export const ServicesCatalog: React.FC<{ onClick: (packageType, packageId: strin
   const groups = groupByType(sources);
   return (
     <div className="p-6 flex flex-col flex-shrink w-full h-full overflow-y-auto">
+      {selected && <PaidFeatureNotice access={access} feature="Syncs" />}
       <div key={"filter"} className={"m-4"}>
         <Input
           allowClear
@@ -139,13 +144,17 @@ export const ServicesCatalog: React.FC<{ onClick: (packageType, packageId: strin
                       <div
                         key={source.id}
                         className={`flex items-center cursor-pointer relative w-72 border border-textDisabled ${"hover:scale-105 hover:border-primary"} transition ease-in-out rounded-lg px-4 py-4 space-x-4 m-4`}
-                        onClick={() =>
+                        onClick={() => {
+                          if (access.paidFeatures !== true) {
+                            setSelected(true);
+                            return;
+                          }
                           onClick(
                             source.packageType,
                             source.packageId,
                             source.meta?.connectorSubtype === "custom image" ? source.meta?.dockerImageTag : undefined
-                          )
-                        }
+                          );
+                        }}
                       >
                         <div className={`${styles.icon} flex`}>{getServiceIcon(source, sourcesIcons)}</div>
                         <div>

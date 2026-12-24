@@ -1,0 +1,169 @@
+import { beforeEach, expect, it, vi } from "vitest";
+import { http, HttpResponse } from "msw";
+import { server } from "./support/msw";
+import { deps, seedWorkspace } from "./support/harness";
+import { ConfigObjectsService } from "../../lib/server/config-objects-service";
+import { DebugService } from "../../lib/server/debug-service";
+import { SyncService } from "../../lib/server/sync-service";
+import { checkQuota } from "../../lib/server/sync";
+
+const plan = (planId: string) =>
+  server.use(
+    http.get("http://ee.test.local/api/billing/settings", () =>
+      HttpResponse.json({ ok: true, subscriptionStatus: { planId } })
+    )
+  );
+
+beforeEach(() => {
+  vi.stubEnv("EE_CONNECTION", "http://ee.test.local/");
+  vi.stubEnv("EE_API_SERVICE_TOKEN", "test-service-token");
+  vi.stubEnv("SYNC_ALLOWED_IMAGE_PREFIXES", "airbyte/");
+  plan("free");
+});
+
+const denied = { status: 403, message: expect.stringContaining("paid plan") };
+
+it("blocks Free writes and interactive execution, including inline drafts", async () => {
+  const {
+    user,
+    workspace: { id },
+  } = await seedWorkspace();
+  const config = new ConfigObjectsService(deps());
+  const debug = new DebugService(deps());
+  for (const type of ["service", "function"]) {
+    await expect(config.create(user, id, type, { name: "new" }, { generateId: true })).rejects.toMatchObject(denied);
+    const existing = await deps().prisma.configurationObject.create({
+      data: { workspaceId: id, type, config: { name: "original" } },
+    });
+    await expect(config.update(user, id, type, existing.id, { name: "changed" })).rejects.toMatchObject(denied);
+  }
+  for (const code of [undefined, "return event"]) {
+    await expect(debug.runFunction(user, id, { functionId: "f", event: {}, code })).rejects.toMatchObject(denied);
+  }
+  await expect(
+    debug.runProfileBuilder(user, id, { profileBuilderId: "p", events: [], code: "return {}" })
+  ).rejects.toMatchObject(denied);
+});
+
+it("allows unrelated edits after downgrade while rejecting new Function attachments", async () => {
+  const {
+    user,
+    workspace: { id: workspaceId },
+  } = await seedWorkspace();
+  const config = new ConfigObjectsService(deps());
+  const prisma = deps().prisma;
+  const stream = await prisma.configurationObject.create({
+    data: { workspaceId, type: "stream", config: { name: "site" } },
+  });
+  const dest = await prisma.configurationObject.create({
+    data: { workspaceId, type: "destination", config: { name: "d", destinationType: "webhook" } },
+  });
+  const fn = { functionId: "udf.abc" };
+  const body = { fromId: stream.id, toId: dest.id, type: "push", data: { functions: [fn] } };
+  await expect(config.upsertLink(user, workspaceId, body)).rejects.toMatchObject(denied);
+  plan("starter");
+  const { id } = await config.upsertLink(user, workspaceId, body);
+  plan("free");
+  await config.upsertLink(user, workspaceId, { ...body, id, data: { ...body.data, disabled: false } });
+  await expect(config.updateLink(user, workspaceId, id, { data: { functions: [fn, fn] } })).rejects.toMatchObject(
+    denied
+  );
+  const row = await prisma.configurationObjectLink.findUniqueOrThrow({ where: { id } });
+  expect(row.data).toEqual({ functions: [fn], disabled: false });
+});
+
+it("denies Free source operations and Sync writes before starting work", async () => {
+  const { user, workspace } = await seedWorkspace();
+  const workspaceId = workspace.id;
+  const sync = new SyncService(deps());
+  const config = new ConfigObjectsService(deps());
+  const prisma = deps().prisma;
+  const source = await prisma.configurationObject.create({
+    data: { workspaceId, type: "service", config: { name: "source" } },
+  });
+  const dest = await prisma.configurationObject.create({
+    data: { workspaceId, type: "destination", config: { name: "d" } },
+  });
+  const link = { workspaceId, type: "sync", fromId: source.id, toId: dest.id };
+  await expect(config.upsertLink(user, workspaceId, link)).rejects.toMatchObject(denied);
+  const { id } = await prisma.configurationObjectLink.create({ data: link });
+  await expect(config.updateLink(user, workspaceId, id, { data: {} })).rejects.toMatchObject(denied);
+  await expect(sync.triggerSourceCheck(user, workspaceId, { serviceId: source.id })).rejects.toMatchObject(denied);
+  await expect(
+    sync.triggerSourceCheck(user, workspace.slug!, { config: { package: "airbyte/source-github" } })
+  ).rejects.toMatchObject(denied);
+  await expect(sync.discoverStreams(user, workspaceId, { serviceId: source.id })).rejects.toMatchObject(denied);
+  await expect(
+    sync.getConnectorSpec(user, workspaceId, { package: "airbyte/source-github", version: "1" })
+  ).rejects.toMatchObject(denied);
+  await expect(sync.resetSyncState(user, workspaceId, { syncId: id })).rejects.toMatchObject(denied);
+});
+
+it("propagates explicit denials for manual and scheduled runs and records the skipped task", async () => {
+  const {
+    user,
+    workspace: { id: workspaceId },
+  } = await seedWorkspace();
+  server.use(
+    http.get("http://ee.test.local/api/quotas/sync", () =>
+      HttpResponse.json({ ok: false, error: "Syncs require a paid plan." })
+    )
+  );
+  const opts = {
+    workspaceId,
+    req: { headers: {} } as any,
+    syncId: "sync1",
+    package: "airbyte/source-github",
+    version: "1",
+    startedBy: {},
+    taskId: "denied-sync",
+  };
+  for (const trigger of ["manual", "scheduled"] as const) {
+    expect(await checkQuota({ ...opts, trigger, user: trigger === "manual" ? user : undefined })).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("paid plan"),
+    });
+  }
+  expect(await deps().prisma.source_task.findUnique({ where: { task_id: opts.taskId } })).toMatchObject({
+    status: "SKIPPED",
+  });
+});
+
+it("rejects a Free manual rerun before cancelling any running task", async () => {
+  const {
+    user,
+    workspace: { id: workspaceId },
+  } = await seedWorkspace();
+  const prisma = deps().prisma;
+  const pkg = { package: "airbyte/source-github", version: "1" };
+  const src = await prisma.configurationObject.create({ data: { workspaceId, type: "service", config: pkg } });
+  const dst = await prisma.configurationObject.create({
+    data: { workspaceId, type: "destination", config: { name: "d" } },
+  });
+  const { id: syncId } = await prisma.configurationObjectLink.create({
+    data: { workspaceId, type: "sync", fromId: src.id, toId: dst.id },
+  });
+  const task = await prisma.source_task.create({
+    data: {
+      ...pkg,
+      sync_id: syncId,
+      task_id: "already-running",
+      status: "RUNNING",
+      started_at: new Date(),
+      updated_at: new Date(),
+    },
+  });
+  server.use(
+    http.get("http://ee.test.local/api/quotas/sync", () =>
+      HttpResponse.json({ ok: false, error: "Syncs require a paid plan." })
+    )
+  );
+  const sync = new SyncService(deps());
+  const result = await sync.runSync(user, workspaceId, { syncId, ignoreRunning: true, fullSync: true }, {
+    headers: { host: "console.test.local" },
+  } as any);
+  expect(result).toMatchObject({ ok: false, errorType: "quota_exceeded" });
+  expect(await prisma.source_task.findUnique({ where: { task_id: task.task_id } })).toMatchObject({
+    status: "RUNNING",
+  });
+});

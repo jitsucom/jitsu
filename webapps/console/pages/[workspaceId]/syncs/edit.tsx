@@ -1,3 +1,6 @@
+import { useRouter } from "next/router";
+import { useEntitlements } from "../../../lib/entitlements";
+import { PaidFeatureNotice } from "../../../components/Billing/PaidFeatureGate";
 import { WorkspacePageLayout } from "../../../components/PageLayout/WorkspacePageLayout";
 import { useAppConfig, useWorkspace } from "../../../lib/context";
 import React from "react";
@@ -11,6 +14,8 @@ import { ConfigurationObjectLinkDbModel } from "../../../prisma/schema";
 
 const Loader = () => {
   const workspace = useWorkspace();
+  const access = useEntitlements();
+  const router = useRouter();
   const appconfig = useAppConfig();
 
   const links = useConfigObjectLinks({ withData: true });
@@ -26,6 +31,11 @@ const Loader = () => {
       />
     );
   }
+
+  if (access.paidFeatures === false && !router.query.id && !router.query.serviceId) {
+    return <Redirect href={`/${workspace.slugOrId}/services?showCatalog=true`} />;
+  }
+  if (access.paidFeatures !== true) return <PaidFeatureNotice access={access} feature="Syncs" />;
 
   const bulkerDsts = destinations.filter(d => {
     const dest = getCoreDestinationTypeNonStrict(d.destinationType);

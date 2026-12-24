@@ -1,3 +1,4 @@
+import { assertPaidAccess } from "../../../../../lib/server/plan-gate";
 import { z } from "zod";
 import { createRoute, verifyAccessWithRole } from "../../../../../lib/api";
 import { db } from "../../../../../lib/server/db";
@@ -35,6 +36,7 @@ export default createRoute()
   })
   .handler(async ({ user, req, query: { workspaceId } }) => {
     await verifyAccessWithRole(user, workspaceId, "editEntities");
+    await assertPaidAccess(user, workspaceId, "Functions", req);
 
     // Serialize concurrent /init calls for the same workspace via a
     // workspace-scoped Postgres advisory lock. Two clicks in quick

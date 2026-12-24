@@ -190,6 +190,12 @@ it("requires a grant on Cloud and enforces a standalone deny list without EE", a
     syncs.getConnectorSpec(user, workspace.id, { package: pkg, version: "latest", force: true });
 
   vi.stubEnv("EE_CONNECTION", "http://ee.test.local/");
+  vi.stubEnv("EE_API_SERVICE_TOKEN", "test-service-token");
+  server.use(
+    http.get("http://ee.test.local/api/billing/settings", () =>
+      HttpResponse.json({ ok: true, subscriptionStatus: { planId: "starter" } })
+    )
+  );
   await expect(spec(source.package)).rejects.toMatchObject({ status: 403 });
   vi.stubEnv("SYNC_ALLOWED_IMAGE_PREFIXES", "registry.example:5000/team/, docker.io/other/, alpine");
   await expect(spec("docker.io/library/alpine")).resolves.toMatchObject({ pending: true });

@@ -1,3 +1,4 @@
+import { PaidFeatureNotice } from "../Billing/PaidFeatureGate";
 import { useWorkspace, useWorkspaceRole } from "../../lib/context";
 import { EntitlementStatus } from "../Billing/EntitlementStatus";
 import { useEntitlements } from "../../lib/entitlements";
@@ -859,8 +860,9 @@ function ConnectionEditor({
           caretSize="1.5em"
           contentLeftPadding={false}
         >
+          <PaidFeatureNotice access={entitlements} feature="Functions" />
           <FunctionsSelector
-            disabled={!canEdit}
+            disabled={!canEdit || entitlements.paidFeatures !== true}
             functions={functions}
             stream={streams.find(s => s.id === srcId) || streams[0]}
             destination={destinations.find(d => d.id === dstId) || destinations[0]}

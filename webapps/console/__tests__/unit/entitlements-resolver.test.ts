@@ -36,11 +36,23 @@ beforeEach(() => {
 describe("resolveEntitlements", () => {
   it("answers both from the plan", async () => {
     onPlan("free");
-    expect(await resolveEntitlements(user, WS)).toEqual({ customDomains: false, identityStitching: false });
+    expect(await resolveEntitlements(user, WS)).toEqual({
+      paidFeatures: false,
+      customDomains: false,
+      identityStitching: false,
+    });
     onPlan("business");
-    expect(await resolveEntitlements(user, WS)).toEqual({ customDomains: true, identityStitching: false });
+    expect(await resolveEntitlements(user, WS)).toEqual({
+      paidFeatures: true,
+      customDomains: true,
+      identityStitching: false,
+    });
     onPlan("enterprise");
-    expect(await resolveEntitlements(user, WS)).toEqual({ customDomains: true, identityStitching: true });
+    expect(await resolveEntitlements(user, WS)).toEqual({
+      paidFeatures: true,
+      customDomains: true,
+      identityStitching: true,
+    });
   });
 
   it("honours an explicit flag in either direction", async () => {
@@ -61,12 +73,20 @@ describe("resolveEntitlements", () => {
   // prompt from it. The write gate still fails closed, so nothing is granted.
   it("reports unknown, not denied, when billing cannot be reached", async () => {
     billingDown();
-    expect(await resolveEntitlements(user, WS)).toEqual({ customDomains: null, identityStitching: null });
+    expect(await resolveEntitlements(user, WS)).toEqual({
+      paidFeatures: null,
+      customDomains: null,
+      identityStitching: null,
+    });
   });
 });
 
 it("allows self-hosted without contacting billing", async () => {
   ee.available = false;
-  expect(await resolveEntitlements(user, WS)).toEqual({ customDomains: true, identityStitching: true });
+  expect(await resolveEntitlements(user, WS)).toEqual({
+    paidFeatures: true,
+    customDomains: true,
+    identityStitching: true,
+  });
   expect(rpc).not.toHaveBeenCalled();
 });

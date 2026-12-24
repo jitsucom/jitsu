@@ -1,3 +1,4 @@
+import { SyncEditorGate } from "../../components/Billing/PaidFeatureGate";
 import { WorkspacePageLayout } from "../../components/PageLayout/WorkspacePageLayout";
 import { ConfigEditor, ConfigEditorProps } from "../../components/ConfigObjectEditor/ConfigEditor";
 import { ServiceConfig } from "../../lib/schema";
@@ -267,9 +268,17 @@ const ServicesList: React.FC<{}> = () => {
       },
     ],
   };
+  if (router.query.id) {
+    return (
+      <SyncEditorGate>
+        <ConfigEditor {...(config as any)} />
+      </SyncEditorGate>
+    );
+  }
   return (
     <>
       <Modal
+        destroyOnHidden
         styles={{
           body: {
             overflowY: "auto",
