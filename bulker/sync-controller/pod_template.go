@@ -333,6 +333,10 @@ func (c *Config) syncCredential(name, key, value string) v1.EnvVar {
 		// Kubelet expands literals against previous env entries, including user options.
 		return v1.EnvVar{Name: name, Value: k8sEscape(value)}
 	}
+	return c.syncSecretRef(name, key)
+}
+
+func (c *Config) syncSecretRef(name, key string) v1.EnvVar {
 	return v1.EnvVar{Name: name, ValueFrom: &v1.EnvVarSource{
 		SecretKeyRef: &v1.SecretKeySelector{
 			LocalObjectReference: v1.LocalObjectReference{Name: c.SyncRuntimeSecret},
@@ -621,12 +625,17 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		}
 	}
 	if c.ClickhouseURL != "" || c.ClickhouseHost != "" {
-		username := c.syncCredential("CLICKHOUSE_USERNAME", "SYNCCTL_CLICKHOUSE_USERNAME", c.ClickhouseUsername)
+		username := v1.EnvVar{Name: "CLICKHOUSE_USERNAME", Value: c.ClickhouseUsername}
+		if c.SyncRuntimeSecret != "" {
+			// A rotation can add a username key or move it into the runtime URL.
+			username = c.syncSecretRef("CLICKHOUSE_USERNAME", "SYNCCTL_CLICKHOUSE_USERNAME")
+			if c.ClickhouseUsername == "" || c.ClickhouseURL != "" {
+				username = optionalKeyRef(username)
+			}
+		}
 		password := c.syncCredential("CLICKHOUSE_PASSWORD", "SYNCCTL_CLICKHOUSE_PASSWORD", c.ClickhousePassword)
 		if c.ClickhouseURL != "" {
-			// The runtime URL can gain a username after the template is rendered.
-			// Let the sidecar resolve the current URL before using the fallback.
-			username = optionalKeyRef(username)
+			// A password in the URL takes precedence over the separate key.
 			if parsed, err := utils.ParseClickhouseURL(c.ClickhouseURL); err == nil && parsed.Password != "" {
 				password = optionalKeyRef(password)
 			}

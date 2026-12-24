@@ -126,16 +126,21 @@ func TestSyncRuntimeSecretOverrides(t *testing.T) {
 	}
 	cfg.SidecarDatabaseURL = "marker-sidecar-db"
 	for _, tc := range []struct {
-		url                                string
+		url, username                      string
 		usernameOptional, passwordOptional bool
 	}{
+		{"", "marker-ch-user", false, false},
+		// New pods must pick up a username added alongside a rotated password.
+		{"", "", true, false},
+		{"https://host/db", "", true, false},
 		// A runtime URL may supply a username after the controller renders the pod.
-		{"https://host/db", true, false},
-		{"https://user@host/db", true, false},
-		{"https://:marker-password@host/db", true, true},
-		{"https://user:marker-password@host/db", true, true},
+		{"https://host/db", "marker-ch-user", true, false},
+		{"https://user@host/db", "marker-ch-user", true, false},
+		{"https://:marker-password@host/db", "marker-ch-user", true, true},
+		{"https://user:marker-password@host/db", "marker-ch-user", true, true},
 	} {
 		cfg.ClickhouseURL = tc.url
+		cfg.ClickhouseUsername = tc.username
 		pod = buildSyncPodTemplate(cfg, pc, "job-config")
 		assertNoInlineCredentials(t, pod)
 		got := map[string]bool{}
@@ -164,12 +169,12 @@ func TestSyncRuntimeSecretOverrides(t *testing.T) {
 		}
 	}
 	if refs["sidecar/DATABASE_URL"] != "SYNCCTL_SIDECAR_DATABASE_URL" || refs["load-catalog-state/DATABASE_URL"] != "SYNCCTL_SIDECAR_DATABASE_URL" ||
-		refs["sidecar/CLICKHOUSE_URL"] != "SYNCCTL_CLICKHOUSE_URL" || refs["sidecar/CLICKHOUSE_USERNAME"] != "" || refs["sidecar/CLICKHOUSE_PASSWORD"] != "" {
+		refs["sidecar/CLICKHOUSE_URL"] != "SYNCCTL_CLICKHOUSE_URL" || refs["sidecar/CLICKHOUSE_USERNAME"] != "SYNCCTL_CLICKHOUSE_USERNAME" || refs["sidecar/CLICKHOUSE_PASSWORD"] != "" {
 		t.Errorf("unexpected references for overrides and empty credentials: %v", refs)
 	}
 
 	cfg.SyncRuntimeSecret = ""
-	cfg.ClickhouseUsername = "marker-legacy-user"
+	cfg.ClickhouseUsername = "$(CLICKHOUSE_DATABASE)"
 	legacy := buildSyncPodTemplate(cfg, pc, "job-config")
 	sidecar := container(t, legacy.Spec, "sidecar")
 	for key, value := range map[string]string{"DATABASE_URL": cfg.SidecarDatabaseURL, "CLICKHOUSE_URL": cfg.ClickhouseURL, "CLICKHOUSE_USERNAME": cfg.ClickhouseUsername, "AWS_SECRET_ACCESS_KEY": "marker-key"} {
