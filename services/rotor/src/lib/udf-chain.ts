@@ -31,7 +31,13 @@ export function deepCopy<T>(o: T): T {
   }
   const newO: Record<string, any> = {};
   for (const [k, v] of Object.entries(o)) {
-    newO[k] = !v || typeof v !== "object" ? v : deepCopy(v);
+    const value = !v || typeof v !== "object" ? v : deepCopy(v);
+    if (k === "__proto__") {
+      // Preserve the JSON field without invoking Object.prototype's setter.
+      Object.defineProperty(newO, k, { value, enumerable: true, writable: true, configurable: true });
+    } else {
+      newO[k] = value;
+    }
   }
   return newO as T;
 }
