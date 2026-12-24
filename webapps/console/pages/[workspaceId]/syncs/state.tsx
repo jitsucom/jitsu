@@ -125,6 +125,7 @@ function StateEditor() {
             await new Promise(resolve => setTimeout(resolve, 2000));
             if (cancelled) return;
             const resp = await rpc(`/api/${workspace.id}/sources/discover?serviceId=${existingLink.fromId}`);
+            if (cancelled) return;
             if (!resp.pending) {
               if (typeof resp.error !== "undefined") {
                 setCatalogError(resp.error);
@@ -138,7 +139,7 @@ function StateEditor() {
           setCatalogError(`Cannot load catalog for ${existingLink.fromId} error: Timeout`);
         }
       } catch (error) {
-        setCatalogError(error);
+        if (!cancelled) setCatalogError(error);
       } finally {
         if (!cancelled) {
           setLoadingCatalog(false);
