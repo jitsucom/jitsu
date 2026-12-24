@@ -144,7 +144,7 @@ const Header: React.FC<{ status: ProfileBuilderStatus | "loading" | "locked"; pb
       <h3 className="text-3xl">Profile Builder</h3>
       <Tag className="text-2xl" color={"blue"} rootClassName="cursor-pointer">
         <Tooltip
-          title={status === "locked" ? "Saved profiles are read-only on the Free plan." : statusDetails.documentation}
+          title={status === "locked" ? "Saved profiles are read-only for this workspace." : statusDetails.documentation}
         >
           <div className="flex justify-between gap-2 items-center">
             <div className="w-4 h-4">{statusDetails.icon}</div>
@@ -696,11 +696,11 @@ export function ProfileBuilderPage() {
   const access = useEntitlements();
   return (
     <WorkspacePageLayout screen={true} contentClassName={"!py-6"}>
-      {access.paidFeatures === false && <Header status="locked" pbEnabled={false} />}
+      {access.functions === false && <Header status="locked" pbEnabled={false} />}
       <PaidEditorGate key={workspace.id} access={access} feature="Functions">
         <ProfileBuilderEditor />
       </PaidEditorGate>
-      {access.paidFeatures === false && <SavedProfiles />}
+      {access.functions === false && <SavedProfiles />}
     </WorkspacePageLayout>
   );
 }

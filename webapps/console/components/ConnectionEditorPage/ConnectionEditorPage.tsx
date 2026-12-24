@@ -861,14 +861,14 @@ function ConnectionEditor({
           contentLeftPadding={false}
         >
           <PaidFeatureNotice access={entitlements} feature="Functions" />
-          {entitlements.paidFeatures !== true ? (
+          {entitlements.functions !== true ? (
             connectionOptions.functions?.map((ref, index) => {
               if (!ref.functionId.startsWith("udf.")) return null;
               const fn = functions.find(f => "udf." + f.id === ref.functionId);
               return (
                 <div key={index} className="flex items-center justify-between p-2 border-b">
                   <span>{fn?.name ?? ref.functionId}</span>
-                  {canEdit && entitlements.paidFeatures === false && (
+                  {canEdit && entitlements.functions === false && (
                     <JitsuButton
                       type="text"
                       danger

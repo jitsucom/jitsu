@@ -74,14 +74,14 @@ export const ServicesCatalog: React.FC<{ onClick: (packageType, packageId: strin
   const [selected, setSelected] = React.useState<SourceType | null>(null);
   // The catalog may load before billing. Keep the latest click through a lookup or retry.
   React.useEffect(() => {
-    if (!selected || access.paidFeatures !== true) return;
+    if (!selected || access.syncs !== true) return;
     setSelected(null);
     onClick(
       selected.packageType,
       selected.packageId,
       selected.meta.connectorSubtype === "custom image" ? selected.meta.dockerImageTag : undefined
     );
-  }, [access.paidFeatures, onClick, selected]);
+  }, [access.syncs, onClick, selected]);
   const [filter, setFilter] = React.useState("");
   const appconfig = useAppConfig();
   const sourcesIcons: Record<string, string> = sourcesIconsLoader.data

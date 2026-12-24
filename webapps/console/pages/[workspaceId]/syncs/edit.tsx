@@ -32,7 +32,7 @@ const Loader = () => {
     );
   }
 
-  if (access.paidFeatures === false && !router.query.id && !router.query.serviceId) {
+  if (access.syncs === false && !router.query.id && !router.query.serviceId) {
     return <Redirect href={`/${workspace.slugOrId}/services?showCatalog=true`} />;
   }
 
@@ -41,9 +41,9 @@ const Loader = () => {
     return dest && (dest.usesBulker || dest.syncs || dest.id === "webhook");
   });
   //protection from faulty redirects to this page
-  if (access.paidFeatures && services.length === 0) {
+  if (access.syncs && services.length === 0) {
     return <Redirect href={`/${workspace.slugOrId}/services`} />;
-  } else if (access.paidFeatures && bulkerDsts.length === 0) {
+  } else if (access.syncs && bulkerDsts.length === 0) {
     return <Redirect href={`/${workspace.slugOrId}/destinations`} />;
   }
   return (

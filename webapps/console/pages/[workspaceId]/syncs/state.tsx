@@ -21,8 +21,8 @@ function StateEditor() {
   const workspace = useWorkspace();
   const role = useWorkspaceRole();
   const access = useEntitlements();
-  const paid = access.paidFeatures === true;
-  const canEdit = paid && role.editEntities;
+  const syncsEnabled = access.syncs === true;
+  const canEdit = syncsEnabled && role.editEntities;
 
   const existingLink = requireDefined(
     router.query.id ? links.find(link => link.id === router.query.id) : undefined,
@@ -103,7 +103,7 @@ function StateEditor() {
   }, [router.query.id, workspace.id]);
 
   useEffect(() => {
-    if (!paid || catalog) {
+    if (!syncsEnabled || catalog) {
       return;
     }
     let cancelled = false;
@@ -153,7 +153,7 @@ function StateEditor() {
     return () => {
       cancelled = true;
     };
-  }, [paid, workspace.id, existingLink.fromId, refreshCatalog, catalog]);
+  }, [syncsEnabled, workspace.id, existingLink.fromId, refreshCatalog, catalog]);
 
   return (
     <div className="max-w-5xl grow">
@@ -168,9 +168,9 @@ function StateEditor() {
         <div className={`w-full h-full flex flex-col border rounded`}>
           {stateError ? (
             <SimpleErrorCard title="Failed to load saved states" error={stateError} />
-          ) : !paid ? (
+          ) : !syncsEnabled ? (
             <>
-              {access.paidFeatures === null && <PaidFeatureNotice access={access} feature="Syncs" />}
+              {access.syncs === null && <PaidFeatureNotice access={access} feature="Syncs" />}
               {loadingState ? (
                 <LoadingAnimation />
               ) : Object.keys(state).length ? (

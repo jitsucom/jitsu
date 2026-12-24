@@ -108,13 +108,9 @@ export async function assertCustomDomainsAllowed(
  * billing provider, this uses EE availability independently of Firebase.
  * A lookup failure returns unknown instead of an upgrade-required verdict.
  */
-export async function resolveEntitlements(
-  user: SessionUser,
-  workspace: { id: string },
-  req?: NextApiRequest
-): Promise<{ customDomains: boolean | null; identityStitching: boolean | null; paidFeatures: boolean | null }> {
+export async function resolveEntitlements(user: SessionUser, workspace: { id: string }, req?: NextApiRequest) {
   if (!isEEAvailable()) {
-    return { customDomains: true, identityStitching: true, paidFeatures: true };
+    return { customDomains: true, identityStitching: true, functions: true, syncs: true, disabledBySettings: [] };
   }
   let billing: Awaited<ReturnType<typeof fetchPlan>> | undefined;
   try {
@@ -123,12 +119,16 @@ export async function resolveEntitlements(
     // null is "unknown", not "denied". The caller renders neither an upgrade
     // prompt nor an entitlement; the write gate still fails closed with 503, so
     // nothing is granted by this uncertainty.
-    return { customDomains: null, identityStitching: null, paidFeatures: null };
+    return { customDomains: null, identityStitching: null, functions: null, syncs: null, disabledBySettings: [] };
   }
   return {
     customDomains: canUseCustomDomains(billing),
     identityStitching: canUseIdentityStitching(billing),
-    paidFeatures: hasPaidAccess(billing),
+    functions: hasPaidAccess(billing, "Functions"),
+    syncs: hasPaidAccess(billing, "Syncs"),
+    disabledBySettings: (["Functions", "Syncs"] as const).filter(
+      feature => featureOverride(billing, feature) === false
+    ),
   };
 }
 
@@ -191,8 +191,12 @@ export async function assertIdentityStitchingAllowed(
 
 // parseBillingSettings resolves unrestricted workspaces to $admin and
 // future contracts to Free. Keep this aligned with billing's Sync quota.
-function hasPaidAccess(billing: { planId: string }) {
-  return !!billing.planId && billing.planId !== "free";
+function featureOverride(billing: ReturnType<typeof parseBillingSettings>, feature: "Functions" | "Syncs") {
+  return feature === "Functions" ? billing.functionsEnabled : billing.syncsEnabled;
+}
+
+function hasPaidAccess(billing: ReturnType<typeof parseBillingSettings>, feature: "Functions" | "Syncs") {
+  return featureOverride(billing, feature) ?? (!!billing.planId && billing.planId !== "free");
 }
 
 export async function assertPaidAccess(
@@ -202,8 +206,13 @@ export async function assertPaidAccess(
   req?: NextApiRequest
 ) {
   if (!isEEAvailable()) return;
-  if (!hasPaidAccess(await fetchPlan(workspaceId, user, req))) {
-    throw new ApiError(`${feature} require a paid plan. Upgrade your workspace to continue.`, { status: 403 });
+  const billing = await fetchPlan(workspaceId, user, req);
+  if (!hasPaidAccess(billing, feature)) {
+    const message =
+      featureOverride(billing, feature) !== false
+        ? `${feature} require a paid plan. Upgrade your workspace to continue.`
+        : `${feature} are disabled for this workspace.`;
+    throw new ApiError(message, { status: 403 });
   }
 }
 

@@ -5,7 +5,13 @@ import { afterEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ServicesCatalog } from "../../components/ServicesCatalog/ServicesCatalog";
 
-const access = vi.hoisted(() => ({ paidFeatures: false as boolean | null, loading: false, retry: vi.fn() }));
+const access = vi.hoisted(() => ({
+  functions: false,
+  syncs: false as boolean | null,
+  disabledBySettings: [] as ("Functions" | "Syncs")[],
+  loading: false,
+  retry: vi.fn(),
+}));
 vi.mock("../../lib/entitlements", () => ({ useEntitlements: () => access }));
 vi.mock("../../lib/context", () => ({
   useWorkspace: () => ({ slugOrId: "workspace", featuresEnabled: [] }),
@@ -29,10 +35,12 @@ vi.mock("../../components/GlobalLoader/GlobalLoader", () => ({ LoadingAnimation:
 afterEach(() => {
   cleanup();
   access.loading = false;
+  access.functions = false;
+  access.disabledBySettings = [];
 });
 
 it("keeps the Free catalog searchable and shows the upgrade notice only on selection", () => {
-  access.paidFeatures = false;
+  access.syncs = false;
   const setup = vi.fn();
   render(React.createElement(ServicesCatalog, { onClick: setup }));
   expect(screen.getByText("Shopify")).toBeTruthy();
@@ -45,8 +53,21 @@ it("keeps the Free catalog searchable and shows the upgrade notice only on selec
   expect(setup).not.toHaveBeenCalled();
 });
 
-it("continues setup for paid workspaces", () => {
-  access.paidFeatures = true;
+it("shows a workspace denial instead of an upgrade when Syncs are explicitly disabled", () => {
+  access.disabledBySettings = ["Syncs"];
+  access.syncs = false;
+  access.functions = true;
+  const setup = vi.fn();
+  render(React.createElement(ServicesCatalog, { onClick: setup }));
+  expect(screen.queryByText(/Syncs are disabled/)).toBeNull();
+  fireEvent.click(screen.getByText("GitHub"));
+  expect(screen.getByText(/Syncs are disabled/)).toBeTruthy();
+  expect(screen.queryByText("View plans")).toBeNull();
+  expect(setup).not.toHaveBeenCalled();
+});
+
+it("continues setup for a Free workspace with only Syncs enabled", () => {
+  access.syncs = true;
   const setup = vi.fn();
   render(React.createElement(ServicesCatalog, { onClick: setup }));
   fireEvent.click(screen.getByText("GitHub"));
@@ -55,7 +76,7 @@ it("continues setup for paid workspaces", () => {
 });
 
 it("offers a retry instead of an upgrade if the plan cannot be verified", () => {
-  access.paidFeatures = null;
+  access.syncs = null;
   const setup = vi.fn();
   render(React.createElement(ServicesCatalog, { onClick: setup }));
   fireEvent.click(screen.getByText("GitHub"));
@@ -66,7 +87,7 @@ it("offers a retry instead of an upgrade if the plan cannot be verified", () => 
 });
 
 it("opens the last selected connector exactly once when a pending lookup confirms paid access", () => {
-  access.paidFeatures = null;
+  access.syncs = null;
   access.loading = true;
   const setup = vi.fn();
   const catalog = () => React.createElement(ServicesCatalog, { onClick: setup });
@@ -75,7 +96,7 @@ it("opens the last selected connector exactly once when a pending lookup confirm
   fireEvent.click(screen.getByText("Shopify"));
   expect(screen.getByRole("status")).toBeTruthy();
   expect(setup).not.toHaveBeenCalled();
-  access.paidFeatures = true;
+  access.syncs = true;
   access.loading = false;
   rerender(catalog());
   rerender(catalog());
@@ -84,14 +105,15 @@ it("opens the last selected connector exactly once when a pending lookup confirm
 });
 
 it("keeps an open draft hidden during billing failure and restores it after retry", () => {
-  const editor = (paidFeatures: boolean | null) =>
+  const editor = (functions: boolean | null) =>
     React.createElement(
       PaidEditorGate,
       {
         access: {
           ...access,
-          paidFeatures,
-          failed: paidFeatures === null,
+          functions,
+          syncs: false,
+          failed: functions === null,
           customDomains: null,
           identityStitching: null,
         },

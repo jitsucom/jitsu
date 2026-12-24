@@ -680,7 +680,10 @@ function SyncEditor({
   ].filter(Boolean) as EditorItem[];
   if (appConfig.syncs.scheduler.enabled) {
     const disableScheduling =
-      billing.enabled && !billing.loading && typeof billing.settings.maximumSyncFrequency === "undefined";
+      billing.enabled &&
+      !billing.loading &&
+      billing.settings.syncsEnabled !== true &&
+      typeof billing.settings.maximumSyncFrequency === "undefined";
     configItems.push({
       name: "Schedule",
       documentation: "Select schedule to run sync",

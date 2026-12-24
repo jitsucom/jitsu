@@ -8,10 +8,10 @@ import { DebugService } from "../../lib/server/debug-service";
 import { SyncService } from "../../lib/server/sync-service";
 import { checkQuota } from "../../lib/server/sync";
 
-const plan = (planId: string) =>
+const plan = (planId: string, flags: { functionsEnabled?: boolean; syncsEnabled?: boolean } = {}) =>
   server.use(
     http.get("http://ee.test.local/api/billing/settings", () =>
-      HttpResponse.json({ ok: true, subscriptionStatus: { planId } })
+      HttpResponse.json({ ok: true, subscriptionStatus: { planId, ...flags } })
     )
   );
 
@@ -201,4 +201,36 @@ it("uses the verified Firebase session for browser requests without a service to
   await expect(debug.runProfileBuilder(browser, id, { profileBuilderId: "p", events: [] }, req)).rejects.toMatchObject(
     denied
   );
+});
+
+it("allows one Free feature at a time and checks paid denials on existing objects", async () => {
+  const {
+    user,
+    workspace: { id },
+  } = await seedWorkspace();
+  const config = new ConfigObjectsService(deps());
+  const fn = { name: "Map", code: "export default event => event" };
+  const service = { name: "GitHub", package: "airbyte/source-github", version: "1", credentials: {} };
+  const generate = { generateId: true };
+
+  plan("free", { functionsEnabled: true });
+  const saved = await config.create(user, id, "function", fn, generate);
+  await expect(config.create(user, id, "service", service, generate)).rejects.toMatchObject(denied);
+
+  plan("free", { syncsEnabled: true });
+  const source = await config.create(user, id, "service", service, generate);
+  await expect(config.update(user, id, "function", saved.id, fn)).rejects.toMatchObject(denied);
+
+  plan("starter", { syncsEnabled: false });
+  await expect(config.update(user, id, "service", source.id, service)).rejects.toMatchObject({
+    status: 403,
+    message: "Syncs are disabled for this workspace.",
+  });
+  await config.update(user, id, "function", saved.id, { name: "Updated" });
+
+  plan("$custom", { functionsEnabled: false });
+  await expect(
+    new DebugService(deps()).runFunction(user, id, { functionId: saved.id, event: {} })
+  ).rejects.toMatchObject({ status: 403, message: "Functions are disabled for this workspace." });
+  await config.update(user, id, "service", source.id, { name: "Updated" });
 });

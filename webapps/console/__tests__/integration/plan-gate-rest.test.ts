@@ -270,14 +270,39 @@ describe("workspace entitlements endpoint", () => {
     onPlan("free");
     const free = await getEntitlements(bearer, workspace.id);
     expect(free.statusCode).toBe(200);
-    expect(free.body).toEqual({ paidFeatures: false, customDomains: false, identityStitching: false });
+    expect(free.body).toEqual({
+      functions: false,
+      syncs: false,
+      disabledBySettings: [],
+      customDomains: false,
+      identityStitching: false,
+    });
     onPlan("free", { customDomainsEnabled: true, identityStitchingEnabled: true });
     expect((await getEntitlements(bearer, workspace.id)).body).toEqual({
       customDomains: true,
       identityStitching: true,
-      paidFeatures: false,
+      functions: false,
+      syncs: false,
+      disabledBySettings: [],
     });
   });
+  it("returns separate Function and Sync decisions to the browser", async () => {
+    const { user, workspace } = await seedWorkspace();
+    const bearer = await apiKeyFor(user.internalId);
+    onPlan("free", { functionsEnabled: true });
+    expect((await getEntitlements(bearer, workspace.id)).body).toMatchObject({
+      functions: true,
+      syncs: false,
+      disabledBySettings: [],
+    });
+    onPlan("starter", { functionsEnabled: false });
+    expect((await getEntitlements(bearer, workspace.id)).body).toMatchObject({
+      functions: false,
+      syncs: true,
+      disabledBySettings: ["Functions"],
+    });
+  });
+
   it("rejects anonymous and non-member requests before fetching billing", async () => {
     const { user, workspace } = await seedWorkspace({ member: false });
     const calls = vi.fn();
@@ -297,7 +322,13 @@ describe("workspace entitlements endpoint", () => {
     server.use(http.get("http://ee.test.local/api/billing/settings", () => new HttpResponse(null, { status: 503 })));
     const res = await getEntitlements(await apiKeyFor(user.internalId), workspace.id);
     expect(res.statusCode).toBe(200);
-    expect(res.body).toEqual({ paidFeatures: null, customDomains: null, identityStitching: null });
+    expect(res.body).toEqual({
+      functions: null,
+      syncs: null,
+      disabledBySettings: [],
+      customDomains: null,
+      identityStitching: null,
+    });
   });
   it("locks a Free workspace carrying `misc` like any other Free workspace", async () => {
     const { user, workspace } = await seedWorkspace();
@@ -309,7 +340,13 @@ describe("workspace entitlements endpoint", () => {
     );
     const res = await getEntitlements(await apiKeyFor(user.internalId), workspace.id);
     expect(res.statusCode).toBe(200);
-    expect(res.body).toEqual({ paidFeatures: false, customDomains: false, identityStitching: false });
+    expect(res.body).toEqual({
+      functions: false,
+      syncs: false,
+      disabledBySettings: [],
+      customDomains: false,
+      identityStitching: false,
+    });
   });
 });
 

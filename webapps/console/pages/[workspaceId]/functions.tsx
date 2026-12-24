@@ -60,7 +60,7 @@ const FunctionsList: React.FC<{}> = () => {
   const workspace = useWorkspace();
   const access = useEntitlements();
   const functions = useConfigObjectList("function");
-  if (router.query.id && access.paidFeatures === false) {
+  if (router.query.id && access.functions === false) {
     const existing = functions.find(f => f.id === router.query.id && f.kind !== "profile");
     return (
       <div className="space-y-4 overflow-auto p-4">

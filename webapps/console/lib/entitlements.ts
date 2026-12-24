@@ -10,7 +10,9 @@ export type WorkspaceEntitlementsResult = {
   retry: () => void;
   customDomains: Entitlement;
   identityStitching: Entitlement;
-  paidFeatures: Entitlement;
+  functions: Entitlement;
+  syncs: Entitlement;
+  disabledBySettings: ("Functions" | "Syncs")[];
 };
 
 /**
@@ -33,7 +35,9 @@ export function useEntitlements(): WorkspaceEntitlementsResult {
       retry,
       customDomains: null,
       identityStitching: null,
-      paidFeatures: null,
+      functions: null,
+      syncs: null,
+      disabledBySettings: [],
     };
   }
   return {
@@ -41,7 +45,9 @@ export function useEntitlements(): WorkspaceEntitlementsResult {
     failed: false,
     retry,
     customDomains: data.customDomains ?? null,
-    paidFeatures: data.paidFeatures ?? null,
+    functions: data.functions ?? null,
+    syncs: data.syncs ?? null,
+    disabledBySettings: data.disabledBySettings ?? [],
     identityStitching: data.identityStitching ?? null,
   };
 }
