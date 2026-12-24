@@ -214,6 +214,7 @@ export async function assertPaidAccess(
         : `${feature} are disabled for this workspace.`;
     throw new ApiError(message, { status: 403 });
   }
+  return billing;
 }
 
 export async function assertConfigWriteAllowed(

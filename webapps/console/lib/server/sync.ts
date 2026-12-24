@@ -1,6 +1,6 @@
 import { db } from "./db";
 import { ConfigurationObject, ConfigurationObjectLink } from "@prisma/client";
-import { CronExpressionParser } from "cron-parser";
+import { CronExpressionParser, type CronFieldCollection } from "cron-parser";
 import { LogFactory, randomId, requireDefined, rpc } from "juava";
 import { getServerLog } from "./log";
 import { getAppEndpoint } from "../domains";
@@ -391,19 +391,13 @@ export async function scheduleSync({
  *
  * Empty/missing schedule means "manual-only sync" — not an error.
  */
-export function validateSyncSchedule(data: { schedule?: string; timezone?: string } | undefined | null): void {
+export function validateSyncSchedule(
+  data: { schedule?: string; timezone?: string } | undefined | null,
+  minimumMinutes = 0
+): void {
   if (!data) return;
   const schedule = data.schedule?.trim();
   if (!schedule) return; // manual-only sync, no schedule to validate
-
-  // Reject the legacy "Disabled" sentinel that older UI code may still emit
-  // as the value "" — already handled above. Also reject obvious junk early
-  // before letting cron-parser produce a less-clear error.
-  if (schedule.startsWith("@")) {
-    // cron-parser supports @yearly/@monthly/@weekly/@daily/@hourly etc.;
-    // pass through to the parser. k8s CronJob spec ALSO accepts these per
-    // batch/v1 cron schedule format.
-  }
 
   const tz = data.timezone?.trim() || "Etc/UTC";
   // Validate IANA tz name first so the error message is targeted; cron-parser
@@ -414,9 +408,57 @@ export function validateSyncSchedule(data: { schedule?: string; timezone?: strin
     throw new Error(`Invalid timezone "${tz}". Use an IANA tz name like "America/New_York" or "Etc/UTC".`);
   }
 
+  let fields: CronFieldCollection;
   try {
-    CronExpressionParser.parse(schedule, { tz });
+    fields = CronExpressionParser.parse(schedule, { tz }).fields;
   } catch (e: any) {
     throw new Error(`Invalid cron schedule "${schedule}": ${e?.message || e}`);
   }
+  if (minimumMinutes <= 0) return;
+  if (!schedule.startsWith("@") && schedule.split(/\s+/).length !== 5) {
+    throw new Error("Use a five-field cron schedule.");
+  }
+  if (runsTooOften(fields, minimumMinutes)) {
+    throw new Error(`Syncs must be scheduled at least ${minimumMinutes} minutes apart for this workspace.`);
+  }
+}
+
+// Measure nominal wall-clock minutes like the UI presets (a daily job is
+// daily even across DST). The same set of times occurs on every matching
+// date. Checking just the next two runs would miss uneven lists and steps.
+function runsTooOften(fields: CronFieldCollection, minimum: number): boolean {
+  let first = -1;
+  let last = -1;
+  for (const hour of fields.hour.values) {
+    for (const minute of fields.minute.values) {
+      const slot = hour * 60 + minute;
+      if (last >= 0 && slot - last < minimum) return true;
+      if (first < 0) first = slot;
+      last = slot;
+    }
+  }
+  if (1440 + first - last >= minimum) return false;
+
+  // Only a possible cross-midnight violation needs calendar checks. The
+  // Gregorian calendar repeats after 400 years. Include the wrap to the
+  // next cycle so sparse monthly and weekly schedules are checked exactly.
+  const { dayOfMonth, dayOfWeek, month } = fields;
+  const restrictedDays = !dayOfMonth.isWildcard && !dayOfWeek.isWildcard;
+  const months = new Set<number>(month.values);
+  const dates = new Set(dayOfMonth.values.map(Number));
+  const weekdays = new Set(dayOfWeek.values.map(Number));
+  const date = new Date(Date.UTC(2000, 0, 1));
+  const cycle = 146097;
+  let firstDay = -1;
+  let previous = -1;
+  for (let day = 0; day < cycle; day++, date.setUTCDate(date.getUTCDate() + 1)) {
+    if (!months.has(date.getUTCMonth() + 1)) continue;
+    const dom = dates.has(date.getUTCDate());
+    const dow = weekdays.has(date.getUTCDay());
+    if (!(restrictedDays ? dom || dow : dom && dow)) continue;
+    if (previous >= 0 && (day - previous) * 1440 + first - last < minimum) return true;
+    if (firstDay < 0) firstDay = day;
+    previous = day;
+  }
+  return firstDay >= 0 && (cycle + firstDay - previous) * 1440 + first - last < minimum;
 }

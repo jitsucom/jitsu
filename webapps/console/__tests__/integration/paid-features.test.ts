@@ -8,7 +8,10 @@ import { DebugService } from "../../lib/server/debug-service";
 import { SyncService } from "../../lib/server/sync-service";
 import { checkQuota } from "../../lib/server/sync";
 
-const plan = (planId: string, flags: { functionsEnabled?: boolean; syncsEnabled?: boolean } = {}) =>
+const plan = (
+  planId: string,
+  flags: { functionsEnabled?: boolean; syncsEnabled?: boolean; maximumSyncFrequency?: number } = {}
+) =>
   server.use(
     http.get("http://ee.test.local/api/billing/settings", () =>
       HttpResponse.json({ ok: true, subscriptionStatus: { planId, ...flags } })
@@ -233,4 +236,73 @@ it("allows one Free feature at a time and checks paid denials on existing object
     new DebugService(deps()).runFunction(user, id, { functionId: saved.id, event: {} })
   ).rejects.toMatchObject({ status: 403, message: "Functions are disabled for this workspace." });
   await config.update(user, id, "service", source.id, { name: "Updated" });
+});
+
+it("enforces an explicit Sync grant's minimum interval on create, upsert and patch", async () => {
+  const {
+    user,
+    workspace: { id: workspaceId },
+  } = await seedWorkspace();
+  plan("free", { syncsEnabled: true, maximumSyncFrequency: 60 });
+  const { prisma } = deps();
+  const object = (type: string) =>
+    prisma.configurationObject.create({ data: { workspaceId, type, config: { name: type } } });
+  const source = await object("service");
+  const dest = await object("destination");
+  const config = new ConfigObjectsService(deps());
+  const link = { type: "sync", fromId: source.id, toId: dest.id };
+  const data = (schedule: string) => ({ streams: {}, schedule });
+  const tooFast = { status: 400, message: expect.stringContaining("60 minutes") };
+  await expect(config.upsertLink(user, workspaceId, { ...link, data: data("* * * * *") })).rejects.toMatchObject(
+    tooFast
+  );
+  const { id } = await config.upsertLink(user, workspaceId, { ...link, data: data("@hourly") });
+  await expect(config.upsertLink(user, workspaceId, { ...link, id, data: data("0,40 * * * *") })).rejects.toMatchObject(
+    tooFast
+  );
+  await expect(config.updateLink(user, workspaceId, id, { data: data("*/15 * * * *") })).rejects.toMatchObject(tooFast);
+  expect((await prisma.configurationObjectLink.findUniqueOrThrow({ where: { id } })).data).toEqual(data("@hourly"));
+  plan("starter", { maximumSyncFrequency: 180 });
+  await expect(config.updateLink(user, workspaceId, id, { data: data("0 1,23 * * *") })).rejects.toMatchObject({
+    status: 400,
+  });
+  await config.updateLink(user, workspaceId, id, { data: data("0 1,23 * * 1") });
+  await config.updateLink(user, workspaceId, id, { data: data("") });
+});
+
+it.each(["upsert", "patch"])("rejects a stale %s after another editor detaches a Function", async method => {
+  const {
+    user,
+    workspace: { id: workspaceId },
+  } = await seedWorkspace();
+  const { prisma } = deps();
+  const stream = await prisma.configurationObject.create({
+    data: { workspaceId, type: "stream", config: { name: "site" } },
+  });
+  const dest = await prisma.configurationObject.create({
+    data: { workspaceId, type: "destination", config: { name: "hook", destinationType: "webhook" } },
+  });
+  const data = { functions: [{ functionId: "udf.abc" }] };
+  const link = { type: "push", workspaceId, fromId: stream.id, toId: dest.id, data };
+  const { id } = await prisma.configurationObjectLink.create({ data: link });
+  // Interleave a detach after the initial read but before the guarded UPDATE.
+  const racingClient = prisma.$extends({
+    query: {
+      configurationObjectLink: {
+        async findFirst({ args, query }) {
+          const snapshot = await query(args);
+          await prisma.configurationObjectLink.update({ where: { id }, data: { data: { functions: [] } } });
+          return snapshot;
+        },
+      },
+    },
+  });
+  const config = new ConfigObjectsService({ ...deps(), prisma: racingClient as typeof prisma });
+  const edit = { data: { ...data, disabled: true } };
+  await expect(
+    method === "upsert"
+      ? config.upsertLink(user, workspaceId, { ...link, id, ...edit })
+      : config.updateLink(user, workspaceId, id, edit)
+  ).rejects.toMatchObject({ status: 409 });
+  expect((await prisma.configurationObjectLink.findUniqueOrThrow({ where: { id } })).data).toEqual({ functions: [] });
 });
