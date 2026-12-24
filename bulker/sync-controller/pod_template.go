@@ -333,6 +333,10 @@ func (c *Config) syncCredential(name, key, value string) v1.EnvVar {
 		// Kubelet expands literals against previous env entries, including user options.
 		return v1.EnvVar{Name: name, Value: k8sEscape(value)}
 	}
+	return c.syncSecretRef(name, key)
+}
+
+func (c *Config) syncSecretRef(name, key string) v1.EnvVar {
 	return v1.EnvVar{Name: name, ValueFrom: &v1.EnvVarSource{
 		SecretKeyRef: &v1.SecretKeySelector{
 			LocalObjectReference: v1.LocalObjectReference{Name: c.SyncRuntimeSecret},
@@ -621,7 +625,20 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		}
 	}
 	if c.ClickhouseURL != "" || c.ClickhouseHost != "" {
-		password := c.syncCredential("CLICKHOUSE_PASSWORD", "SYNCCTL_CLICKHOUSE_PASSWORD", c.ClickhousePassword)
+		username := v1.EnvVar{Name: "CLICKHOUSE_USERNAME", Value: c.ClickhouseUsername}
+		password := v1.EnvVar{Name: "CLICKHOUSE_PASSWORD", Value: k8sEscape(c.ClickhousePassword)}
+		if c.SyncRuntimeSecret != "" {
+			// Always reference both keys so a passwordless account can rotate to a
+			// named user without waiting for another template reconciliation.
+			username = c.syncSecretRef("CLICKHOUSE_USERNAME", "SYNCCTL_CLICKHOUSE_USERNAME")
+			password = c.syncSecretRef("CLICKHOUSE_PASSWORD", "SYNCCTL_CLICKHOUSE_PASSWORD")
+			if c.ClickhouseUsername == "" || c.ClickhouseURL != "" {
+				username = optionalKeyRef(username)
+			}
+			if c.ClickhousePassword == "" {
+				password = optionalKeyRef(password)
+			}
+		}
 		if c.ClickhouseURL != "" {
 			// A password in the URL takes precedence over the separate key.
 			if parsed, err := utils.ParseClickhouseURL(c.ClickhouseURL); err == nil && parsed.Password != "" {
@@ -634,7 +651,7 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		}
 		sidecarEnv = append(sidecarEnv,
 			v1.EnvVar{Name: "CLICKHOUSE_DATABASE", Value: c.ClickhouseDatabase},
-			v1.EnvVar{Name: "CLICKHOUSE_USERNAME", Value: c.ClickhouseUsername},
+			username,
 			password,
 			v1.EnvVar{Name: "CLICKHOUSE_SSL", Value: fmt.Sprintf("%t", c.ClickhouseSSL)},
 		)
