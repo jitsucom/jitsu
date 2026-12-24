@@ -66,6 +66,10 @@ async function schemaOf(host: string, env: { NODE_ENV: string; FETCH_FORBID_LOCA
       },
     },
   });
+  // The guard also reads two allowlists from the environment of the machine that runs the test: a host in either one is
+  // let through and the route would query it, so both start empty here, whatever the shell sets.
+  vi.stubEnv("FETCH_LOCAL_WHITELIST", "");
+  vi.stubEnv("WAREHOUSE_LOCAL_WHITELIST", "");
   for (const [name, value] of Object.entries(env)) {
     vi.stubEnv(name, value);
   }
