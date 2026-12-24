@@ -275,6 +275,10 @@ it("enforces an explicit Sync grant's minimum interval on create, upsert and pat
     invalidStep
   );
   await expect(config.updateLink(user, workspaceId, id, { data: malformed })).rejects.toMatchObject(invalidStep);
+  await config.updateLink(user, workspaceId, id, { data: data("0 */9223372036854775807 * * *") });
+  await expect(
+    config.updateLink(user, workspaceId, id, { data: data("0 */9223372036854775808 * * *") })
+  ).rejects.toMatchObject(invalidStep);
   await config.updateLink(user, workspaceId, id, { data: data("0 0,*/12 * * *") });
   await config.updateLink(user, workspaceId, id, { data: data("0,0 0,*/12 * * *") });
   await expect(config.updateLink(user, workspaceId, id, { data: data("0,*/30 0,*/12 * * *") })).rejects.toMatchObject({

@@ -415,9 +415,11 @@ export function validateSyncSchedule(
     for (const item of schedule.split(/[\s,]+/)) {
       const slash = item.indexOf("/");
       if (slash < 0) continue;
-      const step = item.slice(slash + 1);
-      if (!/^\d+$/.test(step) || !Number.isSafeInteger(Number(step)) || Number(step) < 1) {
-        throw new Error("Cron steps must be positive integers.");
+      // Match the 64-bit Kubernetes parser without rounding through a JS number.
+      const step = item.slice(slash + 1).replace(/^0+/, "");
+      const maxStep = "9223372036854775807";
+      if (!/^\d+$/.test(step) || step.length > maxStep.length || (step.length === maxStep.length && step > maxStep)) {
+        throw new Error("Cron steps must be positive integers up to " + maxStep + ".");
       }
     }
     // Kubernetes treats */1 and ?/1 as wildcards when it combines the
