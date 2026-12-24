@@ -25,7 +25,10 @@ vi.mock("../../lib/useApi", () => ({
 }));
 vi.mock("../../components/GlobalError/GlobalError", () => ({ ErrorCard: () => null }));
 vi.mock("../../components/GlobalLoader/GlobalLoader", () => ({ LoadingAnimation: () => null }));
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  access.loading = false;
+});
 
 it("keeps the Free catalog searchable and shows the upgrade notice only on selection", () => {
   access.paidFeatures = false;
@@ -59,4 +62,22 @@ it("offers a retry instead of an upgrade if the plan cannot be verified", () => 
   expect(access.retry).toHaveBeenCalledOnce();
   expect(screen.queryByText(/paid plan/)).toBeNull();
   expect(setup).not.toHaveBeenCalled();
+});
+
+it("opens the last selected connector exactly once when a pending lookup confirms paid access", () => {
+  access.paidFeatures = null;
+  access.loading = true;
+  const setup = vi.fn();
+  const catalog = () => React.createElement(ServicesCatalog, { onClick: setup });
+  const { rerender } = render(catalog());
+  fireEvent.click(screen.getByText("GitHub"));
+  fireEvent.click(screen.getByText("Shopify"));
+  expect(screen.getByRole("status")).toBeTruthy();
+  expect(setup).not.toHaveBeenCalled();
+  access.paidFeatures = true;
+  access.loading = false;
+  rerender(catalog());
+  rerender(catalog());
+  expect(setup).toHaveBeenCalledOnce();
+  expect(setup).toHaveBeenCalledWith("airbyte", "airbyte/source-shopify", undefined);
 });

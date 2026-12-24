@@ -71,7 +71,17 @@ export const ServicesCatalog: React.FC<{ onClick: (packageType, packageId: strin
   const sourcesIconsLoader = useApi<{ sources: SourceType[] }>(`/api/sources?mode=icons-only`);
   const workspace = useWorkspace();
   const access = useEntitlements();
-  const [selected, setSelected] = React.useState(false);
+  const [selected, setSelected] = React.useState<SourceType | null>(null);
+  // The catalog may load before billing. Keep the latest click through a lookup or retry.
+  React.useEffect(() => {
+    if (!selected || access.paidFeatures !== true) return;
+    setSelected(null);
+    onClick(
+      selected.packageType,
+      selected.packageId,
+      selected.meta.connectorSubtype === "custom image" ? selected.meta.dockerImageTag : undefined
+    );
+  }, [access.paidFeatures, onClick, selected]);
   const [filter, setFilter] = React.useState("");
   const appconfig = useAppConfig();
   const sourcesIcons: Record<string, string> = sourcesIconsLoader.data
@@ -144,17 +154,7 @@ export const ServicesCatalog: React.FC<{ onClick: (packageType, packageId: strin
                       <div
                         key={source.id}
                         className={`flex items-center cursor-pointer relative w-72 border border-textDisabled ${"hover:scale-105 hover:border-primary"} transition ease-in-out rounded-lg px-4 py-4 space-x-4 m-4`}
-                        onClick={() => {
-                          if (access.paidFeatures !== true) {
-                            setSelected(true);
-                            return;
-                          }
-                          onClick(
-                            source.packageType,
-                            source.packageId,
-                            source.meta?.connectorSubtype === "custom image" ? source.meta?.dockerImageTag : undefined
-                          );
-                        }}
+                        onClick={() => setSelected(source)}
                       >
                         <div className={`${styles.icon} flex`}>{getServiceIcon(source, sourcesIcons)}</div>
                         <div>
