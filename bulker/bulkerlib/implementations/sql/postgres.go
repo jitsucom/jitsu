@@ -3,8 +3,10 @@ package sql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path"
@@ -13,7 +15,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/cloudsqlconn"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	bulker "github.com/jitsucom/bulker/bulkerlib"
@@ -106,12 +107,18 @@ func NewPostgres(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
+	if err := checkPgParameters(config.Parameters); err != nil {
+		return nil, err
+	}
+	// a typed config shares this map with the caller, who may use it again: don't add our settings to theirs
+	config.Parameters = maps.Clone(config.Parameters)
 	//create tmp dir for ssl certs if any
 	tmpDir, err := os.MkdirTemp("", "postgres_"+bulkerConfig.Id)
 	if err != nil && (config.SSLMode == "verify-ca" || config.SSLMode == "verify-full") {
 		return nil, fmt.Errorf("failed to create tmp dir for postgres ssl certs: %v", err)
 	}
 	if err = ProcessSSL(tmpDir, config); err != nil {
+		_ = os.RemoveAll(tmpDir)
 		return nil, err
 	}
 	if config.Parameters == nil {
@@ -173,9 +180,9 @@ func NewPostgres(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 			if err != nil {
 				return nil, fmt.Errorf("invalid connection config: %v", err)
 			}
-			pgxConfig, err := pgx.ParseConfig(connectionString)
+			pgxConfig, err := parsePgConfig(connectionString)
 			if err != nil {
-				return nil, fmt.Errorf("failed to parse dsn: %v", err)
+				return nil, err
 			}
 			pgxConfig.DialFunc = func(ctx context.Context, network, instance string) (net.Conn, error) {
 				return dialer.Dial(ctx, cfg.InstanceConnectionName, cloudsqlconn.WithPSC())
@@ -204,10 +211,7 @@ func NewPostgres(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 			//log only what identifies the destination: the password is a customer secret, and
 			//the connection parameters are free-form enough to carry one too (sslpassword, options, ...)
 			logging.Infof("[%s] connecting: %s:%d db=%s schema=%s", bulkerConfig.Id, config.Host, config.Port, config.Db, config.Schema)
-			dataSource, err := sql.Open("pgx", connectionString)
-			if err != nil {
-				return nil, err
-			}
+			dataSource := sql.OpenDB(pgConnector{connectionString})
 			if err := dataSource.PingContext(ctx); err != nil {
 				_ = dataSource.Close()
 				return nil, err
@@ -659,21 +663,21 @@ type SSLConfig struct {
 
 // ValidateSSL returns err if the ssl configuration is invalid
 func (sc *SSLConfig) ValidateSSL() error {
+	return sc.validateSSL(false)
+}
+
+func (sc *SSLConfig) validateSSL(systemCA bool) error {
 	if sc == nil {
 		return fmt.Errorf("ssl config is required")
 	}
 
 	if sc.SSLMode == SSLModeVerifyCA || sc.SSLMode == SSLModeVerifyFull {
-		if sc.SSLServerCA == "" {
+		if sc.SSLServerCA == "" && !systemCA {
 			return fmt.Errorf("'sslServerCA' is required parameter for sslMode '%s'", sc.SSLMode)
 		}
 
-		if sc.SSLClientCert == "" {
-			return fmt.Errorf("'sslClientCert' is required parameter for sslMode '%s'", sc.SSLMode)
-		}
-
-		if sc.SSLClientKey == "" {
-			return fmt.Errorf("'sslClientKey' is required parameter for sslMode '%s'", sc.SSLMode)
+		if (sc.SSLClientCert == "") != (sc.SSLClientKey == "") {
+			return fmt.Errorf("'sslClientCert' and 'sslClientKey' must be provided together")
 		}
 	}
 
@@ -682,9 +686,13 @@ func (sc *SSLConfig) ValidateSSL() error {
 
 // ProcessSSL serializes SSL payload (ca, client cert, key) into files
 // enriches input DataSourceConfig parameters with SSL config
-// ssl configuration might be file path as well as string content
+// ssl configuration must be PEM content
 func ProcessSSL(dir string, dsc *PostgresConfig) error {
-	dsc.ValidateSSL()
+	// the system CA pool is a CA too, and the driver checks the host name with it
+	systemCA := dsc.SSLMode == SSLModeVerifyFull && dsc.SSLServerCA == "" && dsc.Parameters["sslrootcert"] == "system"
+	if err := dsc.validateSSL(systemCA); err != nil {
+		return err
+	}
 
 	if dsc.SSLMode == SSLModeNotProvided {
 		//default driver ssl mode
@@ -696,14 +704,23 @@ func ProcessSSL(dir string, dsc *PostgresConfig) error {
 	switch dsc.SSLMode {
 	case SSLModeRequire, SSLModeDisable:
 		//other parameters aren't required for 'disable' and 'require' mode
+		if dsc.SSLMode == SSLModeRequire && dsc.SSLServerCA != "" {
+			// not applied and not refused: Console hides the field in this mode and can keep an old certificate in it
+			logging.Warnf("sslServerCA is not used with sslMode 'require': set it to verify-ca or verify-full to check the certificate of the server")
+		}
 		return nil
 	case SSLModeVerifyCA, SSLModeVerifyFull:
-		serverCAPath, err := getSSLFilePath("server_ca", dir, dsc.SSLServerCA)
-		if err != nil {
-			return fmt.Errorf("error saving server_ca: %v", err)
+		if !systemCA {
+			serverCAPath, err := getSSLFilePath("server_ca", dir, dsc.SSLServerCA)
+			if err != nil {
+				return fmt.Errorf("error saving server_ca: %v", err)
+			}
+			dsc.Parameters["sslrootcert"] = serverCAPath
 		}
-		dsc.Parameters["sslrootcert"] = serverCAPath
 
+		if dsc.SSLClientCert == "" {
+			return nil
+		}
 		clientCertPath, err := getSSLFilePath("client_cert", dir, dsc.SSLClientCert)
 		if err != nil {
 			return fmt.Errorf("error saving client_cert: %v", err)
@@ -721,11 +738,11 @@ func ProcessSSL(dir string, dsc *PostgresConfig) error {
 	return nil
 }
 
-// getSSLFilePath checks if input payload is filepath - returns it
-// otherwise write payload as a file and returns abs file path
+// getSSLFilePath writes PEM content to a file and returns its path. Paths are not accepted:
+// they would select files of this host.
 func getSSLFilePath(name, dir, payload string) (string, error) {
-	if path.IsAbs(payload) {
-		return payload, nil
+	if !strings.Contains(payload, "-----BEGIN ") {
+		return "", errors.New("PEM content is expected")
 	}
 
 	filepath := path.Join(dir, name)

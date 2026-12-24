@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // Test value for this file only: the route reads the key when the module is loaded
 const SYNCCTL_KEY = vi.hoisted(() => {
   const key = "test-syncctl-key-0123456789";
-  vi.stubEnv("SYNCCTL_AUTH_KEY", key);
+  vi.stubEnv("SYNCCTL_AUTH_KEYS", `next-key,${key}`);
   return key;
 });
 

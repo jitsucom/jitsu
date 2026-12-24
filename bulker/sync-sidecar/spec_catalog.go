@@ -41,7 +41,7 @@ func (s *SpecCatalogSideCar) Run() {
 	s.log("Sidecar. command: %s, taskId: %s, package: %s:%s startedAt: %s", s.command, s.taskId, s.packageName, s.packageVersion, s.startedAt.Format(time.RFC3339))
 	var stdOutErrWaitGroup sync.WaitGroup
 
-	s.errPipe, _ = os.Open(s.stdErrPipeFile)
+	s.errPipe = s.openPipe(s.stdErrPipeFile)
 	defer s.errPipe.Close()
 	stdOutErrWaitGroup.Add(1)
 	// read from stderr
@@ -58,7 +58,7 @@ func (s *SpecCatalogSideCar) Run() {
 		}
 	}()
 
-	s.outPipe, _ = os.Open(s.stdOutPipeFile)
+	s.outPipe = s.openPipe(s.stdOutPipeFile)
 	defer s.outPipe.Close()
 	if s.cancelled.Load() {
 		return
@@ -115,7 +115,8 @@ func (s *SpecCatalogSideCar) processSpec(spec *jsonorder.OrderedMap[string, any]
 	if err != nil {
 		s.panic("error updating spec for %s:%s: %v", s.packageName, s.packageVersion, err)
 	}
-	s.log("Spec: %s", specJson)
+	// The spec is stored whole above; the task log gets a summary, not the connector's full output.
+	s.log("Spec: received (%d bytes)", len(specJson))
 }
 
 func (s *SpecCatalogSideCar) processConnectionStatus(status *StatusRow) {
@@ -133,7 +134,15 @@ func (s *SpecCatalogSideCar) processCatalog(catalog *jsonorder.OrderedMap[string
 	// ignore previous error messages since we got result
 	s.firstErr = nil
 	catalogJson, _ := jsonorder.Marshal(catalog)
-	s.log("CATALOG: %s", catalogJson)
+	// The catalog is stored whole below; the task log gets a summary, not the connector's full output.
+	streams := 0
+	// A CATALOG message may carry no payload; Get would dereference a nil map.
+	if list, ok := catalogStreams(catalog); ok {
+		if arr, ok := list.([]any); ok {
+			streams = len(arr)
+		}
+	}
+	s.log("CATALOG: received (%d streams, %d bytes)", streams, len(catalogJson))
 	err := db.UpsertCatalogSuccess(s.dbpool, s.packageName, s.packageVersion, s.storageKey, string(catalogJson), s.startedAt, "SUCCESS", "")
 	if err != nil {
 		s.panic("error updating catalog for: %s: %v", s.storageKey, err)
@@ -165,4 +174,11 @@ func (s *SpecCatalogSideCar) sendStatus(command string, status string, descripti
 			}
 		}
 	}
+}
+
+func catalogStreams(catalog *jsonorder.OrderedMap[string, any]) (any, bool) {
+	if catalog == nil {
+		return nil, false
+	}
+	return catalog.Get("streams")
 }

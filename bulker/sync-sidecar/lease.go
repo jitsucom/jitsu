@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -74,8 +75,12 @@ type LeaseSpec struct {
 type leaseClient struct {
 	http      *http.Client
 	apiServer string
-	token     string
 	namespace string
+	// tokenPath is the projected service-account token. Kubernetes rotates it in place, so it is read again before
+	// every request (as the reverse ETL runner does); lastToken is used only if that read fails.
+	tokenPath string
+	tokenMu   sync.Mutex
+	lastToken string
 }
 
 // Package-level lease state. Both the lease-renewer goroutine's signal
@@ -104,11 +109,16 @@ func releaseLeaseOnce(c *leaseClient, syncID, reason string) {
 }
 
 func newLeaseClient(namespace string) (*leaseClient, error) {
-	tokenBytes, err := os.ReadFile(leaseSAPath + "/token")
+	return newLeaseClientFrom(leaseSAPath, namespace)
+}
+
+// newLeaseClientFrom builds a client from a service-account directory (token and ca.crt).
+func newLeaseClientFrom(saDir, namespace string) (*leaseClient, error) {
+	tokenBytes, err := os.ReadFile(saDir + "/token")
 	if err != nil {
 		return nil, fmt.Errorf("read SA token: %w", err)
 	}
-	caBytes, err := os.ReadFile(leaseSAPath + "/ca.crt")
+	caBytes, err := os.ReadFile(saDir + "/ca.crt")
 	if err != nil {
 		return nil, fmt.Errorf("read SA ca: %w", err)
 	}
@@ -132,9 +142,25 @@ func newLeaseClient(namespace string) (*leaseClient, error) {
 			},
 		},
 		apiServer: fmt.Sprintf("https://%s:%s", host, port),
-		token:     string(bytes.TrimSpace(tokenBytes)),
 		namespace: namespace,
+		tokenPath: saDir + "/token",
+		lastToken: string(bytes.TrimSpace(tokenBytes)),
 	}, nil
+}
+
+// currentToken returns the token now in the projected file. A long sync outlives the token it started with, so a
+// copy read at startup would eventually be rejected once Kubernetes stops accepting it. If the file cannot be read
+// or is empty, the last token read is used and the error is logged.
+func (c *leaseClient) currentToken() string {
+	c.tokenMu.Lock()
+	defer c.tokenMu.Unlock()
+	b, err := os.ReadFile(c.tokenPath)
+	if token := string(bytes.TrimSpace(b)); err == nil && token != "" {
+		c.lastToken = token
+	} else {
+		logging.Warnf("[lease] re-reading SA token from %s failed (%v); using the previous token", c.tokenPath, err)
+	}
+	return c.lastToken
 }
 
 func (c *leaseClient) url(name string) string {
@@ -157,7 +183,7 @@ func (c *leaseClient) do(method, name string, body any) (*Lease, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Authorization", "Bearer "+c.currentToken())
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -261,10 +287,11 @@ func (c *leaseClient) Renew(name, identity string) (bool, error) {
 	}
 	existing.Spec.RenewTime = time.Now().UTC().Format(leaseMicroTimeFormat)
 	_, status, err := c.do("PUT", name, existing)
+	// do returns a nil error for 404, including a deletion between GET and PUT.
+	if status == http.StatusConflict || status == http.StatusNotFound {
+		return false, nil
+	}
 	if err != nil {
-		if status == http.StatusConflict || status == http.StatusNotFound {
-			return false, nil
-		}
 		return false, err
 	}
 	return true, nil
@@ -370,6 +397,18 @@ func startLeaseRenewer() {
 	}
 	identity := leaseHolderIdentity()
 	client, err := newLeaseClient(namespace)
+	// A missing Secret can delay startup past lease expiry. Confirm ownership
+	// before opening the pipes or registering any release handler.
+	if os.Getenv("SYNC_RUNTIME_SECRET_ENABLED") == "true" {
+		var held bool
+		if err == nil {
+			held, err = client.Renew(LeaseNameForSync(syncID), identity)
+		}
+		if err != nil || !held {
+			logging.Errorf("[lease-renew] cannot confirm lease ownership for sync %s at startup", syncID)
+			terminatePod()
+		}
+	}
 	if err != nil {
 		logging.Errorf("[lease-renew] init: %v (sidecar will continue WITHOUT lease renewal)", err)
 		return

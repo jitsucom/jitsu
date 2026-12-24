@@ -2,7 +2,7 @@ import { withAuthRateLimit } from "../../../lib/server/rate-limit/auth";
 import { createRoute } from "../../../lib/api";
 import { z } from "zod";
 import { CreateUserResult } from "../../../lib/schema";
-import { isPersonalEmailSignupBlocked } from "../../../lib/server/signup-restrictions";
+import { isSignupEmailBlocked } from "../../../lib/server/signup-restrictions";
 import { WORK_EMAIL_REQUIRED_MESSAGE } from "../../../lib/shared/email-domains";
 
 /**
@@ -22,7 +22,7 @@ const handler = createRoute()
     result: CreateUserResult,
   })
   .handler(async ({ body }) => {
-    if (isPersonalEmailSignupBlocked({ email: body.email })) {
+    if (isSignupEmailBlocked({ email: body.email })) {
       return { ok: false, rejected: "personal-email", message: WORK_EMAIL_REQUIRED_MESSAGE } as const;
     }
     return { ok: true } as const;

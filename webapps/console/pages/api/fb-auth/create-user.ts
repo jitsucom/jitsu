@@ -3,7 +3,7 @@ import { Api, inferUrl, nextJsApiHandler } from "../../../lib/api";
 import { ApiError } from "../../../lib/shared/errors";
 import { getFirebaseUser, linkFirebaseUser } from "../../../lib/server/firebase-server";
 import { getOrCreateUser } from "../../../lib/nextauth.config";
-import { shouldRejectPersonalEmailSignup } from "../../../lib/server/signup-restrictions";
+import { shouldRejectSignupEmail } from "../../../lib/server/signup-restrictions";
 import { CreateUserResult } from "../../../lib/schema";
 import { WORK_EMAIL_REQUIRED_MESSAGE } from "../../../lib/shared/email-domains";
 
@@ -26,7 +26,7 @@ export const api: Api = {
       // the existing-user guard (never reject a returning account), and the
       // orphan-account cleanup all live in the shared helper; here we just report
       // the refusal as a typed result rather than throwing.
-      if (await shouldRejectPersonalEmailSignup(user)) {
+      if (await shouldRejectSignupEmail(user)) {
         return { ok: false, rejected: "personal-email", message: WORK_EMAIL_REQUIRED_MESSAGE };
       }
       const dbUser = await getOrCreateUser({
@@ -36,6 +36,7 @@ export const api: Api = {
         email: user.email,
         name: user.name || user.email,
         req,
+        signupEmailChecked: true,
       });
       await linkFirebaseUser(user.externalId, dbUser.id);
       return { ok: true };

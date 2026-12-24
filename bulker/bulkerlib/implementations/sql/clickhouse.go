@@ -227,10 +227,11 @@ func NewClickHouse(bulkerConfig bulkerlib.Config) (bulkerlib.Bulker, error) {
 		dsn := clickhouseDriverConnectionString(config)
 		//log only what identifies the destination - the dsn embeds the password
 		logging.Infof("[%s] connecting: %s db=%s", bulkerConfig.Id, strings.Join(config.Hosts, ","), config.Database)
-		dataSource, err := sql.Open("clickhouse", dsn)
+		connector, err := newClickHouseConnector(dsn)
 		if err != nil {
 			return nil, err
 		}
+		dataSource := sql.OpenDB(connector)
 
 		dataSource.SetMaxIdleConns(10)
 		dataSource.SetConnMaxLifetime(time.Minute * 10)

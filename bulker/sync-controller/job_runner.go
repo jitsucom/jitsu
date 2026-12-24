@@ -256,6 +256,10 @@ func (j *JobRunner) cleanupPod(name string) {
 	_ = j.clientset.CoreV1().ConfigMaps(j.namespace).Delete(context.Background(), name+"-config", metav1.DeleteOptions{GracePeriodSeconds: &gracePeriodSeconds})
 }
 
+// Retain the missing key name without forwarding arbitrary kubelet messages
+// or the Secret's namespace and name into user-visible task errors.
+var missingSecretKey = regexp.MustCompile(`^couldn't find key ([A-Za-z0-9_.-]{1,253}) in Secret `)
+
 func accumulatePodStatus(status v1.PodStatus) string {
 	stb := strings.Builder{}
 	//gather status from all containers
@@ -266,6 +270,12 @@ func accumulatePodStatus(status v1.PodStatus) string {
 		state := s.State
 		if state.Terminated != nil {
 			stb.WriteString(fmt.Sprintf("[%s] exit code %d message: %s. %s\n", s.Name, state.Terminated.ExitCode, state.Terminated.Reason, state.Terminated.Message))
+		} else if w := state.Waiting; w != nil && w.Reason == "CreateContainerConfigError" {
+			fmt.Fprintf(&stb, "[%s] %s", s.Name, w.Reason)
+			if match := missingSecretKey.FindStringSubmatch(w.Message); match != nil {
+				fmt.Fprintf(&stb, ": missing Secret key %s", match[1])
+			}
+			stb.WriteByte('\n')
 		} else if state.Running != nil {
 			stb.WriteString(fmt.Sprintf("[%s] running\n", s.Name))
 		}
@@ -473,10 +483,12 @@ func (j *JobRunner) CreatePod(pc PodCtx) TaskStatus {
 	ts.PackageVersion = ver
 	ts.StorageKey = storageKey
 
-	if !j.config.sourceImageAllowed(pkg) {
-		j.Errorf("refusing to start %s: image %q is not allowed by SYNC_ALLOWED_IMAGE_PREFIXES", podName, pkg)
+	// Every connector policy, checked against the image reference the Pod would pull. spec carries no source config,
+	// so only the image policies apply to it.
+	if refusal, detail := j.config.connectorPolicyRefusal(pkg, ver, pc.sourceCredentials(), pc.needsConfigSecret()); refusal != "" {
+		j.Errorf("refusing to start %s: %s", podName, detail)
 		ts.Status = StatusCreateFailed
-		ts.Error = "connector image is not allowed"
+		ts.Error = refusal
 		j.sendStatus(&ts)
 		return ts
 	}
@@ -528,8 +540,8 @@ func (j *JobRunner) CreatePod(pc PodCtx) TaskStatus {
 	return ts
 }
 
-// buildPodSecret produces the v1.Secret containing serviceConfig.json (and
-// destinationConfig.json when set). File names match what oauth-refresh and
+// buildPodSecret produces the v1.Secret containing serviceConfig.json (and,
+// for read Pods only, destinationConfig.json). File names match what oauth-refresh and
 // load-catalog-state expect under /config/.
 func (j *JobRunner) buildPodSecret(name string, pc PodCtx) (*v1.Secret, error) {
 	sourceJSON, err := pc.SourceWrapperJSON()
@@ -539,8 +551,10 @@ func (j *JobRunner) buildPodSecret(name string, pc PodCtx) (*v1.Secret, error) {
 	data := map[string][]byte{
 		"serviceConfig.json": sourceJSON,
 	}
-	if dest := pc.DestinationConfigJSON(); len(dest) > 0 {
-		data["destinationConfig.json"] = dest
+	// Only a read delivers to the destination. A check or discover bound to a saved sync must not carry its
+	// destination config: nothing in that Pod needs it, and its connector shares /shared with oauth-refresh.
+	if dest := pc.DestinationConfigJSON(); len(dest) > 0 && pc.needsDestinationConfig() {
+		data[destinationConfigFile] = dest
 	}
 	labels := map[string]string{
 		k8sCreatorLabel: k8sCreatorLabelValue,

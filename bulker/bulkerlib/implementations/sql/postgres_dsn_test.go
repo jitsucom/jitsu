@@ -2,11 +2,20 @@ package sql
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
+	"math/big"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 	bulker "github.com/jitsucom/bulker/bulkerlib"
+	driver "github.com/jitsucom/bulker/bulkerlib/implementations/sql/redshift_driver"
 	"github.com/stretchr/testify/require"
 )
 
@@ -163,4 +172,207 @@ func TestPostgresDatabaseNameCannotAddAHost(t *testing.T) {
 	// the server answered, so the connection went to the configured host
 	require.Contains(t, err.Error(), "does not exist")
 	require.NotContains(t, err.Error(), "attacker.example:")
+}
+
+func TestPostgresRejectsClientSideParameters(t *testing.T) {
+	for _, name := range []string{"passfile", "servicefile", "sslcert", "SSLKey", "sslrootcert", "host", "password"} {
+		_, err := NewPostgres(bulker.Config{Id: "p", BulkerType: PostgresBulkerTypeId, DestinationConfig: map[string]any{
+			"host": "127.0.0.1", "port": 1, "database": "db", "username": "u", "password": "p", "defaultSchema": "public",
+			"parameters": map[string]string{name: "private-value"},
+		}})
+		require.ErrorContains(t, err, "can't be set", name)
+		require.NotContains(t, err.Error(), "private-value")
+	}
+	require.ErrorContains(t, checkPgParameters(map[string]string{"sslrootcert": "/ca.pem"}), "verify-ca")
+	require.NoError(t, checkPgParameters(map[string]string{"sslmode": "require", "application_name": "x", "target_session_attrs": "read-write", "sslrootcert": "system", "pg_trgm.similarity_threshold": "1"}))
+}
+
+func TestPgConnectionStringIgnoresThePasswordFileOfThisHost(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "pgpass")
+	require.NoError(t, os.WriteFile(file, []byte("*:*:*:*:hostsecret\n"), 0600))
+	t.Setenv("PGPASSFILE", file)
+	settings := baseSettings()
+	settings[4].Value = ""
+	require.Empty(t, parsePg(t, settings, nil).Password)
+}
+
+func TestSSLConfigAcceptsOnlyPEMContent(t *testing.T) {
+	dir := t.TempDir()
+	for _, payload := range []string{"/etc/hosts", "relative/path", ""} {
+		_, err := getSSLFilePath("server_ca", dir, payload)
+		require.ErrorContains(t, err, "PEM", payload)
+	}
+	pem := "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n"
+	path, err := getSSLFilePath("server_ca", dir, pem)
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(dir, "server_ca"), path)
+	content, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, pem, string(content))
+}
+
+func TestPgConnectionStringKeepsTheTrustSettingsOfTheDeployment(t *testing.T) {
+	t.Setenv("PGSSLROOTCERT", "system")
+	cfg := parsePg(t, baseSettings(), map[string]string{"sslmode": "require"})
+	require.NotNil(t, cfg.TLSConfig)
+	require.False(t, cfg.TLSConfig.InsecureSkipVerify)
+	require.Equal(t, "db.customer.com", cfg.TLSConfig.ServerName)
+
+	cfg = parsePg(t, baseSettings(), map[string]string{"sslmode": "disable"})
+	require.Nil(t, cfg.TLSConfig)
+	_, err := pgConnectionString(baseSettings(), map[string]string{"sslmode": "disable", "sslrootcert": "system"})
+	require.ErrorContains(t, err, "sslrootcert=system can't be used with sslmode=disable")
+}
+
+func TestProcessSSLAcceptsServerCAAlone(t *testing.T) {
+	ca := httptest.NewTLSServer(nil)
+	defer ca.Close()
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Certificate().Raw}))
+	newConfig := func(ssl SSLConfig) *PostgresConfig {
+		return &PostgresConfig{DataSourceConfig: DataSourceConfig{Parameters: map[string]string{}}, SSLConfig: ssl}
+	}
+	config := newConfig(SSLConfig{SSLMode: SSLModeVerifyFull, SSLServerCA: caPEM})
+	require.NoError(t, ProcessSSL(t.TempDir(), config))
+	cfg := parsePg(t, baseSettings(), config.Parameters)
+	require.NotNil(t, cfg.TLSConfig.RootCAs)
+	require.False(t, cfg.TLSConfig.InsecureSkipVerify)
+	require.Empty(t, cfg.TLSConfig.Certificates)
+
+	for _, ssl := range []SSLConfig{
+		{SSLMode: SSLModeVerifyFull},
+		{SSLMode: SSLModeVerifyFull, SSLServerCA: caPEM, SSLClientCert: caPEM},
+		{SSLMode: SSLModeVerifyCA, SSLServerCA: caPEM, SSLClientKey: caPEM},
+	} {
+		require.Error(t, ProcessSSL(t.TempDir(), newConfig(ssl)))
+	}
+}
+
+func TestPostgresRemovesTempDirWhenSSLConfigIsRejected(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	_, err := NewPostgres(bulker.Config{Id: "p", BulkerType: PostgresBulkerTypeId, DestinationConfig: map[string]any{
+		"host": "127.0.0.1", "port": 1, "database": "db", "username": "u", "password": "p", "defaultSchema": "public",
+		"sslMode": "verify-full", "sslServerCA": "-----BEGIN CERTIFICATE-----", "sslClientCert": "/a/path", "sslClientKey": "/a/path",
+	}})
+	require.ErrorContains(t, err, "client_cert")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+func TestRedshiftUsesInlineTLSSettings(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+	for _, tc := range []struct{ mode, ca, err string }{
+		{"verify-full", "not a certificate", "PEM content is expected"},
+		// accepted: these get as far as the connection, which is refused
+		{"verify-full", caPEM, "connect"},
+		{"verify-full", "", "connect"},
+		{"prefer", "", "connect"},
+	} {
+		r, err := NewRedshiftClassic(bulker.Config{Id: "r", BulkerType: RedshiftBulkerTypeId, DestinationConfig: map[string]any{
+			"host": "127.0.0.1", "port": 1, "database": "db", "username": "u", "password": "p", "defaultSchema": "public",
+			"region": "us-east-1", "bucket": "b", "accessKeyId": "id", "secretAccessKey": "secret",
+			"sslMode": tc.mode, "sslServerCA": tc.ca,
+		}})
+		require.Nil(t, r)
+		require.ErrorContains(t, err, tc.err)
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Empty(t, entries)
+	}
+}
+
+func TestRedshiftAcceptsTypedConfig(t *testing.T) {
+	config := driver.RedshiftConfig{
+		Host: "127.0.0.1", Port: 1, Db: "db", Username: "u", Password: "p", Schema: "public",
+		Region: "us-east-1", Bucket: "b", AccessKeyID: "id", SecretAccessKey: "secret",
+	}
+	for _, destinationConfig := range []any{config, &config} {
+		_, err := NewRedshift(bulker.Config{Id: "r", BulkerType: RedshiftBulkerTypeId, DestinationConfig: destinationConfig})
+		require.ErrorContains(t, err, "connect")
+	}
+}
+
+func TestPostgresAcceptsEncryptedClientKey(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	template := &x509.Certificate{SerialNumber: big.NewInt(1)}
+	cert, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	require.NoError(t, err)
+	//nolint:staticcheck // the format the driver reads
+	block, err := x509.EncryptPEMBlock(rand.Reader, "RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(key), []byte("pass"), x509.PEMCipherAES256)
+	require.NoError(t, err)
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert}))
+
+	config := &PostgresConfig{
+		DataSourceConfig: DataSourceConfig{Parameters: map[string]string{"sslpassword": "pass"}},
+		SSLConfig:        SSLConfig{SSLMode: SSLModeVerifyFull, SSLServerCA: certPEM, SSLClientCert: certPEM, SSLClientKey: string(pem.EncodeToMemory(block))},
+	}
+	require.NoError(t, checkPgParameters(config.Parameters))
+	require.NoError(t, ProcessSSL(t.TempDir(), config))
+	require.Len(t, parsePg(t, baseSettings(), config.Parameters).TLSConfig.Certificates, 1)
+}
+
+func TestPostgresDoesNotChangeTheConfigOfTheCaller(t *testing.T) {
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+	config := PostgresConfig{
+		DataSourceConfig: DataSourceConfig{Host: "127.0.0.1", Port: 1, Db: "db", Username: "u", Password: "p", Schema: "public",
+			Parameters: map[string]string{"application_name": "test"}},
+		SSLConfig: SSLConfig{SSLMode: SSLModeVerifyFull, SSLServerCA: caPEM},
+	}
+	for range 2 {
+		p, err := NewPostgres(bulker.Config{Id: "p", BulkerType: PostgresBulkerTypeId, DestinationConfig: config})
+		require.ErrorContains(t, err, "connect")
+		require.NoError(t, p.(*Postgres).Close())
+		require.Equal(t, map[string]string{"application_name": "test"}, config.Parameters)
+	}
+}
+
+func TestPostgresErrorsDoNotRepeatSecrets(t *testing.T) {
+	config := PostgresConfig{DataSourceConfig: DataSourceConfig{
+		Host: "127.0.0.1", Port: 1, Db: "db", Username: "u", Password: "pw'SECRET one", Schema: "public",
+		Parameters: map[string]string{"sslpassword": "pp'SECRET two", "connect_timeout": "soon"},
+	}}
+	_, err := NewPostgres(bulker.Config{Id: "p", BulkerType: PostgresBulkerTypeId, DestinationConfig: config})
+	require.ErrorContains(t, err, "connect_timeout")
+	require.NotContains(t, err.Error(), "SECRET")
+}
+
+func TestPostgresClientCertificateWithSystemCA(t *testing.T) {
+	newConfig := func(mode string) *PostgresConfig {
+		return &PostgresConfig{
+			DataSourceConfig: DataSourceConfig{Parameters: map[string]string{"sslrootcert": "system"}},
+			SSLConfig:        SSLConfig{SSLMode: mode, SSLClientCert: "-----BEGIN CERTIFICATE-----", SSLClientKey: "-----BEGIN PRIVATE KEY-----"},
+		}
+	}
+	config := newConfig(SSLModeVerifyFull)
+	require.NoError(t, ProcessSSL(t.TempDir(), config))
+	require.Equal(t, "system", config.Parameters["sslrootcert"])
+	require.NotEmpty(t, config.Parameters["sslcert"])
+	require.NotEmpty(t, config.Parameters["sslkey"])
+
+	require.ErrorContains(t, ProcessSSL(t.TempDir(), newConfig(SSLModeVerifyCA)), "sslServerCA")
+}
+
+func TestPgConnectorReadsTheDeploymentCAForEveryConnection(t *testing.T) {
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	t.Setenv("PGSSLROOTCERT", ca)
+	connectionString, err := pgConnectionString([]pgSetting{{"host", "127.0.0.1"}, {"port", "1"}, {"user", "u"}}, map[string]string{"sslmode": "require"})
+	require.NoError(t, err)
+	connector := pgConnector{connectionString}
+	_, err = connector.Connect(context.Background())
+	require.ErrorContains(t, err, "unable to read CA file")
+
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	require.NoError(t, os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600))
+	_, err = connector.Connect(context.Background())
+	require.ErrorContains(t, err, "connect")
+	require.NotContains(t, err.Error(), "CA file")
 }

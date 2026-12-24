@@ -180,9 +180,16 @@ esbuild
     copyFileSync(new URL("package.json", runtimeDepsDir), "dist/package.json");
     copyFileSync(new URL("package-lock.json", runtimeDepsDir), "dist/package-lock.json");
 
-    // Install native deps
+    // npm has no patchedDependencies. Apply the same tar 8 installer patch
+    // as pnpm before Kafka's install script runs, then build the native deps.
     console.log("Installing native dependencies...");
-    execSync("npm ci --omit=dev --no-audit --no-fund", { cwd: "dist", stdio: "inherit" });
+    const installOptions = { cwd: "dist", stdio: "inherit" } as const;
+    execSync("npm ci --ignore-scripts --omit=dev --no-audit --no-fund", installOptions);
+    execSync(
+      "git apply --no-index --directory=services/rotor/dist/node_modules/@mapbox/node-pre-gyp patches/@mapbox__node-pre-gyp@2.0.3.patch",
+      { cwd: new URL("../../", import.meta.url), stdio: "inherit" }
+    );
+    execSync("npm rebuild --omit=dev", installOptions);
 
     // Show sizes
     function getDirSize(dirPath: string): number {

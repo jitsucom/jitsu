@@ -81,7 +81,7 @@ export async function requestReverseController(
   if (response.status === 401 || response.status === 403) {
     await response.body?.cancel();
     throw new ApiError(
-      "Sync controller authentication was rejected. Ask your administrator to check SYNCCTL_AUTH_KEY against syncctl's configured authentication tokens.",
+      "Sync controller authentication was rejected. Ask your administrator to verify that syncctl accepts the first key in SYNCCTL_AUTH_KEYS or, if the list is unset, SYNCCTL_AUTH_KEY.",
       { status: 503 }
     );
   }

@@ -18,6 +18,7 @@ import { configObjectAuditLog } from "./audit-log";
 import { productTelemetryEnabled, trackTelemetryEvent, withProductAnalytics } from "./telemetry";
 import { scheduleSync, validateSyncSchedule } from "./sync";
 import { getEeServerConnection, isEEAvailable, serviceTokenHeaders } from "./ee";
+import { assertConnectorImageAllowed, connectorImagePolicy } from "./connector-images";
 import { writeClaimingDomains } from "./custom-domains";
 import { omitDeletedList } from "./omit-deleted";
 import { getServerLog } from "./log";
@@ -243,7 +244,10 @@ export class ConfigObjectsService {
       type,
       updatedAt,
     }));
-    return await Promise.all(mapped.map(obj => configObjectType.outputFilter(obj)));
+    // The service picker appends this workspace list to the global catalog.
+    const allowed = type === "custom-image" ? connectorImagePolicy().allowsPackage : undefined;
+    const visible = allowed ? mapped.filter(obj => allowed(obj.package)) : mapped;
+    return await Promise.all(visible.map(obj => configObjectType.outputFilter(obj)));
   }
 
   /** Backs `config/[type]/[id].ts` GET. */
@@ -633,7 +637,8 @@ export class ConfigObjectsService {
     }
 
     const co = this.prisma.configurationObject;
-    if (!(await co.findFirst({ where: { workspaceId, type: fromType, id: fromId, deleted: false } }))) {
+    const source = await co.findFirst({ where: { workspaceId, type: fromType, id: fromId, deleted: false } });
+    if (!source) {
       throw new ApiError(`${fromType} object with id '${fromId}' not found in the workspace '${workspaceId}'`, {
         status: 400,
       });
@@ -644,6 +649,13 @@ export class ConfigObjectsService {
       });
     }
 
+    // A save-and-run must not commit the link and only then report a rejected run.
+    if (type === "sync" && opts.runSync && opts.req) {
+      if (existingLink && existingLink.fromId !== fromId) {
+        throw new ApiError("The source does not match the existing sync.", { status: 400 });
+      }
+      assertConnectorImageAllowed(source.config);
+    }
     // JITSU-228: refuse switching Identity Stitching on without the entitlement.
     await assertIdentityStitchingAllowed(user, workspaceId, data, existingLink?.data, opts.req);
 

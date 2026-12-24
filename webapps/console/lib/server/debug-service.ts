@@ -5,7 +5,7 @@ import { getErrorMessage, randomId, requireDefined, rpc } from "juava";
 import { SessionUser } from "../schema";
 import { verifyAccessWithRole } from "../api";
 import { ApiError, requireFound } from "../shared/errors";
-import { getConfigObjectType, parseObject, withSchemaDefaults } from "../schema/config-objects";
+import { dropStoredExternalId, getConfigObjectType, parseObject, withSchemaDefaults } from "../schema/config-objects";
 import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal } from "../schema/secrets";
 import { httpAgent, httpsAgent } from "./http-agent";
 import { getServerEnv } from "./serverEnv";
@@ -104,6 +104,9 @@ export class DebugService {
         where: { id: body.id, workspaceId, type, deleted: false },
         select: { config: true },
       });
+    }
+    if (testedExisting && body.externalID === (testedExisting.config as any)?.externalID) {
+      body = dropStoredExternalId(body);
     }
     body = { ...body, workspaceId, type, id: body.id ?? randomId() };
     const configObjectType = getConfigObjectType(type);

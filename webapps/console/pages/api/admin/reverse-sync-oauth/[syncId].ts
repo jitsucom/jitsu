@@ -3,7 +3,8 @@ import { createRoute } from "../../../../lib/api";
 import { db } from "../../../../lib/server/db";
 import { getServerEnv } from "../../../../lib/server/serverEnv";
 import { nangoConfig } from "../../../../lib/server/oauth/nango-config";
-import { authorizeReverseRunner, readReverseSyncToken } from "../../../../lib/server/reverse-sync-oauth";
+import { authorizeSyncctl } from "../../../../lib/server/syncctl-auth";
+import { readReverseSyncToken } from "../../../../lib/server/reverse-sync-oauth";
 import { isReadOnly } from "../../../../lib/server/maintenance";
 
 /** Service-to-service OAuth for an admitted sync, not a general Nango credential proxy. */
@@ -21,7 +22,7 @@ export default createRoute()
   })
   .handler(async ({ req, res, query }) => {
     res.setHeader("Cache-Control", "no-store");
-    if (!authorizeReverseRunner(req.headers.authorization, getServerEnv().SYNCCTL_AUTH_KEY)) {
+    if (!authorizeSyncctl(req.headers.authorization, getServerEnv().SYNCCTL_AUTH_KEYS)) {
       res.status(401).json({ error: "Authorization required" });
       return;
     }

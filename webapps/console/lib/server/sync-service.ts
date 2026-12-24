@@ -8,12 +8,14 @@ import { hash as juavaHash, requireDefined, rpc } from "juava";
 import stableHash from "stable-hash";
 import { SessionUser } from "../schema";
 import { source_taskDbModel } from "../../prisma/schema";
-import { verifyAccess } from "../api";
+import { boundTaskText, boundText, MAX_LOG_LEVEL_BYTES, MAX_LOG_LINE_BYTES } from "./bounded-text";
+import { verifyAccess, verifyAccessById } from "../api";
 import { ApiError } from "../shared/errors";
 import { containsMaskedSecrets, serviceTargetKindsOf, unmaskSecretsFromOriginal } from "../schema/secrets";
 import { withSchemaDefaults } from "../schema/config-objects";
 import { scheduleSync, ScheduleSyncResult, syncError } from "./sync";
 import { getServerEnv } from "./serverEnv";
+import { assertConnectorImageAllowed } from "./connector-images";
 import { getServerLog } from "./log";
 
 dayjs.extend(utc);
@@ -29,6 +31,14 @@ export interface SyncServiceDeps {
 const TASKS_LIMIT = 50;
 const LOGS_DEFAULT_LIMIT = 200;
 const LOGS_MAX_LIMIT = 5000;
+
+// A slug can be reassigned. Accept a route-prefixed editor key, but only
+// dispatch and query keys scoped to the authorized, immutable workspace ID.
+function sourceCheckKey(key: string, route: string, workspaceId: string): string | undefined {
+  if (key.startsWith(`${workspaceId}_`)) return key;
+  if (key.startsWith(`${route}_`)) return workspaceId + key.slice(route.length);
+  return undefined;
+}
 
 export type SyncOpResult = { ok: boolean; error?: string; pending?: boolean; [key: string]: any };
 
@@ -77,6 +87,18 @@ export class SyncService {
     return { url, authHeaders: syncAuthKey ? { Authorization: `Bearer ${syncAuthKey}` } : {} };
   }
 
+  private async preflightWorkspaceId(user: SessionUser, route: string): Promise<string> {
+    // Legacy slugs can collide with IDs. Prefer an active ID,
+    // and never fall back to a different tenant after an access denial.
+    const select = { id: true };
+    const workspace =
+      (await this.prisma.workspace.findUnique({ where: { id: route, deleted: false }, select })) ??
+      (await this.prisma.workspace.findUnique({ where: { slug: route, deleted: false }, select }));
+    if (!workspace) throw new ApiError("Workspace access denied", { status: 403 });
+    await verifyAccessById(user, workspace.id);
+    return workspace.id;
+  }
+
   private async getSync(workspaceId: string, syncId: string) {
     return this.prisma.configurationObjectLink.findFirst({
       where: { workspaceId, id: syncId, deleted: false, type: "sync" },
@@ -96,6 +118,7 @@ export class SyncService {
       throw new ApiError(`service with id ${serviceId} not found in the workspace`, { status: 404 });
     }
     const service = { ...(row.config as any), ...row } as any;
+    assertConnectorImageAllowed(service);
     const h = juavaHash("md5", stableHash(service.credentials));
     return { service, storageKey: `${workspaceId}_${service.id}_${h}` };
   }
@@ -154,7 +177,7 @@ export class SyncService {
         },
       });
       if (!res.ok) {
-        return { ok: false, error: res.error ?? "unknown error" };
+        return { ok: false, error: boundText(res.error) ?? "unknown error" };
       }
       return { ok: true, status: "cancellation requested — poll tasks until the task shows CANCELLED" };
     } catch (e: any) {
@@ -190,7 +213,7 @@ export class SyncService {
       if (opts.from) addFilter("st.started_at >=", dayjs(opts.from).utc().toDate());
       if (opts.to) addFilter("st.started_at <", dayjs(opts.to).utc().toDate());
       sql += ` order by st.started_at desc limit ${TASKS_LIMIT}`;
-      const tasks = await this.prisma.$queryRawUnsafe<any[]>(sql, ...args);
+      const tasks = (await this.prisma.$queryRawUnsafe<any[]>(sql, ...args)).map(boundTaskText);
       if (opts.taskId) {
         if (tasks.length === 0) {
           return { ok: false, error: `Task ${opts.taskId} not found` };
@@ -218,7 +241,10 @@ export class SyncService {
          order by sync_id, started_at desc`,
         [syncs.map(s => s.id)]
       );
-      return { ok: true, tasks: Object.fromEntries(rows.rows.map(r => [r.sync_id, latestSyncTaskSchema.parse(r)])) };
+      return {
+        ok: true,
+        tasks: Object.fromEntries(rows.rows.map(r => [r.sync_id, latestSyncTaskSchema.parse(boundTaskText(r))])),
+      };
     } catch (e: any) {
       return syncError(log, `Error loading tasks`, e, false, `sync ids: ${syncIds} workspace: ${workspaceId}`);
     }
@@ -270,7 +296,14 @@ export class SyncService {
       const note = !task || task.status === "RUNNING" ? "The task is starting..." : "No logs found for this task";
       return { ok: true, logs: [], note };
     }
-    return { ok: true, logs };
+    return {
+      ok: true,
+      logs: logs.map(l => ({
+        ...l,
+        level: boundText(l.level, MAX_LOG_LEVEL_BYTES),
+        message: boundText(l.message, MAX_LOG_LINE_BYTES),
+      })),
+    };
   }
 
   /** Backs `sources/spec.ts`. Async: poll until `ok: true` and `specs` is set. */
@@ -279,7 +312,8 @@ export class SyncService {
     workspaceId: string,
     opts: { package: string; version: string; force?: boolean }
   ): Promise<SyncOpResult> {
-    await verifyAccess(user, workspaceId);
+    const authorizedWorkspaceId = await this.preflightWorkspaceId(user, workspaceId);
+    assertConnectorImageAllowed(opts);
     const { url, authHeaders } = this.syncctl();
     try {
       const res = await this.pgPool.query(
@@ -294,7 +328,7 @@ export class SyncService {
         if (specs) {
           return { ok: true, specs };
         }
-        error = res.rows[0].error ?? "unknown error";
+        error = boundText(res.rows[0].error) ?? "unknown error";
         if (error === "pending") {
           return { ok: false, pending: true };
         }
@@ -303,10 +337,10 @@ export class SyncService {
         const checkRes = await rpc(url + "/spec", {
           method: "GET",
           headers: { "Content-Type": "application/json", ...authHeaders },
-          query: { package: opts.package, version: opts.version },
+          query: { workspaceId: authorizedWorkspaceId, package: opts.package, version: opts.version },
         });
         if (!checkRes.ok) {
-          return { ok: false, error: checkRes.error ?? "unknown error" };
+          return { ok: false, error: boundText(checkRes.error) ?? "unknown error" };
         }
         await this.pgPool.query(
           `insert into newjitsu.source_spec as s (package, version, specs, timestamp, error)
@@ -328,10 +362,10 @@ export class SyncService {
     workspaceId: string,
     opts: { serviceId: string; refresh?: boolean; force?: boolean }
   ): Promise<SyncOpResult> {
-    await verifyAccess(user, workspaceId);
+    const authorizedWorkspaceId = await this.preflightWorkspaceId(user, workspaceId);
     const { url, authHeaders } = this.syncctl();
     try {
-      const { service, storageKey } = await this.getServiceWithStorageKey(workspaceId, opts.serviceId);
+      const { service, storageKey } = await this.getServiceWithStorageKey(authorizedWorkspaceId, opts.serviceId);
       if (!opts.force) {
         const cached = await this.catalogFromDb({ storageKey, package: service.package, version: service.version });
         if (cached && (cached.pending || !opts.refresh)) {
@@ -344,10 +378,10 @@ export class SyncService {
         // oauth-refresh init container handles Nango refresh inside the Pod.
         body: { source: service },
         headers: { "Content-Type": "application/json", ...authHeaders },
-        query: { package: service.package, version: service.version, storageKey },
+        query: { workspaceId: authorizedWorkspaceId, package: service.package, version: service.version, storageKey },
       });
       if (!discoverQueryRes.ok) {
-        return { ok: false, error: discoverQueryRes.error ?? "unknown error" };
+        return { ok: false, error: boundText(discoverQueryRes.error) ?? "unknown error" };
       }
       await this.pgPool.query(
         `INSERT INTO newjitsu.source_catalog (package, version, key, timestamp, status, description)
@@ -381,7 +415,7 @@ export class SyncService {
       case "RUNNING":
         return { ok: false, pending: true };
       default:
-        return { ok: false, error: description };
+        return { ok: false, error: boundText(description) };
     }
   }
 
@@ -397,17 +431,19 @@ export class SyncService {
     workspaceId: string,
     opts: { serviceId?: string; config?: any; storageKey?: string }
   ): Promise<SyncOpResult> {
-    await verifyAccess(user, workspaceId);
+    const authorizedWorkspaceId = await this.preflightWorkspaceId(user, workspaceId);
     const { url, authHeaders } = this.syncctl();
     let source: any;
     let storageKey: string;
     if (opts.config) {
-      storageKey = requireDefined(opts.storageKey, "`storageKey` is required when `config` is provided");
-      // Exact-segment prefix — see getSourceCheckResult.
-      if (!storageKey.startsWith(`${workspaceId}_`)) {
+      const editorKey = requireDefined(opts.storageKey, "`storageKey` is required when `config` is provided");
+      const key = sourceCheckKey(editorKey, workspaceId, authorizedWorkspaceId);
+      if (!key) {
         return { ok: false, error: "storageKey doesn't belong to the current workspace" };
       }
+      storageKey = key;
       source = opts.config;
+      assertConnectorImageAllowed(source);
       const existingId = source.cloneId || source.id;
       // The id goes on to syncctl (credential lookup by id), so it must not belong to another workspace, whatever the
       // type or deleted state of that object: this check is independent of the lookup used to restore secrets below.
@@ -416,7 +452,7 @@ export class SyncService {
       const found = ids.length
         ? await this.prisma.configurationObject.findMany({ where: { id: { in: ids as string[] } } })
         : [];
-      if (found.some(o => o.workspaceId !== workspaceId)) {
+      if (found.some(o => o.workspaceId !== authorizedWorkspaceId)) {
         return { ok: false, error: "invalid service id" };
       }
       const named = found.find(o => o.id === existingId);
@@ -440,17 +476,17 @@ export class SyncService {
       }
     } else {
       const serviceId = requireDefined(opts.serviceId, "either `config` or `serviceId` must be provided");
-      ({ service: source, storageKey } = await this.getServiceWithStorageKey(workspaceId, serviceId));
+      ({ service: source, storageKey } = await this.getServiceWithStorageKey(authorizedWorkspaceId, serviceId));
     }
     try {
       const checkRes = await rpc(url + "/check", {
         method: "POST",
         body: { source },
         headers: { "Content-Type": "application/json", ...authHeaders },
-        query: { package: source.package, version: source.version, storageKey },
+        query: { workspaceId: authorizedWorkspaceId, package: source.package, version: source.version, storageKey },
       });
       if (!checkRes.ok) {
-        return { ok: false, error: checkRes.error ?? "unknown error" };
+        return { ok: false, error: boundText(checkRes.error) ?? "unknown error" };
       }
       return { ok: false, pending: true, storageKey };
     } catch (e: any) {
@@ -460,18 +496,19 @@ export class SyncService {
 
   /** Backs `sources/check.ts` GET: SUCCESS → ok, row with error → error, no row yet → pending. */
   async getSourceCheckResult(user: SessionUser, workspaceId: string, storageKey: string): Promise<SyncOpResult> {
-    await verifyAccess(user, workspaceId);
-    // Exact-segment prefix: a bare startsWith(workspaceId) would let workspace "ws1"
-    // poll keys of "ws10". Keys are always `${workspaceId}_${serviceId}_${hash}`.
-    if (!storageKey.startsWith(`${workspaceId}_`)) {
+    const authorizedWorkspaceId = await this.preflightWorkspaceId(user, workspaceId);
+    const key = sourceCheckKey(storageKey, workspaceId, authorizedWorkspaceId);
+    if (!key) {
       return { ok: false, error: "storageKey doesn't belong to the current workspace" };
     }
     try {
       const res = await this.pgPool.query(`select status, description from newjitsu.source_check where key = $1`, [
-        storageKey,
+        key,
       ]);
       if (res.rowCount === 1) {
-        return res.rows[0].status === "SUCCESS" ? { ok: true } : { ok: false, error: res.rows[0].description };
+        return res.rows[0].status === "SUCCESS"
+          ? { ok: true }
+          : { ok: false, error: boundText(res.rows[0].description) };
       }
       return { ok: false, pending: true };
     } catch (e: any) {

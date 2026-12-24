@@ -42,37 +42,57 @@ import (
 //	                                    {package, version, authorized, credentials}
 //	  destinationConfig.json          ← persisted destination config
 //
-//	/shared/                         (emptyDir, read-write)
+//	/destination-config/             (read Pods only: emptyDir mounted by this init and,
+//	                                  read-only, by the sidecar; never by the source)
+//	  destinationConfig.json          ← snapshot copied from /config by this init
+//	                                    (DESTINATION_CONFIG_PATH)
+//
+//	/shared/                         (emptyDir, read-write; the source container mounts it)
 //	  config.json                     ← unwrapped airbyte config (this init writes it):
 //	                                    serviceConfig.credentials, with OAuth tokens
 //	                                    refreshed for OAuth-authorized services. This
 //	                                    is what the source connector reads via --config.
-//	  destinationConfig.json          ← copied from /config by this init
 //	  catalog.json                    ← written by load-catalog-state init
 //	  state.json                      ← written by load-catalog-state init
 //	  discover.jsonl                  ← (optional) written by discover init
 //
-// Downstream containers read everything from /shared (single CONFIGS_PATH
-// for the sidecar; source connector reads /shared/config.json directly).
+// The sidecar reads catalog and state from /shared (CONFIGS_PATH) and the
+// destination config from /destination-config; the source reads /shared/config.json.
 const (
 	configInDir   = "/config"
 	configOutDir  = "/shared"
 	configInPath  = configInDir + "/serviceConfig.json"
 	configOutPath = configOutDir + "/config.json"
 	destInPath    = configInDir + "/destinationConfig.json"
-	destOutPath   = configOutDir + "/destinationConfig.json"
 	jitsuManaged  = "JITSU_MANAGED"
 )
 
+// destinationConfigOutPath is where oauth-refresh snapshots the destination config. Pod templates set
+// DESTINATION_CONFIG_PATH to a volume only the sidecar reads, never /shared, which the source container mounts.
+// A template from before that variable gets the old location, which its sidecar still reads.
+func destinationConfigOutPath() string {
+	if p := os.Getenv("DESTINATION_CONFIG_PATH"); p != "" {
+		return p
+	}
+	return configOutDir + "/destinationConfig.json"
+}
+
+// copyDestinationConfig snapshots the destination config at Pod start, so an in-place update of the Secret during
+// the run cannot change where an already-started read delivers. A missing input (spec, check and discover Pods
+// have none) is not an error: the sidecar reports it if a read needs it.
+func copyDestinationConfig(inPath, outPath string) error {
+	dest, err := os.ReadFile(inPath)
+	if err != nil {
+		logging.Warnf("[oauth] reading %s: %v (a read will fail later)", inPath, err)
+		return nil
+	}
+	return os.WriteFile(outPath, dest, 0o644)
+}
+
 func runOAuthRefresh() {
-	// Always shuttle destinationConfig.json from the Secret mount to /shared
-	// so the sidecar can read everything from a single CONFIGS_PATH directory.
-	// Best-effort — if it's not present (rare misconfiguration), the sidecar
-	// will surface a clearer "destination config file ... doesn't exist" error.
-	if dest, err := os.ReadFile(destInPath); err != nil {
-		logging.Warnf("[oauth] reading %s: %v (sidecar will fail later)", destInPath, err)
-	} else if err := os.WriteFile(destOutPath, dest, 0o644); err != nil {
-		logging.Errorf("[oauth] writing %s: %v", destOutPath, err)
+	destOut := destinationConfigOutPath()
+	if err := copyDestinationConfig(destInPath, destOut); err != nil {
+		logging.Errorf("[oauth] writing %s: %v", destOut, err)
 		os.Exit(1)
 	}
 
@@ -105,6 +125,9 @@ func runOAuthRefresh() {
 	sourceID := requireEnv("FROM_ID")
 	nangoHost := os.Getenv("NANGO_API_HOST")
 	nangoKey := os.Getenv("NANGO_SECRET_KEY")
+	if nangoHost != "" && os.Getenv("SYNC_RUNTIME_SECRET_ENABLED") == "true" {
+		nangoKey = requireEnv("NANGO_SECRET_KEY")
+	}
 	if nangoHost == "" || nangoKey == "" {
 		logging.Warnf("[oauth] OAuth-authorized sync but NANGO_API_HOST/NANGO_SECRET_KEY not set — using stale tokens from Secret")
 		passCredentials(cfg, in)

@@ -4,6 +4,7 @@ import { ApiResponseError, rpc } from "juava";
 import { ApiError } from "../../../lib/shared/errors";
 import { db } from "../../../lib/server/db";
 import { assertConnectorPackage } from "../../../lib/server/connector-package";
+import { connectorImagePolicy } from "../../../lib/server/connector-images";
 import { externalSources, jitsuSources } from "./index";
 
 export default createRoute()
@@ -17,8 +18,11 @@ export default createRoute()
   .handler(async ({ req, query }) => {
     const type = query.type || "airbyte";
     const packageId = query.package;
-    // Before the database lookup and the outbound request, which carry the package in their path.
+    // Before the database lookup and the outbound request, which carry the package in their path: a caller's mistake
+    // (a type other than airbyte, a package that is not an image name) is a 400.
     assertConnectorPackage(type, packageId);
+    // A well-formed package that this deployment does not allow is not found.
+    if (!connectorImagePolicy().allowsPackage(packageId)) throw new ApiError("Connector not found", { status: 404 });
     let error: any = null;
     let isMit = false;
     const connectorPackage = await db.prisma().connectorPackage.findFirst({ where: { packageType: type, packageId } });

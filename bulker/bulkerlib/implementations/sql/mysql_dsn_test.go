@@ -16,6 +16,48 @@ func mysqlTestConfig() *DataSourceConfig {
 	return &DataSourceConfig{Host: "db.customer.com", Port: 3306, Username: "jitsu", Password: "STORED-PW", Db: "events"}
 }
 
+func TestMySQLConnectorRestrictsLocalFiles(t *testing.T) {
+	for _, value := range []string{"true", "1", "TRUE"} {
+		config := mysqlTestConfig()
+		config.Parameters = map[string]string{"allowAllFiles": value}
+		connector, err := mySQLConnector(config)
+		require.ErrorContains(t, err, "local file")
+		require.Nil(t, connector)
+	}
+
+	config := mysqlTestConfig()
+	config.Parameters = map[string]string{"allowAllFiles": "false", "tls": "preferred"}
+	cfg, err := mySQLDriverConfig(config)
+	require.NoError(t, err)
+	require.False(t, cfg.AllowAllFiles)
+}
+
+func TestMySQLConnectorChecksEffectiveFilePolicy(t *testing.T) {
+	config := mysqlTestConfig()
+	config.Parameters = map[string]string{"time_zone": "opaque-value&allowAllFiles=true"}
+	connector, err := mySQLConnector(config)
+	require.ErrorContains(t, err, "local file")
+	require.Nil(t, connector)
+	require.NotContains(t, err.Error(), "opaque-value")
+	require.NotContains(t, err.Error(), config.Password)
+}
+
+func TestMySQLRejectsUnsafeOptionsAtDestinationCreation(t *testing.T) {
+	// Exercise the same config decoding used by the connection test and saved destinations.
+	destination, err := bulker.CreateBulker(bulker.Config{
+		Id:         "file-policy",
+		BulkerType: MySQLBulkerTypeId,
+		DestinationConfig: map[string]any{
+			"host": "127.0.0.1", "port": 1, "database": "events",
+			"parameters": map[string]any{"tls": "preferred", "allowAllFiles": "true"},
+		},
+	})
+	if destination != nil {
+		require.NoError(t, destination.Close())
+	}
+	require.ErrorContains(t, err, "local file")
+}
+
 func TestMySQLDriverConfigPlainValues(t *testing.T) {
 	config := mysqlTestConfig()
 	config.Parameters = map[string]string{"tls": "preferred", "timeout": "60s", "readTimeout": "30s", "charset": "utf8mb4,utf8"}

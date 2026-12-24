@@ -30,7 +30,9 @@ docker/            Docker Compose setup (deprecated)
 
 # Prerequisites
 
-- `node: >=22`
+- Use Node.js 24 (see `.node-version` and CI). If using Node.js 22, use the latest
+  patch release. The Console email renderer loads an ES module from CommonJS,
+  which Node.js 22.0–22.11 cannot do by default.
 - `npx`
 - `pnpm: >= 10`
 - `docker: >= 19.03.0`

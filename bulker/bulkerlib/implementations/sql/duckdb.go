@@ -5,9 +5,12 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"text/template"
 	"time"
@@ -23,6 +26,12 @@ import (
 	"github.com/jitsucom/bulker/jitsubase/utils"
 	"github.com/jitsucom/bulker/jitsubase/uuid"
 )
+
+// duckDBTypeName matches plain type names, like DECIMAL(18, 2) or TIMESTAMP WITH TIME ZONE.
+// Nothing may follow the type, because clauses like DEFAULT can call functions.
+// Types from the columnTypes option become a part of SQL statements, and DuckDB runs them inside
+// this process, where SQL can read local files.
+var duckDBTypeName = regexp.MustCompile(`(?i)^[ \t]*(?:[a-z][a-z0-9_]*|double[ \t]+precision|bit[ \t]+varying|(?:national[ \t]+)?n?char(?:acter)?(?:[ \t]+varying)?)(?:[ \t]*\([ \t]*[0-9]+(?:[ \t]*,[ \t]*[0-9]+)?[ \t]*\))?(?:[ \t]+with(?:out)?[ \t]+time[ \t]+zone)?(?:[ \t]+array)?(?:[ \t]*\[[ \t]*[0-9]*[ \t]*\])*[ \t]*$`)
 
 func init() {
 	bulker.RegisterBulker(DuckDBBulkerTypeId, NewDuckDB)
@@ -85,18 +94,54 @@ func (d *DuckDB) Type() string {
 	return DuckDBBulkerTypeId
 }
 
-func duckDBDsn(config *DuckDBConfig) string {
-	connectionString := fmt.Sprintf("md:%s", config.Db)
-	if len(config.Parameters) > 0 {
-		connectionString += "?"
-		paramList := make([]string, 0, len(config.Parameters))
-		//concat provided connection parameters
-		for k, v := range config.Parameters {
-			paramList = append(paramList, k+"="+v)
-		}
-		connectionString += strings.Join(paramList, "&")
+// duckDBDsn builds the connection string. DuckDB runs inside this process and the driver applies
+// every option in the string, including ones that load native extensions or use local files, so
+// only the options listed here are accepted and the database name can't add more.
+func duckDBDsn(config *DuckDBConfig) (string, error) {
+	if strings.ContainsAny(config.Db, "?#") {
+		return "", errors.New("MotherDuck database name can't contain '?' or '#'")
 	}
-	return connectionString
+	params := url.Values{}
+	for k, v := range config.Parameters {
+		switch k {
+		case "motherduck_token", "custom_user_agent", "timezone",
+			"motherduck_attach_mode", "motherduck_saas_mode", "motherduck_session_hint", "motherduck_dbinstance_inactivity_ttl":
+			params.Set(k, v)
+		default:
+			return "", fmt.Errorf("unsupported MotherDuck connection parameter %q", k)
+		}
+	}
+	connectionString := "md:" + config.Db
+	if len(params) > 0 {
+		connectionString += "?" + params.Encode()
+	}
+	// the driver parses it the same way, and its error repeats the whole string with the token
+	if _, err := url.Parse(connectionString); err != nil {
+		return "", errors.New("MotherDuck database name contains unsupported characters")
+	}
+	return connectionString, nil
+}
+
+// motherDuckShortNames are options that MotherDuck also documents without the prefix. The Go driver needs the prefix.
+// session_name and connection_timeout are missing on purpose: the extension for our version of DuckDB doesn't have them.
+var motherDuckShortNames = map[string]bool{
+	"attach_mode": true, "saas_mode": true, "session_hint": true, "dbinstance_inactivity_ttl": true,
+}
+
+// normalizeKeys brings option names to one spelling: DuckDB ignores their case (TimeZone, timezone)
+func normalizeKeys(params map[string]string) (map[string]string, error) {
+	res := make(map[string]string, len(params))
+	for k, v := range params {
+		name := strings.ToLower(k)
+		if motherDuckShortNames[name] {
+			name = "motherduck_" + name
+		}
+		if other, ok := res[name]; ok && other != v {
+			return nil, fmt.Errorf("MotherDuck connection parameter %q is set more than once with different values", name)
+		}
+		res[name] = v
+	}
+	return res, nil
 }
 
 func NewDuckDB(bulkerConfig bulker.Config) (bulker.Bulker, error) {
@@ -108,6 +153,11 @@ func NewDuckDB(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 		return nil, err
 	}
 
+	params, err := normalizeKeys(config.Parameters)
+	if err != nil {
+		return nil, err
+	}
+	config.Parameters = params
 	if config.MotherDuckToken != "" {
 		utils.MapPutIfAbsent(config.Parameters, "motherduck_token", config.MotherDuckToken)
 		utils.MapPutIfAbsent(config.Parameters, "custom_user_agent", "Jitsu")
@@ -152,7 +202,10 @@ func NewDuckDB(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 	}
 
 	dbConnectFunction := func(ctx context.Context, cfg *DuckDBConfig) (*sql.DB, error) {
-		connectionString := duckDBDsn(cfg)
+		connectionString, err := duckDBDsn(cfg)
+		if err != nil {
+			return nil, err
+		}
 		logging.Infof("[%s] connecting: %s", bulkerConfig.Id, cfg.Db)
 
 		dataSource, err := sql.Open("duckdb", connectionString)
@@ -198,6 +251,11 @@ func (d *DuckDB) validateOptions(streamOptions []bulker.StreamOption) error {
 	options := &bulker.StreamOptions{}
 	for _, option := range streamOptions {
 		options.Add(option)
+	}
+	for column, sqlType := range ColumnTypesOption.Get(options) {
+		if !duckDBTypeName.MatchString(sqlType.Type) || (sqlType.DdlType != "" && !duckDBTypeName.MatchString(sqlType.DdlType)) {
+			return fmt.Errorf("unsupported type of column %q in 'columnTypes' option", column)
+		}
 	}
 	return nil
 }
@@ -358,7 +416,11 @@ func (d *DuckDB) LoadTable(ctx context.Context, targetTable *Table, loadSource *
 		_ = d.DropTable(ctx, memoryTable.Namespace, memoryTable.Name, true)
 	}()
 
-	con, err := d.dataSource.Driver().Open(duckDBDsn(d.config))
+	connectionString, err := duckDBDsn(d.config)
+	if err != nil {
+		return state, err
+	}
+	con, err := d.dataSource.Driver().Open(connectionString)
 	if err != nil {
 		return state, err
 	}

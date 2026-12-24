@@ -44,6 +44,7 @@ func NewRedshiftIAM(bulkerConfig bulker.Config) (bulker.Bulker, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
+	config.ClearDriverSettings()
 	config.Sanitize()
 
 	if config.Parameters == nil {

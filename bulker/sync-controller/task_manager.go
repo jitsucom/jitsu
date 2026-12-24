@@ -88,10 +88,11 @@ func (t *TaskManager) resolveSyncEntry(c *gin.Context, syncID string) (*SyncEntr
 	return WaitForSyncEntry(ctx, repo, syncID, parseUpdatedAtQuery(c))
 }
 
-// SpecHandler handles GET /spec?package=X&version=Y. No body.
+// SpecHandler handles GET /spec?package=X&version=Y&workspaceId=W. No body.
 func (t *TaskManager) SpecHandler(c *gin.Context) {
 	pc := PodCtx{
-		TaskType: "spec",
+		TaskType:    "spec",
+		WorkspaceID: c.Query("workspaceId"),
 		Inline: &InlinePayload{
 			Package: c.Query("package"),
 			Version: c.Query("version"),
@@ -105,7 +106,7 @@ func (t *TaskManager) SpecHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true, "taskId": ts.PodName})
 }
 
-// CheckHandler handles POST /check?package=X&version=Y&storageKey=Z body
+// CheckHandler handles POST /check?package=X&version=Y&storageKey=Z&workspaceId=W body
 // {source, destinationConfig?}. Source is the {package,version,authorized,credentials}
 // wrapper.
 func (t *TaskManager) CheckHandler(c *gin.Context) {
@@ -119,8 +120,9 @@ func (t *TaskManager) CheckHandler(c *gin.Context) {
 		return
 	}
 	pc := PodCtx{
-		TaskType:   "check",
-		StorageKey: c.Query("storageKey"),
+		TaskType:    "check",
+		WorkspaceID: c.Query("workspaceId"),
+		StorageKey:  c.Query("storageKey"),
 		Inline: &InlinePayload{
 			Package:           c.Query("package"),
 			Version:           c.Query("version"),
@@ -139,7 +141,7 @@ func (t *TaskManager) CheckHandler(c *gin.Context) {
 
 // DiscoverHandler handles POST /discover. Two modes:
 //   - sync-bound: ?syncId=X&updatedAt=T — syncctl looks up the SyncEntry.
-//   - inline:    ?package=X&version=Y body {source}
+//   - inline:    ?package=X&version=Y&workspaceId=W body {source}
 //
 // thenRun is intentionally not honored: when a sync needs schema refresh
 // before a run, the read Pod includes the discover step as an init container
@@ -148,13 +150,12 @@ func (t *TaskManager) CheckHandler(c *gin.Context) {
 func (t *TaskManager) DiscoverHandler(c *gin.Context) {
 	syncID := c.Query("syncId")
 	pc := PodCtx{
-		TaskType:    "discover",
-		WorkspaceID: c.Query("workspaceId"),
-		SyncID:      syncID,
-		TaskID:      c.Query("taskId"),
-		StorageKey:  c.Query("storageKey"),
-		StartedBy:   c.Query("startedBy"),
-		FullSync:    c.Query("fullSync"),
+		TaskType:   "discover",
+		SyncID:     syncID,
+		TaskID:     c.Query("taskId"),
+		StorageKey: c.Query("storageKey"),
+		StartedBy:  c.Query("startedBy"),
+		FullSync:   c.Query("fullSync"),
 	}
 	if syncID != "" {
 		entry, err := t.resolveSyncEntry(c, syncID)
@@ -167,7 +168,10 @@ func (t *TaskManager) DiscoverHandler(c *gin.Context) {
 			// timed-out-but-have-stale-entry — proceed with what we have.
 		}
 		pc.Entry = entry
+		// A sync-bound request cannot override its repository workspace.
+		pc.WorkspaceID = entry.WorkspaceID
 	} else {
+		pc.WorkspaceID = c.Query("workspaceId")
 		body := inlineRequestBody{}
 		if err := c.BindJSON(&body); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": err.Error()})
@@ -294,11 +298,11 @@ func (t *TaskManager) listenTaskStatus() {
 					err = t.failReverseWorker(st)
 				}
 			case "spec":
-				if st.Status == StatusCreateFailed || st.Status == StatusFailed || st.Status == StatusInitTimeout {
+				if failureCacheable(st) {
 					err = db.InsertSpecError(t.dbpool, st.Package, st.PackageVersion, st.StartedAtTime(), st.Error)
 				}
 			case "discover":
-				if st.Status == StatusCreateFailed || st.Status == StatusFailed || st.Status == StatusInitTimeout {
+				if failureCacheable(st) {
 					err = db.UpsertRunningCatalogStatus(t.dbpool, st.Package, st.PackageVersion, st.StorageKey, st.StartedAtTime(), "FAILED", st.Error)
 				} else if st.Status == StatusCreated {
 					err = db.UpsertCatalogStatus(t.dbpool, st.Package, st.PackageVersion, st.StorageKey, st.StartedAtTime(), "RUNNING", "")

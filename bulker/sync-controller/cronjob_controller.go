@@ -168,10 +168,12 @@ func (c *CronJobController) reconcile() {
 		if strings.TrimSpace(s.Schedule) == "" {
 			continue
 		}
-		if !c.reverse && !c.config.sourceImageAllowed(s.Source.Package) {
-			// left out of the desired set, so an existing CronJob for it is deleted too
-			c.Errorf("sync %s: image %q is not allowed by SYNC_ALLOWED_IMAGE_PREFIXES, no CronJob", s.ID, s.Source.Package)
-			continue
+		if !c.reverse {
+			if refusal, detail := c.config.connectorPolicyRefusal(s.Source.Package, s.Source.Version, s.Source.Credentials, true); refusal != "" {
+				// left out of the desired set, so an existing CronJob for it is deleted too
+				c.Errorf("sync %s: %s, no CronJob", s.ID, detail)
+				continue
+			}
 		}
 		desired[s.ID] = s
 	}
@@ -262,6 +264,7 @@ func (c *CronJobController) configHash(entry *SyncEntry) string {
 		Timezone    string          `json:"tz"`
 		SrcPkg      string          `json:"sp"`
 		SrcVer      string          `json:"sv"`
+		Authorized  bool            `json:"authorized,omitempty"`
 		SrcCfg      json.RawMessage `json:"sc"`
 		DestCfg     json.RawMessage `json:"dc"`
 		Options     json.RawMessage `json:"o"`
@@ -274,6 +277,7 @@ func (c *CronJobController) configHash(entry *SyncEntry) string {
 		Timezone:    entry.Timezone,
 		SrcPkg:      entry.Source.Package,
 		SrcVer:      entry.Source.Version,
+		Authorized:  entry.Source.Authorized,
 		SrcCfg:      entry.Source.Credentials,
 		DestCfg:     entry.Destination,
 		Options:     entry.Options,
@@ -348,8 +352,8 @@ func (c *CronJobController) deleteCronJob(syncID string) error {
 
 // upsertSecret creates or updates the per-CronJob Secret holding the source
 // config.json + destinationConfig.json that the Pod's containers consume.
-// File names match what sync-sidecar's ReadSideCar.loadDestinationConfig
-// expects at /config/destinationConfig.json.
+// oauth-refresh snapshots destinationConfig.json into a volume only the sidecar
+// reads (destinationConfigVolumeName); the source never sees it.
 func (c *CronJobController) upsertSecret(entry *SyncEntry) error {
 	name := c.secretName(entry.ID)
 	// /config/serviceConfig.json holds the Jitsu service config wrapper

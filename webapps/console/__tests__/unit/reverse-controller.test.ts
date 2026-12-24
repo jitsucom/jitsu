@@ -60,7 +60,8 @@ describe("Reverse ETL controller diagnostics", () => {
   it.each([401, 403])("explains HTTP %s authentication failures", async status => {
     const request = vi.fn<typeof fetch>().mockResolvedValue(new Response("private-token", { status }));
     const error = await requestReverseController(input, request).catch(e => e);
-    expect(error.message).toContain("SYNCCTL_AUTH_KEY");
+    expect(error.message).toContain("first key in SYNCCTL_AUTH_KEYS");
+    expect(error.message).toContain("if the list is unset, SYNCCTL_AUTH_KEY");
     expect(error.message).not.toContain("private-token");
   });
 

@@ -47,8 +47,8 @@
     "pg": "^8.18.0",
     "pg-cursor": "^2.17.0",
     "prom-client": "^15.1.3",
-    "semver": "^7.6.3",
-    "tar": "^7.5.24",
+    "semver": "^7.8.6",
+    "tar": "^8.1.10",
     "tslib": "catalog:",
     "undici": "^7.30.1",
     "zod": "^3.23.8",
@@ -74,6 +74,6 @@
     "tsx": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:",
-    "vite": "^6.4.4"
+    "vite": "^6.4.6"
   }
 }

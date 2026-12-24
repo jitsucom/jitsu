@@ -63,11 +63,19 @@ const ServerEnvSchema = ClientEnvSchema.extend({
   SYNCCTL_PORT: z.coerce.number().optional(),
   SYNCCTL_SERVICE_HOST: z.string().optional(),
 
-  // Authentication key for syncctl API calls
+  // The singular key is an opaque legacy credential. Only the plural setting is a list.
   SYNCCTL_AUTH_KEY: z.string().optional(),
+  SYNCCTL_AUTH_KEYS: z
+    .string()
+    .transform(value => value.split(","))
+    .pipe(z.array(z.string().trim().min(1)))
+    .optional(),
 
   // Enable/disable syncs feature globally
   SYNCS_ENABLED: z.string().default("false").transform(isTruish),
+  // Comma-separated namespaces (trailing slash) or full repositories. Denials override grants.
+  SYNC_ALLOWED_IMAGE_PREFIXES: z.string().optional(),
+  SYNC_DENIED_IMAGES: z.string().optional(),
 
   // Segment/RudderStack migration analyzer entry points (JITSU-131)
   MIGRATION_WIZARD_ENABLED: z.string().default("false").transform(isTruish),
@@ -257,6 +265,11 @@ const ServerEnvSchema = ClientEnvSchema.extend({
   // Google and email/password signups; GitHub is exempt (devs often have a
   // personal email on their GitHub account). See JITSU-70.
   LIMIT_PERSONAL_EMAILS: z.string().default("false").transform(isTruish),
+
+  // Reject new signups whose email domain is on the disposable-domain list
+  // (lib/server/disposable-email.ts). Applies to every login provider, GitHub
+  // included. Returning users are never affected.
+  LIMIT_DISPOSABLE_EMAILS: z.string().default("false").transform(isTruish),
 
   // Enable MIT-compliant mode (disables proprietary features)
   MIT_COMPLIANT: z.string().default("false").transform(isTruish),
@@ -511,6 +524,13 @@ export function getServerEnv(): ServerEnv {
 
   if (!result.data.ROTOR_URL && result.data.ROTOR_PORT && result.data.ROTOR_SERVICE_HOST) {
     result.data.ROTOR_URL = `http://${result.data.ROTOR_SERVICE_HOST}:${result.data.ROTOR_PORT}`;
+  }
+
+  // Outbound clients always send one key. Inbound requests can use any key during rotation.
+  if (result.data.SYNCCTL_AUTH_KEYS) {
+    result.data.SYNCCTL_AUTH_KEY = result.data.SYNCCTL_AUTH_KEYS[0];
+  } else if (result.data.SYNCCTL_AUTH_KEY) {
+    result.data.SYNCCTL_AUTH_KEYS = [result.data.SYNCCTL_AUTH_KEY];
   }
 
   if (!result.data.SYNCCTL_URL && result.data.SYNCCTL_PORT && result.data.SYNCCTL_SERVICE_HOST) {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jitsucom/bulker/jitsubase/appbase"
+	"github.com/jitsucom/bulker/jitsubase/logging"
 	"github.com/jitsucom/bulker/jitsubase/pg"
 	"github.com/jitsucom/bulker/jitsubase/safego"
 	"net/http"
@@ -29,6 +30,9 @@ func (a *Context) InitContext(settings *appbase.AppSettings) error {
 	err = appbase.InitAppConfig(a.config, settings)
 	if err != nil {
 		return err
+	}
+	for _, warning := range a.config.connectorPolicyWarnings() {
+		logging.Warnf("[connector-policy] %s", warning)
 	}
 	a.dbpool, err = pg.NewPGPool(a.config.DatabaseURL)
 	if err != nil {

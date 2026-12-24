@@ -1,0 +1,2 @@
+# Keep diffs usable by git apply even in core.autocrlf checkouts.
+patches/*.patch text eol=lf

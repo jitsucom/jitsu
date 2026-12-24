@@ -1,5 +1,6 @@
 import { createRoute } from "../../../lib/api";
 import { db } from "../../../lib/server/db";
+import { connectorImagePolicy } from "../../../lib/server/connector-images";
 import * as z from "zod";
 import { ConnectorPackageDbModel } from "../../../prisma/schema";
 import pick from "lodash/pick";
@@ -189,6 +190,7 @@ export default createRoute()
     const includeMeta = query.mode === "full" || query.mode == "meta";
     const includeIcons = query.mode === "full" || query.mode == "icons-only";
 
+    const { allowsPackage } = connectorImagePolicy();
     const sources: Partial<SourceType>[] = (await db.prisma().connectorPackage.findMany())
       .filter(
         c =>
@@ -232,6 +234,7 @@ export default createRoute()
         ),
         ...sources,
       ]
+        .filter(s => allowsPackage(s.packageId))
         .map(s => ({ ...s, sortIndex: sortIndexes[s.packageId!] || s.sortIndex }))
         .sort((a, b) => {
           const res = (b.sortIndex || 0) - (a.sortIndex || 0);

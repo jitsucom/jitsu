@@ -98,6 +98,14 @@ func runJitter() {
 func runQuotaCheck() {
 	consoleURL := strings.TrimRight(os.Getenv("CONSOLE_URL"), "/")
 	consoleToken := os.Getenv("CONSOLE_TOKEN")
+	secretMode := os.Getenv("SYNC_RUNTIME_SECRET_ENABLED") == "true"
+	// Reject bytes that net/http would report as a transport error. HTTP
+	// header values permit horizontal tabs but no other ASCII controls.
+	invalidHeader := strings.IndexFunc(consoleToken, func(r rune) bool { return r < 0x20 && r != '\t' || r == 0x7f }) >= 0
+	if secretMode && consoleURL != "" && (strings.TrimSpace(consoleToken) == "" || invalidHeader) {
+		logging.Errorf("[quota-check] CONSOLE_TOKEN is empty or contains control characters")
+		os.Exit(2)
+	}
 	if consoleURL == "" || consoleToken == "" {
 		logging.Warnf("[quota-check] CONSOLE_URL/CONSOLE_TOKEN unset; skipping quota check (fail-open)")
 		return
@@ -145,13 +153,13 @@ func runQuotaCheck() {
 		return
 	}
 	defer resp.Body.Close()
+	// A rotated Secret can reach this Pod before Console reloads the token.
+	// Reject that credential mismatch while preserving fail-open on outages.
+	if secretMode && resp.StatusCode == http.StatusUnauthorized {
+		logging.Errorf("[quota-check] Console rejected CONSOLE_TOKEN")
+		os.Exit(2)
+	}
 	body, _ := io.ReadAll(resp.Body)
-
-	// Contract: console always answers 200 with {ok, error, errorType} for a
-	// real verdict; anything else (401 auth failure, 5xx, etc.) is treated as
-	// fail-open. Only a parsed ok=false blocks the pod — every other case
-	// (non-200, unparseable body, ok=true) proceeds. Billing quota is advisory;
-	// an outage or misconfig must not paralyze syncs.
 	if resp.StatusCode != http.StatusOK {
 		logging.Warnf("[quota-check] non-200 status %d from console: %s — proceeding (fail-open)",
 			resp.StatusCode, strings.TrimSpace(string(body)))

@@ -30,7 +30,10 @@ import {
   removeMaskedValues,
 } from "./secrets";
 import { db } from "../server/db";
+import { isEEAvailable } from "../server/ee";
+import { assertConnectorImageAllowed } from "../server/connector-images";
 import { ConfigApiDeleteOptions } from "../useApi";
+import omit from "lodash/omit";
 import pick from "lodash/pick";
 
 const log = getServerLog("config-objects");
@@ -205,6 +208,14 @@ export const getConfigObjectType: (type: string) => Required<ConfigObjectType> =
   return { ...defaults, ...configType };
 };
 
+/**
+ * Removes the stored external id of an IAM destination, so that `inputFilter` sets the workspace id. Without it, a
+ * destination saved with another value could not be changed or tested at all.
+ */
+export function dropStoredExternalId<T extends object>(config: T): T {
+  return (config as any).authenticationMethod === "iam" ? (omit(config, "externalID") as T) : config;
+}
+
 const configObjectTypes: Record<string, ConfigObjectType> = {
   model: {
     schema: ModelConfig,
@@ -252,12 +263,21 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       const before = deepCopy(original);
       const merged = deepMerge(original, cleanedPatch);
       assertSecretsStayWithTarget(withSchemaDefaults("destination", before), patch, merged, secretPaths);
-      return merged;
+      const { externalID } = patch as any;
+      return externalID && externalID !== (before as any).externalID ? merged : dropStoredExternalId(merged);
     },
 
-    inputFilter: async (obj: DestinationConfig, context) => {
+    inputFilter: async (obj: DestinationConfig, context, workspace) => {
       if (context === "create" && obj.provisioned) {
         throw new ApiError(`Can't create provisioned destination through API (${obj.id})`, { status: 403 });
+      }
+      if ((obj as any).authenticationMethod === "iam") {
+        // The external id proves to AWS that the role was granted to this workspace, so it can't be chosen freely
+        const externalID = (obj as any).externalID;
+        if (externalID && externalID !== workspace.id) {
+          throw new ApiError(`External ID must be the workspace id (${workspace.id})`, { status: 400 });
+        }
+        obj = { ...obj, externalID: workspace.id } as DestinationConfig;
       }
       // Remove masked values
       const secretPaths = getDestinationSecretPaths(obj.destinationType);
@@ -433,6 +453,7 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
       return merged;
     },
     inputFilter: async (obj: ServiceConfig) => {
+      assertConnectorImageAllowed(obj);
       // Remove masked values
       const secretPaths = await getServiceSecretPaths(obj.package, obj.version);
       return removeMaskedValues(obj, secretPaths);
@@ -443,6 +464,12 @@ const configObjectTypes: Record<string, ConfigObjectType> = {
   },
   "custom-image": {
     schema: ConnectorImageConfig,
+    inputFilter: async obj => {
+      if (isEEAvailable()) {
+        throw new ApiError("Custom connector images are disabled.", { status: 403 });
+      }
+      return obj;
+    },
   },
   domain: {
     schema: WorkspaceDomain,

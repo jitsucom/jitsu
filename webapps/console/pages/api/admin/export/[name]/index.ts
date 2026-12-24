@@ -205,6 +205,12 @@ const StreamConfig = z
   .passthrough()
   .catch({});
 
+// The external id of IAM destinations is always the workspace id. Saving enforces it, but rows
+// written before that check, or directly to the database, may hold another value.
+function bindExternalId<T extends Record<string, unknown>>(config: T, workspaceId: string): T {
+  return config.authenticationMethod === "iam" ? { ...config, externalID: workspaceId } : config;
+}
+
 function dateMax(...dates: (Date | undefined)[]): Date | undefined {
   return dates.reduce((acc, d) => (d && (!acc || d.getTime() > acc.getTime()) ? d : acc), undefined);
 }
@@ -433,7 +439,10 @@ async function exportBulkerConnections(writer: Writer) {
         }
         const coreDestinationType = getCoreDestinationTypeNonStrict(destinationType);
         if (coreDestinationType?.usesBulker || coreDestinationType?.hybrid) {
-          const credentials: Record<string, unknown> = omit(toConfig, "destinationType", "type", "name");
+          const credentials: Record<string, unknown> = bindExternalId(
+            omit(toConfig, "destinationType", "type", "name"),
+            workspace.id
+          );
           if (destinationType === "clickhouse") {
             if (typeof data.clickhouseSettings === "string") {
               const extraParams = Object.fromEntries(
@@ -526,7 +535,7 @@ async function exportBulkerConnections(writer: Writer) {
                 deduplicate: true,
               },
               updatedAt: updatedAt,
-              credentials: omit(parsedConfig, "destinationType", "type", "name"),
+              credentials: bindExternalId(omit(parsedConfig, "destinationType", "type", "name"), workspace.id),
             })
           );
         }
@@ -1377,7 +1386,7 @@ function exportSyncEntity({
   updatedAt,
   workspace,
 }: Pick<LinkRow, "data" | "from" | "id" | "to" | "updatedAt" | "workspace">) {
-  let destinationConfig: Record<string, unknown> = { ...asRecord(to.config) };
+  let destinationConfig: Record<string, unknown> = bindExternalId({ ...asRecord(to.config) }, workspace.id);
   const destinationType = ObjectConfig.parse(to.config).destinationType;
   const coreDestinationType = getCoreDestinationTypeNonStrict(destinationType);
   if (!coreDestinationType) {

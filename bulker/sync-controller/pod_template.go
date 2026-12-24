@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/distribution/reference"
 	"os"
 	"regexp"
 	"strconv"
@@ -123,7 +124,14 @@ func (c *PodCtx) SourceWrapperJSON() ([]byte, error) {
 		return json.Marshal(c.Entry.Source)
 	}
 	if c.Inline != nil && len(c.Inline.Source) > 0 {
-		return c.Inline.Source, nil
+		// Rebuild the inline wrapper instead of forwarding the caller's bytes: decoded with exact keys (the last of
+		// duplicate keys wins) and encoded again, it carries exactly one "credentials", the value the policies checked
+		// (sourceCredentials). Scheduled runs already re-encode their wrapper from the parsed SyncSourceConfig above.
+		var wrapper map[string]json.RawMessage
+		if err := json.Unmarshal(c.Inline.Source, &wrapper); err != nil || wrapper == nil {
+			return nil, fmt.Errorf("inline source config is not a JSON object")
+		}
+		return json.Marshal(wrapper)
 	}
 	return nil, fmt.Errorf("PodCtx has no source config to materialize")
 }
@@ -146,6 +154,36 @@ func (c *PodCtx) needsConfigSecret() bool {
 	return c.TaskType != "spec"
 }
 
+// needsDestinationConfig reports whether the sidecar delivers to a destination and so needs its config.
+// Only read does; spec, check and discover never touch the destination.
+func (c *PodCtx) needsDestinationConfig() bool {
+	return c.TaskType == "read"
+}
+
+const (
+	destinationConfigVolumeName = "destination-config"
+	destinationConfigDir        = "/destination-config"
+	destinationConfigFile       = "destinationConfig.json"
+)
+
+const (
+	destinationGuardContainerName = "destination-guard"
+	// sharedDestinationConfigPath is where an oauth-refresh older than DESTINATION_CONFIG_PATH writes the destination
+	// config. In a Pod from this template, the file must never exist.
+	sharedDestinationConfigPath = "/shared/" + destinationConfigFile
+	// destinationGuardTerminationLog is Kubernetes' default termination message path, set explicitly because the
+	// guard writes to it: the task record copies a terminated container's message (accumulatePodStatus).
+	destinationGuardTerminationLog = "/dev/termination-log"
+)
+
+// sidecarImagePullPolicy is shared by every container that runs the sidecar image. oauth-refresh writes the
+// destination snapshot and the sidecar reads it, so with a mutable tag they must not run different cached versions.
+const sidecarImagePullPolicy = v1.PullAlways
+
+// destinationConfigPathEnv tells oauth-refresh where to write the destination config snapshot and the sidecar where
+// to read it. Without it (a template from before this variable), both use /shared/destinationConfig.json.
+var destinationConfigPathEnv = v1.EnvVar{Name: "DESTINATION_CONFIG_PATH", Value: destinationConfigDir + "/" + destinationConfigFile}
+
 // needsAdmission reports whether the admission init container (quota +
 // lease) should run. Only `read` gates on admission — spec/check/discover
 // are independent of per-sync leasing & quota.
@@ -157,6 +195,13 @@ func (c *PodCtx) needsAdmission() bool {
 // Lease in the background. Only read holds a lease.
 func (c *PodCtx) needsLeaseRenewal() bool {
 	return c.TaskType == "read"
+}
+
+// needsKubernetesAPI reports whether any container of the Pod calls the
+// Kubernetes API: admission acquires the lease, the sidecar renews and
+// releases it. Only then does the Pod get a ServiceAccount token.
+func (c *PodCtx) needsKubernetesAPI() bool {
+	return c.needsAdmission() || c.needsLeaseRenewal()
 }
 
 // needsLoadCatalogState reports whether the load-catalog-state init runs.
@@ -265,15 +310,51 @@ func (c *Config) syncFastShutdownEnabled(syncID string) bool {
 // sourceImageAllowed reports whether a connector image may be started. With SYNC_ALLOWED_IMAGE_PREFIXES unset every
 // image is allowed.
 func (c *Config) sourceImageAllowed(pkg string) bool {
+	// One meaning everywhere: the same rules connectorPolicyRefusal applies (see imageAllowed).
 	if strings.TrimSpace(c.SyncAllowedImagePrefixes) == "" {
 		return true
 	}
-	for _, prefix := range strings.Split(c.SyncAllowedImagePrefixes, ",") {
-		if prefix = strings.TrimSpace(prefix); prefix != "" && strings.HasPrefix(pkg, prefix) {
-			return true
-		}
+	named, err := reference.ParseNormalizedNamed(strings.ToLower(strings.TrimSpace(pkg)))
+	if err != nil {
+		return false
 	}
-	return false
+	if named, err = canonicalizeNamed(named); err != nil {
+		return false
+	}
+	return c.imageAllowed(named)
+}
+
+// syncCredential projects exactly one controller key into a trusted container.
+// Unconfigured optional credentials stay empty. Never fall back to plaintext.
+func (c *Config) syncCredential(name, key, value string) v1.EnvVar {
+	// A missing token after an envFrom refresh would silently disable quota checks.
+	required := name == "DATABASE_URL" || name == "CONSOLE_TOKEN"
+	if c.SyncRuntimeSecret == "" || (value == "" && !required) {
+		// Kubelet expands literals against previous env entries, including user options.
+		return v1.EnvVar{Name: name, Value: k8sEscape(value)}
+	}
+	return v1.EnvVar{Name: name, ValueFrom: &v1.EnvVarSource{
+		SecretKeyRef: &v1.SecretKeySelector{
+			LocalObjectReference: v1.LocalObjectReference{Name: c.SyncRuntimeSecret},
+			Key:                  key,
+		},
+	}}
+}
+
+// Used for optional credentials and keys validated by init containers.
+// Waiting in kubelet for a missing init key can outlast the admission lease.
+func optionalKeyRef(env v1.EnvVar) v1.EnvVar {
+	if env.ValueFrom != nil {
+		env.ValueFrom.SecretKeyRef.Optional = ptr.To(true)
+	}
+	return env
+}
+
+func (c *Config) syncDatabaseEnv() v1.EnvVar {
+	if c.SidecarDatabaseURL != "" {
+		return c.syncCredential("DATABASE_URL", "SYNCCTL_SIDECAR_DATABASE_URL", c.SidecarDatabaseURL)
+	}
+	return c.syncCredential("DATABASE_URL", "SYNCCTL_DATABASE_URL", c.DatabaseURL)
 }
 
 // buildSyncPodTemplate is the single source of truth for the autonomous
@@ -286,8 +367,13 @@ func (c *Config) sourceImageAllowed(pkg string) bool {
 func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplateSpec {
 	opts := pc.Options()
 	pkg, ver, storageKey := pc.PackageRef()
+	// The Pod pulls the canonical reference the connector policies approved (connectorPolicyRefusal runs before any
+	// Pod or CronJob is built), never the original "<package>:<version>" string, so the runtime cannot read a spelling
+	// differently from the policies. For every image in use this is the same string as before.
 	sourceImage := fmt.Sprintf("%s:%s", pkg, ver)
-	databaseURL := utils.NvlString(c.SidecarDatabaseURL, c.DatabaseURL)
+	if named, err := parseConnectorReference(pkg, ver); err == nil {
+		sourceImage = connectorImage(named)
+	}
 
 	configMount := v1.VolumeMount{Name: "config", MountPath: "/config"}
 	sharedMount := v1.VolumeMount{Name: "shared", MountPath: "/shared"}
@@ -302,8 +388,10 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		workspaceID = pc.Entry.WorkspaceID
 	}
 	fromID := ""
+	authorized := false
 	if pc.Entry != nil {
 		fromID = pc.Entry.FromID
+		authorized = pc.Entry.Source.Authorized
 	} else if pc.Inline != nil && len(pc.Inline.Source) > 0 {
 		// Inline check/discover: pull `id` out of the source-config wrapper so
 		// oauth-refresh can fetch the Nango connection (`sync-source.${FROM_ID}`).
@@ -316,6 +404,11 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		if err := json.Unmarshal(pc.Inline.Source, &src); err == nil {
 			fromID = src.ID
 		}
+		// Match the exact key used by runOAuthRefresh. Struct decoding folds case.
+		var wrapper map[string]json.RawMessage
+		if json.Unmarshal(pc.Inline.Source, &wrapper) == nil {
+			_ = json.Unmarshal(wrapper["authorized"], &authorized)
+		}
 	}
 	startedBy := pc.startedByOrDefault()
 
@@ -327,11 +420,14 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		{Name: "PACKAGE", Value: pkg},
 		{Name: "PACKAGE_VERSION", Value: ver},
 		{Name: "STORAGE_KEY", Value: storageKey},
-		{Name: "DATABASE_URL", Value: databaseURL},
 		{Name: "KUBE_NAMESPACE", Value: c.KubernetesNamespace},
 		{Name: "POD_NAME", ValueFrom: &v1.EnvVarSource{FieldRef: &v1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
 		{Name: "LOG_LEVEL", Value: c.LogLevel},
 		{Name: "DB_LOG_LEVEL", Value: c.DBLogLevel},
+	}
+
+	if c.SyncRuntimeSecret != "" {
+		baseEnv = append(baseEnv, v1.EnvVar{Name: "SYNC_RUNTIME_SECRET_ENABLED", Value: "true"})
 	}
 
 	// TASK_ID env: for cron reads the descriptor's TaskID is empty by design
@@ -358,38 +454,76 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		admissionEnv := append([]v1.EnvVar{}, baseEnv...)
 		admissionEnv = append(admissionEnv,
 			v1.EnvVar{Name: "CONSOLE_URL", Value: c.ConsoleURL},
-			v1.EnvVar{Name: "CONSOLE_TOKEN", Value: c.ConsoleToken},
 			v1.EnvVar{Name: "JITTER_MAX_SECONDS", Value: strconv.Itoa(jitterMax)},
 			taskIDEnv,
 			v1.EnvVar{Name: "STARTED_BY", Value: startedBy},
 		)
+		if strings.TrimRight(c.ConsoleURL, "/") != "" {
+			admissionEnv = append(admissionEnv, c.syncCredential("CONSOLE_TOKEN", "SYNCCTL_CONSOLE_TOKEN", c.ConsoleToken))
+		}
 		initContainers = append(initContainers, v1.Container{
-			Name:      "admission",
-			Image:     c.SidecarImage,
-			Command:   []string{"/app/sidecar", "admission"},
-			Env:       admissionEnv,
-			Resources: smallResources(),
+			Name:            "admission",
+			Image:           c.SidecarImage,
+			ImagePullPolicy: sidecarImagePullPolicy,
+			Command:         []string{"/app/sidecar", "admission"},
+			Env:             admissionEnv,
+			VolumeMounts:    []v1.VolumeMount{serviceAccountTokenMount},
+			Resources:       smallResources(),
 		})
 	}
 
 	if pc.needsOauthRefresh() {
 		// oauth-refresh: reads /config/serviceConfig.json, unwraps `credentials`
 		// (calling Nango first when authorized=true) and writes the airbyte
-		// config to /shared/config.json. Also copies /config/destinationConfig.json
-		// to /shared/destinationConfig.json when present.
+		// config to /shared/config.json. For reads it also snapshots
+		// destinationConfig.json into the private destination volume
+		// (DESTINATION_CONFIG_PATH), never into /shared, which the source mounts.
 		oauthEnv := append([]v1.EnvVar{}, baseEnv...)
-		oauthEnv = append(oauthEnv,
-			v1.EnvVar{Name: "NANGO_API_HOST", Value: c.NangoAPIHost},
-			v1.EnvVar{Name: "NANGO_SECRET_KEY", Value: c.NangoSecretKey},
-			v1.EnvVar{Name: "GOOGLE_ADS_DEVELOPER_TOKEN", Value: c.GoogleAdsDeveloperToken},
-		)
+		// A scheduled Job can see a newer source Secret than its template.
+		// Let oauth-refresh decide from the mounted config at startup.
+		if (pc.Cron || authorized) && c.NangoAPIHost != "" && c.NangoSecretKey != "" {
+			oauthEnv = append(oauthEnv,
+				v1.EnvVar{Name: "NANGO_API_HOST", Value: c.NangoAPIHost},
+				optionalKeyRef(c.syncCredential("NANGO_SECRET_KEY", "SYNCCTL_NANGO_SECRET_KEY", c.NangoSecretKey)),
+			)
+			if pkg == "airbyte/source-google-ads" {
+				oauthEnv = append(oauthEnv, optionalKeyRef(c.syncCredential("GOOGLE_ADS_DEVELOPER_TOKEN", "SYNCCTL_GOOGLE_ADS_DEVELOPER_TOKEN", c.GoogleAdsDeveloperToken)))
+			}
+		}
+		oauthMounts := []v1.VolumeMount{configMount, sharedMount}
+		if pc.needsDestinationConfig() {
+			oauthEnv = append(oauthEnv, destinationConfigPathEnv)
+			oauthMounts = append(oauthMounts, v1.VolumeMount{Name: destinationConfigVolumeName, MountPath: destinationConfigDir})
+		}
 		initContainers = append(initContainers, v1.Container{
-			Name:         "oauth-refresh",
-			Image:        c.SidecarImage,
-			Command:      []string{"/app/sidecar", "oauth-refresh"},
-			Env:          oauthEnv,
-			VolumeMounts: []v1.VolumeMount{configMount, sharedMount},
-			Resources:    smallResources(),
+			Name:            "oauth-refresh",
+			Image:           c.SidecarImage,
+			ImagePullPolicy: sidecarImagePullPolicy,
+			Command:         []string{"/app/sidecar", "oauth-refresh"},
+			Env:             oauthEnv,
+			VolumeMounts:    oauthMounts,
+			Resources:       smallResources(),
+		})
+	}
+
+	if pc.needsDestinationConfig() {
+		// destination-guard: fail the Pod, before any container runs the connector image, if the destination config
+		// was written to /shared. Only an oauth-refresh from a sidecar image older than this template does that (it
+		// ignores DESTINATION_CONFIG_PATH). Failing closed turns that version mismatch into a visible error instead
+		// of a sync that succeeds while the connector can read the destination's credentials.
+		// It runs on the sidecar image, which already sees /shared, and mounts /shared read-only: the check needs no
+		// other image or write access next to the source's credentials. The message goes to the termination log too,
+		// which the task record keeps after the Pod is deleted.
+		initContainers = append(initContainers, v1.Container{
+			Name:            destinationGuardContainerName,
+			Image:           c.SidecarImage,
+			ImagePullPolicy: sidecarImagePullPolicy,
+			Command: []string{"sh", "-c", fmt.Sprintf(
+				`if [ -e %[1]s ]; then msg="ERROR: %[1]s exists: the sidecar image (%[2]s) is older than syncctl and does not support DESTINATION_CONFIG_PATH. Update the sidecar image."; echo "$msg" >&2; echo "$msg" > %[3]s; exit 1; fi`,
+				sharedDestinationConfigPath, c.SidecarImage, destinationGuardTerminationLog)},
+			TerminationMessagePath: destinationGuardTerminationLog,
+			VolumeMounts:           []v1.VolumeMount{{Name: sharedMount.Name, MountPath: sharedMount.MountPath, ReadOnly: true}},
+			Resources:              smallResources(),
 		})
 	}
 
@@ -419,14 +553,15 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		} else if pc.Inline != nil {
 			optionsJSON = string(pc.Inline.Options)
 		}
-		loadEnv = append(loadEnv, v1.EnvVar{Name: "OPTIONS_JSON", Value: optionsJSON})
+		loadEnv = append(loadEnv, v1.EnvVar{Name: "OPTIONS_JSON", Value: optionsJSON}, optionalKeyRef(c.syncDatabaseEnv()))
 		initContainers = append(initContainers, v1.Container{
-			Name:         "load-catalog-state",
-			Image:        c.SidecarImage,
-			Command:      []string{"/app/sidecar", "load-catalog-state"},
-			Env:          loadEnv,
-			VolumeMounts: []v1.VolumeMount{configMount, sharedMount},
-			Resources:    smallResources(),
+			Name:            "load-catalog-state",
+			Image:           c.SidecarImage,
+			ImagePullPolicy: sidecarImagePullPolicy,
+			Command:         []string{"/app/sidecar", "load-catalog-state"},
+			Env:             loadEnv,
+			VolumeMounts:    []v1.VolumeMount{configMount, sharedMount},
+			Resources:       smallResources(),
 		})
 	}
 
@@ -476,19 +611,23 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		)
 		// Optional AWS credentials passthrough (kept from the legacy reactive
 		// path — some destinations rely on it).
-		if v := envOrEmpty("AWS_ACCESS_KEY_ID"); v != "" {
-			sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "AWS_ACCESS_KEY_ID", Value: v})
-		}
-		if v := envOrEmpty("AWS_SECRET_ACCESS_KEY"); v != "" {
-			sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "AWS_SECRET_ACCESS_KEY", Value: v})
+		for _, key := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"} {
+			if v := envOrEmpty(key); v != "" {
+				sidecarEnv = append(sidecarEnv, optionalKeyRef(c.syncCredential(key, key, v)))
+			}
 		}
 		if v := envOrEmpty("AWS_DEFAULT_REGION"); v != "" {
 			sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "AWS_DEFAULT_REGION", Value: v})
 		}
 	}
 	if c.ClickhouseURL != "" || c.ClickhouseHost != "" {
+		password := c.syncCredential("CLICKHOUSE_PASSWORD", "SYNCCTL_CLICKHOUSE_PASSWORD", c.ClickhousePassword)
 		if c.ClickhouseURL != "" {
-			sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "CLICKHOUSE_URL", Value: c.ClickhouseURL})
+			// A password in the URL takes precedence over the separate key.
+			if parsed, err := utils.ParseClickhouseURL(c.ClickhouseURL); err == nil && parsed.Password != "" {
+				password = optionalKeyRef(password)
+			}
+			sidecarEnv = append(sidecarEnv, c.syncCredential("CLICKHOUSE_URL", "SYNCCTL_CLICKHOUSE_URL", c.ClickhouseURL))
 		}
 		if c.ClickhouseHost != "" {
 			sidecarEnv = append(sidecarEnv, v1.EnvVar{Name: "CLICKHOUSE_HOST", Value: c.ClickhouseHost})
@@ -496,10 +635,14 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		sidecarEnv = append(sidecarEnv,
 			v1.EnvVar{Name: "CLICKHOUSE_DATABASE", Value: c.ClickhouseDatabase},
 			v1.EnvVar{Name: "CLICKHOUSE_USERNAME", Value: c.ClickhouseUsername},
-			v1.EnvVar{Name: "CLICKHOUSE_PASSWORD", Value: c.ClickhousePassword},
+			password,
 			v1.EnvVar{Name: "CLICKHOUSE_SSL", Value: fmt.Sprintf("%t", c.ClickhouseSSL)},
 		)
 	}
+
+	// Kubernetes expands earlier environment variables in later literal values.
+	// Keep credentials after all user-supplied options, including FUNCTIONS_ENV.
+	sidecarEnv = append(sidecarEnv, c.syncDatabaseEnv())
 
 	taskDescriptor := pc.taskDescriptor()
 	annotations := taskDescriptor.ExtractAnnotations()
@@ -517,6 +660,11 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		labelManagedBy:  managedByValue,
 		labelAppName:    appLabel,
 	}
+	// The controller chooses the task type. The source payload must never
+	// grant a spec pod the private database access required by checks.
+	if pc.Inline != nil {
+		labels["jitsu.com/sync-task"] = pc.TaskType
+	}
 	if syncID != "" {
 		labels[labelSyncID] = syncID
 	}
@@ -527,6 +675,9 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 	volumes := []v1.Volume{
 		{Name: "shared", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}},
 		{Name: "pipes", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}},
+	}
+	if pc.needsKubernetesAPI() {
+		volumes = append(volumes, serviceAccountTokenVolume())
 	}
 	if pc.needsConfigSecret() && secretName != "" {
 		volumes = append(volumes, v1.Volume{
@@ -540,6 +691,17 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 	// In all cases the sidecar reads pipes and persists results.
 	sourceVolumeMounts := []v1.VolumeMount{sharedMount, pipesMount}
 	sidecarVolumeMounts := []v1.VolumeMount{sharedMount, pipesMount}
+	if pc.needsLeaseRenewal() {
+		sidecarVolumeMounts = append(sidecarVolumeMounts, serviceAccountTokenMount)
+	}
+	if pc.needsDestinationConfig() {
+		// A private snapshot of the destination config: oauth-refresh copies it from the Secret at Pod start, and only
+		// the sidecar reads it. An emptyDir, not the Secret itself, so an in-place Secret update during the run cannot
+		// change the destination of a read that has already started. The source and discover containers never mount it.
+		volumes = append(volumes, v1.Volume{Name: destinationConfigVolumeName, VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}})
+		sidecarVolumeMounts = append(sidecarVolumeMounts, v1.VolumeMount{Name: destinationConfigVolumeName, MountPath: destinationConfigDir, ReadOnly: true})
+		sidecarEnv = append(sidecarEnv, destinationConfigPathEnv)
+	}
 
 	sourceCommand := pc.sourceCommand()
 	if sourceCommand != "" && c.syncFastShutdownEnabled(syncID) {
@@ -565,7 +727,7 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		{
 			Name:            "sidecar",
 			Image:           c.SidecarImage,
-			ImagePullPolicy: v1.PullAlways,
+			ImagePullPolicy: sidecarImagePullPolicy,
 			Env:             sidecarEnv,
 			VolumeMounts:    sidecarVolumeMounts,
 			Resources:       sidecarResources(),
@@ -593,7 +755,8 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 			RestartPolicy:                 v1.RestartPolicyNever,
 			ShareProcessNamespace:         ptr.To(false),
 			TerminationGracePeriodSeconds: ptr.To(int64(c.ContainerGraceShutdownSeconds)),
-			ServiceAccountName:            c.PodsServiceAccount,
+			ServiceAccountName:            c.syncPodServiceAccount(&pc),
+			AutomountServiceAccountToken:  ptr.To(false),
 			NodeSelector:                  parseNodeSelector(c.KubernetesNodeSelector),
 			InitContainers:                initContainers,
 			Containers:                    containers,
@@ -642,4 +805,39 @@ func (c *PodCtx) taskDescriptor() TaskDescriptor {
 // of Config because these are deploy-time injected, not configured.
 func envOrEmpty(name string) string {
 	return os.Getenv(name)
+}
+
+// The sync pod does not automount its ServiceAccount token: Kubernetes would
+// put it in every container, connector images included, where any file-reading
+// connector could return it. Only admission (lease acquire) and the sidecar
+// of a read (lease renew/release) call the Kubernetes API, so only they mount
+// it, and spec/check/discover Pods get no token at all.
+const (
+	serviceAccountTokenVolumeName = "sa-token"
+	serviceAccountTokenPath       = "/var/run/secrets/kubernetes.io/serviceaccount"
+	// Must stay 3607, the value kubelet uses for the automounted token. The API
+	// server extends tokens requested with exactly this lifetime (GKE: to about a
+	// year), and the sidecar reads the token once and reuses it for runs that
+	// can last hours. Any other value would make lease renewal fail after it.
+	serviceAccountTokenExpirationSeconds = 3607
+)
+
+var serviceAccountTokenMount = v1.VolumeMount{Name: serviceAccountTokenVolumeName, MountPath: serviceAccountTokenPath, ReadOnly: true}
+
+// serviceAccountTokenVolume reproduces the automounted kube-api-access volume:
+// token, cluster CA and namespace at their usual file names.
+func serviceAccountTokenVolume() v1.Volume {
+	return v1.Volume{Name: serviceAccountTokenVolumeName, VolumeSource: v1.VolumeSource{Projected: &v1.ProjectedVolumeSource{
+		DefaultMode: ptr.To(int32(0o644)),
+		Sources: []v1.VolumeProjection{
+			{ServiceAccountToken: &v1.ServiceAccountTokenProjection{Path: "token", ExpirationSeconds: ptr.To(int64(serviceAccountTokenExpirationSeconds))}},
+			{ConfigMap: &v1.ConfigMapProjection{
+				LocalObjectReference: v1.LocalObjectReference{Name: "kube-root-ca.crt"},
+				Items:                []v1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}},
+			}},
+			{DownwardAPI: &v1.DownwardAPIProjection{Items: []v1.DownwardAPIVolumeFile{
+				{Path: "namespace", FieldRef: &v1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.namespace"}},
+			}}},
+		},
+	}}}
 }
