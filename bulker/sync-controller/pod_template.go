@@ -624,14 +624,11 @@ func buildSyncPodTemplate(c *Config, pc PodCtx, secretName string) v1.PodTemplat
 		username := c.syncCredential("CLICKHOUSE_USERNAME", "SYNCCTL_CLICKHOUSE_USERNAME", c.ClickhouseUsername)
 		password := c.syncCredential("CLICKHOUSE_PASSWORD", "SYNCCTL_CLICKHOUSE_PASSWORD", c.ClickhousePassword)
 		if c.ClickhouseURL != "" {
-			// GetClickhouseConfig falls back to each separate key independently.
-			if parsed, err := utils.ParseClickhouseURL(c.ClickhouseURL); err == nil {
-				if parsed.Username != "" {
-					username = optionalKeyRef(username)
-				}
-				if parsed.Password != "" {
-					password = optionalKeyRef(password)
-				}
+			// The runtime URL can gain a username after the template is rendered.
+			// Let the sidecar resolve the current URL before using the fallback.
+			username = optionalKeyRef(username)
+			if parsed, err := utils.ParseClickhouseURL(c.ClickhouseURL); err == nil && parsed.Password != "" {
+				password = optionalKeyRef(password)
 			}
 			sidecarEnv = append(sidecarEnv, c.syncCredential("CLICKHOUSE_URL", "SYNCCTL_CLICKHOUSE_URL", c.ClickhouseURL))
 		}

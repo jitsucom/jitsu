@@ -129,9 +129,10 @@ func TestSyncRuntimeSecretOverrides(t *testing.T) {
 		url                                string
 		usernameOptional, passwordOptional bool
 	}{
-		{"https://host/db", false, false},
+		// A runtime URL may supply a username after the controller renders the pod.
+		{"https://host/db", true, false},
 		{"https://user@host/db", true, false},
-		{"https://:marker-password@host/db", false, true},
+		{"https://:marker-password@host/db", true, true},
 		{"https://user:marker-password@host/db", true, true},
 	} {
 		cfg.ClickhouseURL = tc.url

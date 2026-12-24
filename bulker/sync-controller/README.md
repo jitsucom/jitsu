@@ -135,7 +135,9 @@ Set `SYNCCTL_SYNC_RUNTIME_SECRET` to a Secret in the sync pod namespace. Supply 
 | Sidecar with ClickHouse logging | `SYNCCTL_CLICKHOUSE_USERNAME`, `SYNCCTL_CLICKHOUSE_PASSWORD`, `SYNCCTL_CLICKHOUSE_URL` when configured |
 | Read sidecar with optional AWS credentials | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
 
-Before upgrading a controller that uses a runtime Secret, add the configured ClickHouse username to that Secret under `SYNCCTL_CLICKHOUSE_USERNAME`. A username or password in the URL takes precedence over its corresponding key. Wait for the controller to reconcile existing CronJobs and for Jobs with inline usernames to finish before changing credentials. Update both keys in one Secret revision. Running containers keep the values they started with.
+Before upgrading a controller that uses a runtime Secret, add the configured ClickHouse username to that Secret under `SYNCCTL_CLICKHOUSE_USERNAME`. With a host alone, the configured username key is required. With a URL, the sidecar uses the URL username first, then the optional username key, then `default`. A password in the URL takes precedence over a separate password.
+
+Wait for the controller to reconcile existing CronJobs and for Jobs with inline usernames to finish before changing credentials. Update both keys in one Secret revision. Running containers keep the values they started with.
 
 The source and discovery containers receive no platform Secret references. OAuth refresh still prepares the connector's own credentials in its configuration. Reverse ETL uses the separate `SYNCCTL_REVERSE_RUNTIME_SECRET`.
 
