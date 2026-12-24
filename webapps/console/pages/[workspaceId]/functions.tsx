@@ -1,4 +1,4 @@
-import { PaidFeatureNotice } from "../../components/Billing/PaidFeatureGate";
+import { PaidEditorGate, PaidFeatureNotice } from "../../components/Billing/PaidFeatureGate";
 import { useEntitlements } from "../../lib/entitlements";
 import { useConfigObjectList } from "../../lib/store";
 import { WorkspacePageLayout } from "../../components/PageLayout/WorkspacePageLayout";
@@ -60,7 +60,7 @@ const FunctionsList: React.FC<{}> = () => {
   const workspace = useWorkspace();
   const access = useEntitlements();
   const functions = useConfigObjectList("function");
-  if (router.query.id && access.paidFeatures !== true) {
+  if (router.query.id && access.paidFeatures === false) {
     const existing = functions.find(f => f.id === router.query.id && f.kind !== "profile");
     return (
       <div className="space-y-4 overflow-auto p-4">
@@ -156,10 +156,13 @@ const FunctionsList: React.FC<{}> = () => {
       );
     },
   };
-  return (
-    <>
-      <ConfigEditor {...(config as any)} />
-    </>
+  const editor = <ConfigEditor {...(config as any)} />;
+  return router.query.id ? (
+    <PaidEditorGate key={workspace.id + ":" + router.query.id} access={access} feature="Functions">
+      {editor}
+    </PaidEditorGate>
+  ) : (
+    editor
   );
 };
 

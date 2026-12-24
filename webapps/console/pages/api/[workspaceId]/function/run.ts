@@ -43,16 +43,21 @@ export const api: Api = {
       }),
       result: resultType,
     },
-    handle: async ({ user, query, body }) => {
-      return debugService().runFunction(user, query.workspaceId, {
-        functionId: body.functionId,
-        functionName: body.functionName,
-        code: body.code,
-        event: body.event,
-        variables: body.variables,
-        store: body.store,
-        userAgent: body.userAgent,
-      });
+    handle: async ({ user, query, body, req }) => {
+      return debugService().runFunction(
+        user,
+        query.workspaceId,
+        {
+          functionId: body.functionId,
+          functionName: body.functionName,
+          code: body.code,
+          event: body.event,
+          variables: body.variables,
+          store: body.store,
+          userAgent: body.userAgent,
+        },
+        req
+      );
     },
   },
 };

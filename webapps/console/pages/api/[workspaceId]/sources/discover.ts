@@ -32,13 +32,18 @@ export const route = createRoute()
     }),
     result: resultType,
   })
-  .handler(async ({ user, query }) => {
+  .handler(async ({ user, query, req }) => {
     try {
-      return await syncService().discoverStreams(user, query.workspaceId, {
-        serviceId: query.serviceId,
-        refresh: isTruish(query.refresh),
-        force: isTruish(query.force),
-      });
+      return await syncService().discoverStreams(
+        user,
+        query.workspaceId,
+        {
+          serviceId: query.serviceId,
+          refresh: isTruish(query.refresh),
+          force: isTruish(query.force),
+        },
+        req
+      );
     } catch (e) {
       // The service 404s on an unknown service; this route has always answered
       // 200 { ok: false, error } and the pollers expect that.

@@ -1,4 +1,5 @@
-import { SyncEditorGate } from "../../components/Billing/PaidFeatureGate";
+import { useEntitlements } from "../../lib/entitlements";
+import { PaidEditorGate } from "../../components/Billing/PaidFeatureGate";
 import { WorkspacePageLayout } from "../../components/PageLayout/WorkspacePageLayout";
 import { ConfigEditor, ConfigEditorProps } from "../../components/ConfigObjectEditor/ConfigEditor";
 import { ServiceConfig } from "../../lib/schema";
@@ -81,6 +82,7 @@ const ConnectionsHint: React.FC<{ connections: any[]; service: ServiceConfig }> 
 };
 
 const ServicesList: React.FC<{}> = () => {
+  const access = useEntitlements();
   const workspace = useWorkspace();
 
   const [showCatalog, setShowCatalog] = useQueryStringState<boolean>("showCatalog", {
@@ -270,9 +272,9 @@ const ServicesList: React.FC<{}> = () => {
   };
   if (router.query.id) {
     return (
-      <SyncEditorGate>
+      <PaidEditorGate key={workspace.id + ":" + router.query.id} access={access} feature="Syncs">
         <ConfigEditor {...(config as any)} />
-      </SyncEditorGate>
+      </PaidEditorGate>
     );
   }
   return (

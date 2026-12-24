@@ -42,7 +42,24 @@ export function PaidFeatureNotice({ access, feature }: { access: Access; feature
   );
 }
 
-export function SyncEditorGate({ children }: React.PropsWithChildren) {
-  const access = useEntitlements();
-  return access.paidFeatures === true ? <>{children}</> : <PaidFeatureNotice access={access} feature="Syncs" />;
+// Key this boundary by workspace and document. Preserve an open draft during
+// a transient lookup failure, without mounting an editor on unverified access.
+export function PaidEditorGate({
+  access,
+  feature,
+  children,
+}: React.PropsWithChildren<{ access: Access; feature: "Syncs" | "Functions" }>) {
+  const [opened, setOpened] = React.useState(false);
+  const allowed = access.paidFeatures;
+  React.useEffect(() => {
+    if (allowed !== null) setOpened(allowed);
+  }, [allowed]);
+  return (
+    <>
+      <PaidFeatureNotice access={access} feature={feature} />
+      {(allowed || (allowed === null && opened)) && (
+        <div style={{ display: allowed ? "contents" : "none" }}>{children}</div>
+      )}
+    </>
+  );
 }

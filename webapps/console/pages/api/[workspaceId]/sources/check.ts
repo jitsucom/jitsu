@@ -19,11 +19,16 @@ export default createRoute()
     body: ServiceConfig,
     result: resultType,
   })
-  .handler(async ({ user, query, body }) => {
-    return syncService().triggerSourceCheck(user, query.workspaceId, {
-      config: body,
-      storageKey: query.storageKey,
-    });
+  .handler(async ({ user, query, body, req }) => {
+    return syncService().triggerSourceCheck(
+      user,
+      query.workspaceId,
+      {
+        config: body,
+        storageKey: query.storageKey,
+      },
+      req
+    );
   })
   .GET({
     auth: true,

@@ -179,10 +179,11 @@ export class DebugService {
       variables?: any;
       store?: any;
       userAgent?: string;
-    }
+    },
+    req?: NextApiRequest
   ): Promise<FunctionRunResult> {
     await verifyAccessWithRole(user, workspaceId, "editEntities");
-    await assertPaidAccess(user, workspaceId, "Functions");
+    await assertPaidAccess(user, workspaceId, "Functions", req);
     let code = opts.code;
     let functionName = opts.functionName;
     if (code === undefined) {
@@ -234,10 +235,11 @@ export class DebugService {
       version?: number;
       store?: any;
       userAgent?: string;
-    }
+    },
+    req?: NextApiRequest
   ): Promise<FunctionRunResult> {
     await verifyAccessWithRole(user, workspaceId, "editEntities");
-    await assertPaidAccess(user, workspaceId, "Functions");
+    await assertPaidAccess(user, workspaceId, "Functions", req);
     const pb = await this.prisma.profileBuilder.findFirst({
       where: { id: opts.profileBuilderId, workspaceId, deleted: false },
       include: { functions: { include: { function: true } } },

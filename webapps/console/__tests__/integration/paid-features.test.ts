@@ -1,3 +1,4 @@
+import { FunctionsConnectionOptions } from "../../lib/schema/destinations";
 import { beforeEach, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { server } from "./support/msw";
@@ -58,13 +59,14 @@ it("allows unrelated edits after downgrade while rejecting new Function attachme
   const dest = await prisma.configurationObject.create({
     data: { workspaceId, type: "destination", config: { name: "d", destinationType: "webhook" } },
   });
-  const fn = { functionId: "udf.abc" };
+  const fn = { functionId: "udf.abc", enabled: true, metadata: { version: 2 } };
   const body = { fromId: stream.id, toId: dest.id, type: "push", data: { functions: [fn] } };
   await expect(config.upsertLink(user, workspaceId, body)).rejects.toMatchObject(denied);
   plan("starter");
   const { id } = await config.upsertLink(user, workspaceId, body);
   plan("free");
-  await config.upsertLink(user, workspaceId, { ...body, id, data: { ...body.data, disabled: false } });
+  const parsed = FunctionsConnectionOptions.parse(body.data);
+  await config.upsertLink(user, workspaceId, { ...body, id, data: { ...parsed, disabled: false } });
   await expect(config.updateLink(user, workspaceId, id, { data: { functions: [fn, fn] } })).rejects.toMatchObject(
     denied
   );
@@ -166,4 +168,35 @@ it("rejects a Free manual rerun before cancelling any running task", async () =>
   expect(await prisma.source_task.findUnique({ where: { task_id: task.task_id } })).toMatchObject({
     status: "RUNNING",
   });
+});
+
+it("uses the verified Firebase session for browser requests without a service token", async () => {
+  const {
+    user,
+    workspace: { id },
+  } = await seedWorkspace();
+  vi.stubEnv("EE_API_SERVICE_TOKEN", undefined);
+  const browser = { ...user, authType: "firebase" as const };
+  const req = { cookies: { "jitsu-auth": "test-session" } } as any;
+  server.use(
+    http.get("http://ee.test.local/api/billing/settings", ({ request }) => {
+      if (request.headers.get("x-fb-auth") !== "test-session") return new HttpResponse(null, { status: 401 });
+      return HttpResponse.json({ ok: true, subscriptionStatus: { planId: "free" } });
+    })
+  );
+  const sync = new SyncService(deps());
+  const debug = new DebugService(deps());
+  await expect(
+    sync.getConnectorSpec(browser, id, { package: "airbyte/source-github", version: "1" }, req)
+  ).rejects.toMatchObject(denied);
+  await expect(sync.triggerSourceCheck(browser, id, { serviceId: "s" }, req)).rejects.toMatchObject(denied);
+  await expect(sync.discoverStreams(browser, id, { serviceId: "s" }, req)).rejects.toMatchObject(denied);
+  await expect(sync.resetSyncState(browser, id, { syncId: "s" }, req)).rejects.toMatchObject(denied);
+  await expect(sync.setSyncState(browser, id, { syncId: "s", stream: "x", state: {} }, req)).rejects.toMatchObject(
+    denied
+  );
+  await expect(debug.runFunction(browser, id, { functionId: "f", event: {} }, req)).rejects.toMatchObject(denied);
+  await expect(debug.runProfileBuilder(browser, id, { profileBuilderId: "p", events: [] }, req)).rejects.toMatchObject(
+    denied
+  );
 });

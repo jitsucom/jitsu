@@ -143,7 +143,10 @@ export type PropertyUI = {
 export type SchemaUI = Record<string, PropertyUI>;
 
 export const FunctionsConnectionOptions = z.object({
-  functions: z.array(z.object({ functionId: z.string(), functionOptions: z.any().optional() })).optional(),
+  // Preserve runtime metadata on stored attachments when an unrelated option is edited.
+  functions: z
+    .array(z.object({ functionId: z.string(), functionOptions: z.any().optional() }).passthrough())
+    .optional(),
   functionsEnv: z.record(z.string()).optional(),
   debugTill: z.string().optional(),
 });

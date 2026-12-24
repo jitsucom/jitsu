@@ -1,4 +1,5 @@
-import { SyncEditorGate } from "../../../components/Billing/PaidFeatureGate";
+import { useEntitlements } from "../../../lib/entitlements";
+import { PaidFeatureNotice } from "../../../components/Billing/PaidFeatureGate";
 import { WorkspacePageLayout } from "../../../components/PageLayout/WorkspacePageLayout";
 import React, { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/router";
@@ -19,7 +20,9 @@ function StateEditor() {
   const links = useConfigObjectLinks({ withData: true });
   const workspace = useWorkspace();
   const role = useWorkspaceRole();
-  const canEdit = role.editEntities;
+  const access = useEntitlements();
+  const paid = access.paidFeatures === true;
+  const canEdit = paid && role.editEntities;
 
   const existingLink = requireDefined(
     router.query.id ? links.find(link => link.id === router.query.id) : undefined,
@@ -96,7 +99,7 @@ function StateEditor() {
   }, [router.query.id, workspace.id]);
 
   useEffect(() => {
-    if (catalog) {
+    if (!paid || catalog) {
       return;
     }
     let cancelled = false;
@@ -120,6 +123,7 @@ function StateEditor() {
               return;
             }
             await new Promise(resolve => setTimeout(resolve, 2000));
+            if (cancelled) return;
             const resp = await rpc(`/api/${workspace.id}/sources/discover?serviceId=${existingLink.fromId}`);
             if (!resp.pending) {
               if (typeof resp.error !== "undefined") {
@@ -144,7 +148,7 @@ function StateEditor() {
     return () => {
       cancelled = true;
     };
-  }, [workspace.id, existingLink.fromId, refreshCatalog, catalog]);
+  }, [paid, workspace.id, existingLink.fromId, refreshCatalog, catalog]);
 
   return (
     <div className="max-w-5xl grow">
@@ -157,7 +161,23 @@ function StateEditor() {
           <div className={"text-lg"}>Saved states</div>
         </div>
         <div className={`w-full h-full flex flex-col border rounded`}>
-          {loadingCatalog || loadingState ? (
+          {!paid ? (
+            <>
+              {access.paidFeatures === null && <PaidFeatureNotice access={access} feature="Syncs" />}
+              {loadingState ? (
+                <LoadingAnimation />
+              ) : Object.keys(state).length ? (
+                Object.entries(state).map(([name, cursor]) => (
+                  <div key={name} className="border-b p-3">
+                    <h3>{name}</h3>
+                    <pre className="overflow-auto">{cursor}</pre>
+                  </div>
+                ))
+              ) : (
+                <div className="p-3">No saved states</div>
+              )}
+            </>
+          ) : loadingCatalog || loadingState ? (
             <LoadingAnimation
               className={"h-96"}
               title={"Loading connector catalog..."}
@@ -306,9 +326,7 @@ const StorePage = () => {
   return (
     <WorkspacePageLayout>
       <div className="flex justify-center">
-        <SyncEditorGate>
-          <StateEditor />
-        </SyncEditorGate>
+        <StateEditor />
       </div>
     </WorkspacePageLayout>
   );

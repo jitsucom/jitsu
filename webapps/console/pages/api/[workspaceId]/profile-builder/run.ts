@@ -44,16 +44,21 @@ export const api: Api = {
       }),
       result: resultType,
     },
-    handle: async ({ user, query, body }) => {
-      return debugService().runProfileBuilder(user, query.workspaceId, {
-        profileBuilderId: body.id,
-        events: body.events,
-        code: body.code,
-        settings: body.settings,
-        version: body.version,
-        store: body.store,
-        userAgent: body.userAgent,
-      });
+    handle: async ({ user, query, body, req }) => {
+      return debugService().runProfileBuilder(
+        user,
+        query.workspaceId,
+        {
+          profileBuilderId: body.id,
+          events: body.events,
+          code: body.code,
+          settings: body.settings,
+          version: body.version,
+          store: body.store,
+          userAgent: body.userAgent,
+        },
+        req
+      );
     },
   },
 };

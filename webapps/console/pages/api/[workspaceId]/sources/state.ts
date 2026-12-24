@@ -30,11 +30,11 @@ export default createRoute()
     body: z.object({}).passthrough().optional(),
     result: resultType,
   })
-  .handler(async ({ user, query, body }) => {
+  .handler(async ({ user, query, body, req }) => {
     const { workspaceId, syncId, stream } = query;
     if (!body || Object.keys(body).length === 0) {
-      return syncService().resetSyncState(user, workspaceId, { syncId, stream });
+      return syncService().resetSyncState(user, workspaceId, { syncId, stream }, req);
     }
-    return syncService().setSyncState(user, workspaceId, { syncId, stream, state: body });
+    return syncService().setSyncState(user, workspaceId, { syncId, stream, state: body }, req);
   })
   .toNextApiHandler();

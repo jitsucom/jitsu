@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import React from "react";
+import { PaidEditorGate } from "../../components/Billing/PaidFeatureGate";
 import { afterEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ServicesCatalog } from "../../components/ServicesCatalog/ServicesCatalog";
@@ -80,4 +81,33 @@ it("opens the last selected connector exactly once when a pending lookup confirm
   rerender(catalog());
   expect(setup).toHaveBeenCalledOnce();
   expect(setup).toHaveBeenCalledWith("airbyte", "airbyte/source-shopify", undefined);
+});
+
+it("keeps an open draft hidden during billing failure and restores it after retry", () => {
+  const editor = (paidFeatures: boolean | null) =>
+    React.createElement(
+      PaidEditorGate,
+      {
+        access: {
+          ...access,
+          paidFeatures,
+          failed: paidFeatures === null,
+          customDomains: null,
+          identityStitching: null,
+        },
+        feature: "Functions",
+      },
+      React.createElement("input")
+    );
+  const { rerender } = render(editor(null));
+  expect(screen.queryByRole("textbox")).toBeNull();
+  rerender(editor(true));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "draft" } });
+  rerender(editor(null));
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.getByText("Retry")).toBeTruthy();
+  rerender(editor(true));
+  expect((screen.getByRole("textbox") as HTMLInputElement).value).toBe("draft");
+  rerender(editor(false));
+  expect(screen.queryByRole("textbox", { hidden: true })).toBeNull();
 });
