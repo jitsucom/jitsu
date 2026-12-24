@@ -5,14 +5,16 @@ import { afterEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ServicesCatalog } from "../../components/ServicesCatalog/ServicesCatalog";
 
-const access = vi.hoisted(() => ({
+const access = {
+  customDomains: null,
+  identityStitching: null,
+  failed: false,
   functions: false,
   syncs: false as boolean | null,
   disabledBySettings: [] as ("Functions" | "Syncs")[],
   loading: false,
   retry: vi.fn(),
-}));
-vi.mock("../../lib/entitlements", () => ({ useEntitlements: () => access }));
+};
 vi.mock("../../lib/context", () => ({
   useWorkspace: () => ({ slugOrId: "workspace", featuresEnabled: [] }),
   useAppConfig: () => ({}),
@@ -42,7 +44,7 @@ afterEach(() => {
 it("keeps the Free catalog searchable and shows the upgrade notice only on selection", () => {
   access.syncs = false;
   const setup = vi.fn();
-  render(React.createElement(ServicesCatalog, { onClick: setup }));
+  render(React.createElement(ServicesCatalog, { access, onClick: setup }));
   expect(screen.getByText("Shopify")).toBeTruthy();
   fireEvent.change(screen.getByPlaceholderText(/Search/), { target: { value: "github" } });
   expect(screen.queryByText("Shopify")).toBeNull();
@@ -58,7 +60,7 @@ it("shows a workspace denial instead of an upgrade when Syncs are explicitly dis
   access.syncs = false;
   access.functions = true;
   const setup = vi.fn();
-  render(React.createElement(ServicesCatalog, { onClick: setup }));
+  render(React.createElement(ServicesCatalog, { access, onClick: setup }));
   expect(screen.queryByText(/Syncs are disabled/)).toBeNull();
   fireEvent.click(screen.getByText("GitHub"));
   expect(screen.getByText(/Syncs are disabled/)).toBeTruthy();
@@ -69,7 +71,7 @@ it("shows a workspace denial instead of an upgrade when Syncs are explicitly dis
 it("continues setup for a Free workspace with only Syncs enabled", () => {
   access.syncs = true;
   const setup = vi.fn();
-  render(React.createElement(ServicesCatalog, { onClick: setup }));
+  render(React.createElement(ServicesCatalog, { access, onClick: setup }));
   fireEvent.click(screen.getByText("GitHub"));
   expect(setup).toHaveBeenCalledWith("airbyte", "airbyte/source-github", undefined);
   expect(screen.queryByText(/paid plan/)).toBeNull();
@@ -78,7 +80,7 @@ it("continues setup for a Free workspace with only Syncs enabled", () => {
 it("offers a retry instead of an upgrade if the plan cannot be verified", () => {
   access.syncs = null;
   const setup = vi.fn();
-  render(React.createElement(ServicesCatalog, { onClick: setup }));
+  render(React.createElement(ServicesCatalog, { access, onClick: setup }));
   fireEvent.click(screen.getByText("GitHub"));
   fireEvent.click(screen.getByText("Retry"));
   expect(access.retry).toHaveBeenCalledOnce();
@@ -90,7 +92,7 @@ it("opens the last selected connector exactly once when a pending lookup confirm
   access.syncs = null;
   access.loading = true;
   const setup = vi.fn();
-  const catalog = () => React.createElement(ServicesCatalog, { onClick: setup });
+  const catalog = () => React.createElement(ServicesCatalog, { access, onClick: setup });
   const { rerender } = render(catalog());
   fireEvent.click(screen.getByText("GitHub"));
   fireEvent.click(screen.getByText("Shopify"));
@@ -109,7 +111,7 @@ it("drops a pending selection even while the dismissed catalog is still mounted"
   access.loading = true;
   const setup = vi.fn();
   const session = new AbortController();
-  const catalog = (signal: AbortSignal) => React.createElement(ServicesCatalog, { onClick: setup, signal });
+  const catalog = (signal: AbortSignal) => React.createElement(ServicesCatalog, { access, onClick: setup, signal });
   const { rerender } = render(catalog(session.signal));
   fireEvent.click(screen.getByText("GitHub"));
   session.abort();

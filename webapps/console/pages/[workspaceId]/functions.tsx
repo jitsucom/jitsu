@@ -58,7 +58,7 @@ export const FunctionTitle: React.FC<{
 const FunctionsList: React.FC<{}> = () => {
   const router = useRouter();
   const workspace = useWorkspace();
-  const access = useEntitlements();
+  const access = useEntitlements(!!router.query.id);
   const functions = useConfigObjectList("function");
   if (router.query.id && access.functions === false) {
     const existing = functions.find(f => f.id === router.query.id && f.kind !== "profile");

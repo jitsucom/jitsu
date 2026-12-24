@@ -9,7 +9,7 @@ import {
   hasIdentityStitching,
   IDENTITY_STITCHING_FUNCTION_ID,
 } from "../shared/plan-features";
-import { eeAuthHeadersOrServiceToken, getEeConnection, isEEAvailable, serviceTokenHeaders } from "./ee";
+import { eeAuthHeadersOrServiceToken, getEeServerConnection, isEEAvailable, serviceTokenHeaders } from "./ee";
 
 const log = getLog("plan-gate");
 
@@ -41,7 +41,7 @@ const PLAN_UNVERIFIED = "Could not verify your subscription plan. Please try aga
 /** Billing settings for a workspace, straight from ee-api. Fails closed. */
 async function fetchPlan(workspaceId: string, user: SessionUser, req?: NextApiRequest) {
   try {
-    const settings: any = await rpc(`${getEeConnection().host}api/billing/settings`, {
+    const settings: any = await rpc(`${getEeServerConnection().host}api/billing/settings`, {
       method: "GET",
       query: { workspaceId, email: user.email },
       headers: {

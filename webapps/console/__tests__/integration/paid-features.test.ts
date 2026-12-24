@@ -212,6 +212,9 @@ it("allows one Free feature at a time and checks paid denials on existing object
     workspace: { id },
   } = await seedWorkspace();
   const config = new ConfigObjectsService(deps());
+  // Only the internal address has a billing handler. Public access is unavailable.
+  vi.stubEnv("EE_CONNECTION_INTERNAL", "http://ee.test.local/");
+  vi.stubEnv("EE_CONNECTION", "https://public-billing.example.com/");
   const fn = { name: "Map", code: "export default event => event" };
   const service = { name: "GitHub", package: "airbyte/source-github", version: "1", credentials: {} };
   const generate = { generateId: true };

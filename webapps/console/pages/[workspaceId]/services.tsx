@@ -82,7 +82,6 @@ const ConnectionsHint: React.FC<{ connections: any[]; service: ServiceConfig }> 
 };
 
 const ServicesList: React.FC<{}> = () => {
-  const access = useEntitlements();
   const workspace = useWorkspace();
 
   // Ant keeps the catalog mounted with its previous props during the exit animation.
@@ -92,6 +91,7 @@ const ServicesList: React.FC<{}> = () => {
     ...serialization.bool,
   });
   const router = useRouter();
+  const access = useEntitlements(showCatalog || !!router.query.id);
   const appconfig = useAppConfig();
   const links = useConfigObjectLinks();
 
@@ -304,6 +304,7 @@ const ServicesList: React.FC<{}> = () => {
         footer={null}
       >
         <ServicesCatalog
+          access={access}
           signal={catalogSession.signal}
           onClick={async (packageType, packageId, version) => {
             await setShowCatalog(false).then(() =>

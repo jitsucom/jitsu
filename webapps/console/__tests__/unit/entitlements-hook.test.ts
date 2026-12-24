@@ -32,6 +32,22 @@ describe("the real entitlement hook and query", () => {
     });
     await waitFor(() => expect(result.current.customDomains).toBe(false));
   });
+  it("checks the plan again when an action reopens after an admin grant", async () => {
+    const client = new QueryClient();
+    const { result, rerender } = renderHook((open: boolean) => useEntitlements(open), {
+      initialProps: false,
+      wrapper: ({ children }: any) => React.createElement(QueryClientProvider, { client }, children),
+    });
+    transport.rpc.mockResolvedValueOnce({ syncs: false, functions: false });
+    rerender(true);
+    await waitFor(() => expect(result.current.syncs).toBe(false));
+    rerender(false);
+    transport.rpc.mockResolvedValueOnce({ syncs: true, functions: false });
+    rerender(true);
+    expect(result.current.syncs).toBeNull();
+    await waitFor(() => expect(result.current.syncs).toBe(true));
+    expect(result.current.functions).toBe(false);
+  });
   it("keeps errors unknown and retries to a partial grant", async () => {
     transport.rpc.mockRejectedValueOnce(new Error("offline"));
     const { result } = mount();

@@ -1,5 +1,5 @@
 import { PaidFeatureNotice } from "../Billing/PaidFeatureGate";
-import { useEntitlements } from "../../lib/entitlements";
+import type { WorkspaceEntitlementsResult } from "../../lib/entitlements";
 import styles from "./ServicesCatalog.module.css";
 
 import { FaDatabase, FaDocker } from "react-icons/fa";
@@ -64,14 +64,14 @@ export function getServiceIcon(source: SourceType, icons: Record<string, string>
 }
 
 export const ServicesCatalog: React.FC<{
+  access: WorkspaceEntitlementsResult;
   signal?: AbortSignal;
   onClick: (packageType, packageId: string, version?: string) => void;
-}> = ({ signal, onClick }) => {
+}> = ({ access, signal, onClick }) => {
   const { data, isLoading, error } = useApi<{ sources: SourceType[] }>(`/api/sources?mode=meta`);
   const customImages = useConfigObjectList("custom-image");
   const sourcesIconsLoader = useApi<{ sources: SourceType[] }>(`/api/sources?mode=icons-only`);
   const workspace = useWorkspace();
-  const access = useEntitlements();
   const [selection, setSelection] = React.useState<{ source: SourceType; signal?: AbortSignal } | null>(null);
   const selected = selection?.signal === signal ? selection?.source : null;
   // The catalog may load before billing. Keep the latest click through a lookup or retry.

@@ -155,6 +155,7 @@ type UseApiOpts<Req, Res, Query> = {
   queryType?: ZodType<Query>;
   method?: string;
   mockResponse?: Res;
+  enabled?: boolean;
   // Re-fetch the resource on this interval (ms). Useful for endpoints whose
   // value can change underneath the app without user interaction — e.g.
   // `/api/app-config` (maintenance descriptor mounted via ConfigMap).
@@ -193,6 +194,7 @@ export function useApi<Res = any, Req = any, Query extends Record<string, any> =
       return zodParsed.data;
     },
     {
+      enabled: opts?.enabled ?? true,
       retry: false,
       cacheTime: 0,
       staleTime: 0,
