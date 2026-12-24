@@ -85,6 +85,8 @@ const ServicesList: React.FC<{}> = () => {
   const access = useEntitlements();
   const workspace = useWorkspace();
 
+  // Ant keeps the catalog mounted with its previous props during the exit animation.
+  const [catalogSession, setCatalogSession] = React.useState(() => new AbortController());
   const [showCatalog, setShowCatalog] = useQueryStringState<boolean>("showCatalog", {
     defaultValue: false,
     ...serialization.bool,
@@ -227,6 +229,7 @@ const ServicesList: React.FC<{}> = () => {
       }
     },
     addAction: () => {
+      setCatalogSession(new AbortController());
       setShowCatalog(true);
     },
     editorTitle: (obj: ServiceConfig, isNew: boolean, meta) => {
@@ -294,10 +297,14 @@ const ServicesList: React.FC<{}> = () => {
         open={showCatalog}
         style={{ minWidth: 1000 }}
         width="90vw"
-        onCancel={() => setShowCatalog(false)}
+        onCancel={() => {
+          catalogSession.abort();
+          setShowCatalog(false);
+        }}
         footer={null}
       >
         <ServicesCatalog
+          signal={catalogSession.signal}
           onClick={async (packageType, packageId, version) => {
             await setShowCatalog(false).then(() =>
               router.push(

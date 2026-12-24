@@ -68,9 +68,9 @@ const scheduleOptions = [
     minuteFrequency: 1,
   },
   {
+    // The server checks the entered expression on save.
     label: "Custom",
     value: "custom",
-    minuteFrequency: 0,
   },
 ];
 
@@ -704,6 +704,7 @@ function SyncEditor({
               billing.enabled &&
               !billing.loading &&
               typeof billing.settings.maximumSyncFrequency !== "undefined" &&
+              minuteFrequency !== undefined &&
               minuteFrequency < billing.settings.maximumSyncFrequency;
             return {
               ...rest,
@@ -734,7 +735,11 @@ function SyncEditor({
         ),
         component: (
           <div className="w-80">
-            <Input value={syncOptions.schedule} onChange={e => updateOptions({ schedule: e.target.value })} />
+            <Input
+              disabled={!canEdit}
+              value={syncOptions.schedule}
+              onChange={e => updateOptions({ schedule: e.target.value })}
+            />
           </div>
         ),
       });

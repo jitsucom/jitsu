@@ -221,8 +221,12 @@ export const ServiceEditor: React.FC<ServiceEditorProps> = props => {
           okText: "Save anyway",
           okType: "danger",
           cancelText: "Cancel",
-          onOk: () => {
-            _save(testRes.error);
+          onOk: async () => {
+            try {
+              await _save(testRes.error);
+            } catch (error) {
+              feedbackError("Can't save service", { error });
+            }
           },
         });
         return;

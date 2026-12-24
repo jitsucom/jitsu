@@ -104,6 +104,25 @@ it("opens the last selected connector exactly once when a pending lookup confirm
   expect(setup).toHaveBeenCalledWith("airbyte", "airbyte/source-shopify", undefined);
 });
 
+it("drops a pending selection even while the dismissed catalog is still mounted", () => {
+  access.syncs = null;
+  access.loading = true;
+  const setup = vi.fn();
+  const session = new AbortController();
+  const catalog = (signal: AbortSignal) => React.createElement(ServicesCatalog, { onClick: setup, signal });
+  const { rerender } = render(catalog(session.signal));
+  fireEvent.click(screen.getByText("GitHub"));
+  session.abort();
+  access.syncs = true;
+  access.loading = false;
+  rerender(catalog(session.signal));
+  rerender(catalog(new AbortController().signal));
+  expect(setup).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("Shopify"));
+  expect(setup).toHaveBeenCalledOnce();
+  expect(setup).toHaveBeenCalledWith("airbyte", "airbyte/source-shopify", undefined);
+});
+
 it("keeps an open draft hidden during billing failure and restores it after retry", () => {
   const editor = (functions: boolean | null) =>
     React.createElement(
