@@ -45,7 +45,7 @@ import { useBilling } from "../Billing/BillingProvider";
 import { useAppConfig, useWorkspace, useWorkspaceRole } from "../../lib/context";
 import { ErrorCard } from "../GlobalError/GlobalError";
 import type { PresetColorType, PresetStatusColorType } from "antd/es/_util/colors";
-import { get, getConfigApi } from "../../lib/useApi";
+import { get, getConfigApi, useApi } from "../../lib/useApi";
 import { useConfigObjectList, useStoreReload } from "../../lib/store";
 import { DestinationSelector } from "../Selectors/DestinationSelector";
 import { NumberEditor } from "../ConfigObjectEditor/Editors";
@@ -143,7 +143,9 @@ const Header: React.FC<{ status: ProfileBuilderStatus | "loading" | "locked"; pb
     <div className="flex items-center gap-2 mb-4">
       <h3 className="text-3xl">Profile Builder</h3>
       <Tag className="text-2xl" color={"blue"} rootClassName="cursor-pointer">
-        <Tooltip title={statusDetails.documentation}>
+        <Tooltip
+          title={status === "locked" ? "Saved profiles are read-only on the Free plan." : statusDetails.documentation}
+        >
           <div className="flex justify-between gap-2 items-center">
             <div className="w-4 h-4">{statusDetails.icon}</div>
             <div className="text-lg">{statusDetails.title}</div>
@@ -698,7 +700,57 @@ export function ProfileBuilderPage() {
       <PaidEditorGate key={workspace.id} access={access} feature="Functions">
         <ProfileBuilderEditor />
       </PaidEditorGate>
+      {access.paidFeatures === false && <SavedProfiles />}
     </WorkspacePageLayout>
+  );
+}
+
+// Keep the read path separate from the editor, which bootstraps a builder
+// when none exists. Show only non-secret settings and saved source text.
+function SavedProfiles() {
+  const workspace = useWorkspace();
+  const { data, error, isLoading } = useApi(`/api/${workspace.id}/config/profile-builder`);
+  if (error) return <ErrorCard error={error} />;
+  if (isLoading) return <span role="status">Loading saved profiles…</span>;
+  return (
+    <div className="space-y-4 overflow-auto py-4">
+      {data?.profileBuilders?.map(pb => {
+        const options = pb.connectionOptions ?? {};
+        const settings = {
+          destinationId: pb.destinationId,
+          tableName: options.tableName,
+          profileWindow: options.profileWindow,
+          functions: Array.isArray(options.functions) ? options.functions.map(f => f?.functionId) : undefined,
+          variables: Object.keys(options.variables ?? {}),
+        };
+        return (
+          <section key={pb.id} className="space-y-2">
+            <h3 className="font-bold">{pb.name}</h3>
+            <h4>Settings</h4>
+            <pre className="overflow-auto">{JSON.stringify(settings, null, 2)}</pre>
+            {pb.functions?.map(({ functionId, function: fn }) => {
+              const { code, draft } = fn?.config ?? {};
+              return (
+                <div key={functionId}>
+                  {code && (
+                    <>
+                      <h4>Published code</h4>
+                      <pre className="overflow-auto">{code}</pre>
+                    </>
+                  )}
+                  {draft && draft !== code && (
+                    <>
+                      <h4>Saved draft</h4>
+                      <pre className="overflow-auto">{draft}</pre>
+                    </>
+                  )}
+                </div>
+              );
+            })}
+          </section>
+        );
+      })}
+    </div>
   );
 }
 
