@@ -11,7 +11,7 @@ function credentials(scope: "MAINTENANCE" | "CUTOFF") {
   if (username === undefined && password === undefined) {
     return { username: chConfig.username, password: chConfig.password };
   }
-  if (!username || !password) {
+  if (!username || password === undefined) {
     throw new Error(`Set both CLICKHOUSE_${scope}_USERNAME and CLICKHOUSE_${scope}_PASSWORD`);
   }
   return { username, password };
@@ -34,11 +34,15 @@ export const clickhouse = createConsoleClickHouseClient(180000, {
   password: chConfig.password,
 });
 
-export function createMaintenanceClient(timeout = 180000) {
-  return createConsoleClickHouseClient(timeout, credentials("MAINTENANCE"));
-}
+const maintenanceClients = new Map<number, ReturnType<typeof createConsoleClickHouseClient>>();
 
-export const maintenanceClickhouse = createMaintenanceClient();
+export function getMaintenanceClient(timeout = 180000) {
+  const existing = maintenanceClients.get(timeout);
+  if (existing) return existing;
+  const client = createConsoleClickHouseClient(timeout, credentials("MAINTENANCE"));
+  maintenanceClients.set(timeout, client);
+  return client;
+}
 
 // Never embed the maintenance login into dictionary DDL.
 export function cutoffCredentials() {

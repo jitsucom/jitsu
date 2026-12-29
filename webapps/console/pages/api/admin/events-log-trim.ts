@@ -5,16 +5,12 @@
 import { ClickHouseError, type ClickHouseSettings } from "@clickhouse/client";
 import { createRoute, getUser, verifyAdmin } from "../../../lib/api";
 import { stopwatch, getClickhouseConfig } from "juava";
-import { createMaintenanceClient, maintenanceClickhouse as clickhouse } from "../../../lib/server/clickhouse";
+import { getMaintenanceClient } from "../../../lib/server/clickhouse";
 import dayjs from "dayjs";
 import { getServerLog } from "../../../lib/server/log";
 import { getServerEnv } from "../../../lib/server/serverEnv";
 
 const log = getServerLog("events-log-trim");
-
-// The full ordered scan can take several minutes. Give its server-side deadline
-// time to return an error before the HTTP client gives up.
-const cutoffClient = createMaintenanceClient(9 * 60_000);
 
 const cutoffScanSettings = {
   optimize_read_in_order: 1,
@@ -24,7 +20,9 @@ const cutoffScanSettings = {
   max_execution_time: 480,
 };
 
-async function getCutoffScanSettings(): Promise<ClickHouseSettings> {
+async function getCutoffScanSettings(
+  cutoffClient: ReturnType<typeof getMaintenanceClient>
+): Promise<ClickHouseSettings> {
   // External servers can lack a setting or restrict the values this user may set.
   const result = await cutoffClient.query({
     query: "SELECT name, value, min, max, readonly FROM system.settings WHERE name IN {names:Array(String)}",
@@ -76,6 +74,9 @@ export default createRoute()
     }
     log.atInfo().log(`Trimming events log`);
     const serverEnv = getServerEnv();
+    const clickhouse = getMaintenanceClient();
+    // Allow the server-side scan deadline to expire before the HTTP timeout.
+    const cutoffClient = getMaintenanceClient(9 * 60_000);
     const metricsCluster = serverEnv.CLICKHOUSE_METRICS_CLUSTER || serverEnv.CLICKHOUSE_CLUSTER;
     // Backtick-quote the cluster name: the k8s metrics cluster is `jitsu-cluster`
     // (the Altinity CRD forbids underscores), and an unquoted hyphen breaks the
@@ -147,7 +148,10 @@ export default createRoute()
             query_params: { offset: eventsLogSize - 1 },
             clickhouse_settings: { ...settings, wait_end_of_query: 1 },
           });
-        const settings: ClickHouseSettings = { ...(await getCutoffScanSettings()), timeout_overflow_mode: "throw" };
+        const settings: ClickHouseSettings = {
+          ...(await getCutoffScanSettings(cutoffClient)),
+          timeout_overflow_mode: "throw",
+        };
         // A load balancer may route discovery and INSERT to different versions or profiles.
         // Each retry removes an HTTP setting rejected before execution.
         for (;;) {
