@@ -5,7 +5,7 @@
 import { ClickHouseError, type ClickHouseSettings } from "@clickhouse/client";
 import { createRoute, getUser, verifyAdmin } from "../../../lib/api";
 import { stopwatch, getClickhouseConfig } from "juava";
-import { clickhouse, createConsoleClickHouseClient } from "../../../lib/server/clickhouse";
+import { createMaintenanceClient, maintenanceClickhouse as clickhouse } from "../../../lib/server/clickhouse";
 import dayjs from "dayjs";
 import { getServerLog } from "../../../lib/server/log";
 import { getServerEnv } from "../../../lib/server/serverEnv";
@@ -14,7 +14,7 @@ const log = getServerLog("events-log-trim");
 
 // The full ordered scan can take several minutes. Give its server-side deadline
 // time to return an error before the HTTP client gives up.
-const cutoffClient = createConsoleClickHouseClient(9 * 60_000);
+const cutoffClient = createMaintenanceClient(9 * 60_000);
 
 const cutoffScanSettings = {
   optimize_read_in_order: 1,
