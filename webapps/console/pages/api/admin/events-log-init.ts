@@ -1,6 +1,6 @@
 import { createRoute, getUser, verifyAdmin } from "../../../lib/api";
 import { checkRawToken, getClickhouseConfig, requireDefined } from "juava";
-import { clickhouse } from "../../../lib/server/clickhouse";
+import { getMaintenanceClient, cutoffCredentials } from "../../../lib/server/clickhouse";
 import { z } from "zod";
 import { getServerLog } from "../../../lib/server/log";
 import { getServerEnv } from "../../../lib/server/serverEnv";
@@ -36,11 +36,10 @@ export default createRoute()
     log.atInfo().log(`Init events log`);
     const chConfig = getClickhouseConfig(serverEnv);
     await initEventsLogTables({
-      clickhouse,
+      clickhouse: getMaintenanceClient(),
       database: requireDefined(chConfig.database, "ClickHouse database is not configured"),
       cluster: serverEnv.CLICKHOUSE_METRICS_CLUSTER || serverEnv.CLICKHOUSE_CLUSTER,
-      username: chConfig.username,
-      password: chConfig.password,
+      ...cutoffCredentials(),
     });
   })
   .toNextApiHandler();

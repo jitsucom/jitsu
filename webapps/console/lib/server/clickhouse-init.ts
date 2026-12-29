@@ -146,11 +146,11 @@ export async function initEventsLogTables(opts: EventsLogInitOptions): Promise<v
     }
   }
 
-  // Credentials are interpolated into the DDL, so escape single quotes (the
+  // Credentials are interpolated into the DDL, so escape backslashes and single quotes (the
   // values come from trusted config, not user input). Note the rendered DDL
   // — including these creds — is visible in ClickHouse query logs and
   // SHOW CREATE; a named collection is the follow-up to remove that exposure.
-  const sqlLit = (s: string): string => s.replace(/'/g, "''");
+  const sqlLit = (s: string): string => s.replace(/\\/g, "\\\\").replace(/'/g, "''");
   const chUser = sqlLit(opts.username);
   const chPass = sqlLit(opts.password);
   const createCutoffDictQuery: string = `create dictionary IF NOT EXISTS ${metricsSchema}.events_log_cutoff ${onCluster}

@@ -40,6 +40,12 @@ const ServerEnvSchema = ClientEnvSchema.extend({
   // ClickHouse authentication password
   CLICKHOUSE_PASSWORD: z.string().optional().default(""),
 
+  // Optional credential pairs for events-log maintenance and its local dictionary.
+  CLICKHOUSE_MAINTENANCE_USERNAME: z.string().optional(),
+  CLICKHOUSE_MAINTENANCE_PASSWORD: z.string().optional(),
+  CLICKHOUSE_CUTOFF_USERNAME: z.string().optional(),
+  CLICKHOUSE_CUTOFF_PASSWORD: z.string().optional(),
+
   // Main ClickHouse database name for events and analytics data
   CLICKHOUSE_DATABASE: z.string().optional().default("newjitsu_metrics"),
 

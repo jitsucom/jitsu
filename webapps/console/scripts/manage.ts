@@ -63,16 +63,15 @@ const commands: Record<string, Command> = {
       // (CREATE ... IF NOT EXISTS), so it's safe to run on every startup.
       // Import the ClickHouse client lazily so unrelated commands (e.g. seed)
       // don't construct it when CLICKHOUSE_URL isn't configured.
-      const { clickhouse } = await import("../lib/server/clickhouse");
+      const { getMaintenanceClient, cutoffCredentials } = await import("../lib/server/clickhouse");
       const serverEnv = getServerEnv();
       const chConfig = getClickhouseConfig(serverEnv);
       log.atInfo().log("Initializing events-log ClickHouse tables...");
       await initEventsLogTables({
-        clickhouse,
+        clickhouse: getMaintenanceClient(),
         database: requireDefined(chConfig.database, "ClickHouse database is not configured"),
         cluster: serverEnv.CLICKHOUSE_METRICS_CLUSTER || serverEnv.CLICKHOUSE_CLUSTER,
-        username: chConfig.username,
-        password: chConfig.password,
+        ...cutoffCredentials(),
       });
       log.atInfo().log("events-log ClickHouse tables ready");
     },
