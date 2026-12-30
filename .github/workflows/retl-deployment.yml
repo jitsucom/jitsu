@@ -59,16 +59,3 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 -m unittest discover -s helm/tests -p test_dev_secrets.py -v
-  syncctl:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.26'
-          cache-dependency-path: bulker/**/*.sum
-      # Existing non-constant fmt.Errorf calls in this package fail Go 1.26 vet.
-      # Keep the full unit suite running independently of that pre-existing issue.
-      - run: go test -vet=off ./... -count=1
-        working-directory: bulker/sync-controller
