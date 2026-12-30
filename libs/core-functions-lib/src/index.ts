@@ -18,6 +18,8 @@ export {
 } from "./functions/lib/index";
 
 export { isBlockedAddress, isPublicAddress } from "./functions/lib/public-address";
+export { fetchBodySize, fetchErrorCategory, fetchLogHost, sanitizeHttpRequestLog } from "./functions/lib/fetch-log";
+export type { FetchErrorCategory, HttpRequestLogEntry } from "./functions/lib/fetch-log";
 export {
   createGuardedFetch,
   isBlockedAddressError,

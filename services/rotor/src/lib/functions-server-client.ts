@@ -4,6 +4,7 @@ import { EventsStore, FunctionChainContext, FunctionContext } from "@jitsu/desti
 import { DropRetryErrorName, RetryErrorName, NoRetryErrorName, RetryError } from "@jitsu/functions-lib";
 import { getLog, LogLevel, parseNumber } from "juava";
 import { getServerEnv } from "../serverEnv";
+import { sanitizeHttpRequestLog } from "@jitsu/core-functions-lib";
 import { Agent, request, interceptors } from "undici";
 
 const { dns } = interceptors;
@@ -127,7 +128,11 @@ export async function callFunctionsServer(
           eventMessageId: messageId,
         };
         if (typeof logEntry.message === "object" && logEntry.message.type === "http-request") {
-          eventsLogger.log(connectionId, logEntry.level as LogLevel, logEntry.message, { workspaceId, messageId });
+          // JITSU-416: reduced again here, a functions server on an older version still sends url, bodies and response
+          eventsLogger.log(connectionId, logEntry.level as LogLevel, sanitizeHttpRequestLog(logEntry.message), {
+            workspaceId,
+            messageId,
+          });
         } else {
           const logFn =
             logEntry.level === "error"

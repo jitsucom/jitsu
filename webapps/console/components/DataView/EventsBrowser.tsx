@@ -32,6 +32,7 @@ import { countries } from "../../lib/shared/countries";
 import type { RefSelectProps } from "antd/es/select";
 
 import zlib from "zlib";
+import { fetchLogHost } from "@jitsu/core-functions-lib/src/functions/lib/fetch-log";
 import {
   useConfigObjectLinkMutation,
   UseConfigObjectLinkResult,
@@ -958,7 +959,9 @@ const FunctionsLogTable = ({ loadEvents, loading, streamType, entityType, actorI
               <>
                 <Tag color={d.status >= 200 && d.status < 300 ? "cyan" : "orange"}>{d.status ?? "ERROR"}</Tag>
                 <span>{`HTTP ${d.method} `}</span>
-                <span>{d.url}</span>
+                {/* JITSU-416: the host only; older entries still have a full url */}
+                <span>{d.host || fetchLogHost(d.url)}</span>
+                {typeof d.responseBytes === "number" && <span>{`, ${d.responseBytes} bytes`}</span>}
               </>
             );
           default:

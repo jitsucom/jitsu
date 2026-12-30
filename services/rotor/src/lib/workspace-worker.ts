@@ -17,6 +17,13 @@ import type {
 import type { AnyEvent, EventContext, FullContext } from "@jitsu/protocols/functions";
 import type { FunctionExecLog } from "@jitsu/core-functions-lib";
 import { runFunctionChain, type ChainFunction } from "./udf-chain";
+// the dependency-free file, not the package root: the root pulls node:dns and undici into this permission-less worker
+import {
+  fetchBodySize,
+  fetchErrorCategory,
+  fetchLogHost,
+  sanitizeHttpRequestLog,
+} from "@jitsu/core-functions-lib/src/functions/lib/fetch-log";
 
 import * as functionsLib from "@jitsu/functions-lib";
 
@@ -121,7 +128,7 @@ function buildContext(
     error: (message: string, ...args: any[]) => addLogEntry("error", message, args),
   };
 
-  // Proxied fetch – delegates to main process, logs request/response like makeFetch
+  // Proxied fetch – delegates to main process, logs the call like makeFetch: host, status and sizes only (JITSU-416)
   const proxiedFetch = async (url: string, init?: any) => {
     const startTime = Date.now();
 
@@ -129,30 +136,27 @@ function buildContext(
       functionId,
       functionType,
       type: "http-request" as const,
-      url,
+      host: fetchLogHost(url),
       method: init?.method || "GET",
-      body: init?.body,
-      event: {},
+      requestBytes: fetchBodySize(init?.body),
     };
 
     try {
       const serialized = await callMain("fetch", [chain.connection.id, url, init]);
       const elapsedMs = Date.now() - startTime;
 
-      if (baseInfo) {
-        logs.push({
-          level: "info",
-          functionId,
-          functionType,
-          message: {
-            ...baseInfo,
-            status: serialized.status,
-            statusText: serialized.statusText,
-            elapsedMs,
-          },
-          timestamp: new Date().toISOString(),
-        });
-      }
+      logs.push({
+        level: "info",
+        functionId,
+        functionType,
+        message: sanitizeHttpRequestLog({
+          ...baseInfo,
+          status: serialized.status,
+          responseBytes: fetchBodySize(serialized.body),
+          elapsedMs,
+        }),
+        timestamp: new Date().toISOString(),
+      });
 
       return {
         status: serialized.status,
@@ -169,19 +173,13 @@ function buildContext(
       };
     } catch (err: any) {
       const elapsedMs = Date.now() - startTime;
-      if (baseInfo) {
-        logs.push({
-          level: "error",
-          functionId,
-          functionType,
-          message: {
-            ...baseInfo,
-            error: err.message || String(err),
-            elapsedMs,
-          },
-          timestamp: new Date().toISOString(),
-        });
-      }
+      logs.push({
+        level: "error",
+        functionId,
+        functionType,
+        message: sanitizeHttpRequestLog({ ...baseInfo, error: fetchErrorCategory(err), elapsedMs }),
+        timestamp: new Date().toISOString(),
+      });
       throw err;
     }
   };

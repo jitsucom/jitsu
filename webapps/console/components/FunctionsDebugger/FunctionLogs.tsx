@@ -1,6 +1,7 @@
 import { logType } from "@jitsu/core-functions-lib";
 import React from "react";
 import dayjs from "dayjs";
+import { fetchLogHost } from "@jitsu/core-functions-lib/src/functions/lib/fetch-log";
 
 const localDate = (date: string | Date) => dayjs(date).format("YYYY-MM-DD HH:mm:ss");
 
@@ -19,17 +20,19 @@ function isHttpRequestMessage(msg: any): boolean {
   return msg && typeof msg === "object" && msg.type === "http-request";
 }
 
+// JITSU-416: entries carry the host only; older entries still have a full url, of which only the host is shown
 function formatHttpRequest(msg: any): string {
   const method = msg.method || "GET";
-  const url = msg.url || "";
+  const host = msg.host || fetchLogHost(msg.url);
   const status =
     msg.status !== undefined
-      ? `${msg.status}${msg.statusText ? " " + msg.statusText : ""}`
+      ? `${msg.status}`
       : msg.error
-      ? `ERROR: ${msg.error}`
+      ? `ERROR: ${typeof msg.error === "string" ? msg.error : "network"}`
       : "";
+  const size = typeof msg.responseBytes === "number" ? `, ${msg.responseBytes} bytes` : "";
   const elapsed = msg.elapsedMs !== undefined ? ` (${msg.elapsedMs}ms)` : "";
-  return `${method} ${url}${status ? ` — ${status}` : ""}${elapsed}`;
+  return `${method} ${host}${status ? ` — ${status}` : ""}${size}${elapsed}`;
 }
 
 function formatLogMessage(msg: any): string {

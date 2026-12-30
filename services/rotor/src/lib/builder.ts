@@ -11,6 +11,7 @@ import { createPriorityConsumer, TopicsReport } from "./priority-consumer";
 import { kafkaAdmin, kafkaCredentials, topicName } from "./kafka";
 import { promProfileStatuses, promQueueProcessed, promQueueSize } from "./metrics";
 import { getServerEnv } from "../serverEnv";
+import { sanitizeHttpRequestLog } from "@jitsu/core-functions-lib";
 import {
   createClient,
   pbEnsureMongoCollection,
@@ -423,7 +424,10 @@ async function processProfile(
 
         if (typeof entry.message === "object" && entry.message.type === "http-request") {
           // HTTP request logs are sent directly to eventsLogger
-          eventsLogger.log(connectionId, entry.level as LogLevel, entry.message, { workspaceId });
+          // JITSU-416: reduced again here, a functions server on an older version still sends url, bodies and response
+          eventsLogger.log(connectionId, entry.level as LogLevel, sanitizeHttpRequestLog(entry.message), {
+            workspaceId,
+          });
         } else {
           // Regular logs: send to eventsLogger in the standard format
           eventsLogger.log(

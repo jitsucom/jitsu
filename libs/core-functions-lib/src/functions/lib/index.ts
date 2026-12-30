@@ -19,17 +19,7 @@ import {
   FunctionMetrics,
   TTLStore,
 } from "@jitsu/protocols/functions";
-import {
-  getErrorMessage,
-  getLog,
-  getThrottle,
-  int32Hash,
-  LogLevel,
-  LogMessageBuilder,
-  newError,
-  noThrottle,
-  stopwatch,
-} from "juava";
+import { getLog, getThrottle, int32Hash, LogLevel, LogMessageBuilder, newError, noThrottle, stopwatch } from "juava";
 import * as dns from "node:dns";
 import * as net from "node:net";
 import NodeCache from "node-cache";
@@ -46,6 +36,7 @@ import { fetch as undiciFetch, type RequestInit as UndiciRequestInit } from "und
 import { createGuardedAgent, normalizeHostname } from "./guarded-agent";
 import { isBlockedAddressError, isForbidLocalEnabled, parseLocalWhitelist } from "./guarded-fetch";
 import { isBlockedAddress } from "./public-address";
+import { fetchBodySize, fetchErrorCategory, fetchLogHost, sanitizeHttpRequestLog } from "./fetch-log";
 
 // This module also runs inside the Deno-based functions-server (UDF sandbox), which
 // monkey-patches globalThis.fetch with its own tuned connection pool (Deno.createHttpClient,
@@ -595,19 +586,15 @@ export const makeFetch = (
     };
     const logEnabled = logLevel === "info" || (ctx?.debugTill && ctx?.debugTill > new Date());
     const logToRedis = typeof extra?.log === "boolean" ? extra.log : true;
-    const baseInfo =
-      logEnabled && logToRedis
-        ? {
-            functionId: id,
-            functionType: type,
-            type: "http-request",
-            url: url,
-            method: init?.method || "GET",
-            body: init?.body,
-            headers: init?.headers ? hideSensitiveHeaders(init.headers) : undefined,
-            event: extra?.event || {},
-          }
-        : undefined;
+    // JITSU-416: the log gets the host, never the URL, headers, bodies or the event (see fetch-log.ts)
+    const host = fetchLogHost(url);
+    const baseInfo = {
+      functionId: id,
+      functionType: type,
+      type: "http-request",
+      host,
+      method: init?.method || "GET",
+    };
 
     let fetchResult: any = undefined;
     try {
@@ -637,29 +624,22 @@ export const makeFetch = (
       }
       if (isBlockedAddressError(err)) {
         // the function sees a plain "fetch failed"; the operator needs to tell a guard refusal from a network error
-        let host = "?";
-        try {
-          host = new URL(url).hostname;
-        } catch {
-          // keep "?"
-        }
         log.atWarn().log(`[CON:${connectionId}]: [f:${id}] fetch to ${host} refused by FETCH_FORBID_LOCAL`);
       }
       if (logEnabled) {
         const elapsedMs = sw.elapsedMs();
+        const entry = sanitizeHttpRequestLog({
+          ...baseInfo,
+          requestBytes: fetchBodySize(init?.body),
+          error: fetchErrorCategory(err),
+          elapsedMs,
+        });
         if (logToRedis) {
-          eventsStore.log(
-            connectionId,
-            logLevel,
-            { ...baseInfo, error: getErrorMessage(err), elapsedMs: elapsedMs },
-            logCtx
-          );
+          eventsStore.log(connectionId, logLevel, entry, logCtx);
         }
         log.inDebug(l =>
           l.log(
-            `[CON:${connectionId}]: [f:${id}][ERROR][FETCH]: ${url} Error: ${getErrorMessage(
-              err
-            )} ElapsedMs: ${elapsedMs}`
+            `[CON:${connectionId}]: [f:${id}][ERROR][FETCH]: ${entry.method} ${host} Error: ${entry.error} ElapsedMs: ${elapsedMs}`
           )
         );
       }
@@ -672,25 +652,20 @@ export const makeFetch = (
 
     if (logEnabled) {
       const elapsedMs = sw.elapsedMs();
-      const respText = await trimResponse(buffered);
+      const entry = sanitizeHttpRequestLog({
+        ...baseInfo,
+        requestBytes: fetchBodySize(init?.body),
+        status: fetchResult.status,
+        responseBytes: bodyBytes.byteLength,
+        elapsedMs,
+      });
       if (logToRedis) {
-        eventsStore.log(
-          connectionId,
-          logLevel,
-          {
-            ...baseInfo,
-            status: fetchResult.status,
-            statusText: fetchResult.statusText,
-            elapsedMs: elapsedMs,
-            response: tryJson(respText),
-          },
-          logCtx
-        );
+        eventsStore.log(connectionId, logLevel, entry, logCtx);
       }
       if (fetchResult.status >= 300) {
         log.inDebug(l =>
           l.log(
-            `[CON:${connectionId}]: [f:${id}][ERROR][FETCH]: ${url} Status: ${fetchResult.status} Response: ${respText} ElapsedMs: ${elapsedMs}`
+            `[CON:${connectionId}]: [f:${id}][ERROR][FETCH]: ${entry.method} ${host} Status: ${entry.status} ResponseBytes: ${entry.responseBytes} ElapsedMs: ${elapsedMs}`
           )
         );
       }
@@ -699,27 +674,3 @@ export const makeFetch = (
     return buffered;
   };
 };
-
-function hideSensitiveHeaders(headers: Record<string, string>): Record<string, string> {
-  const result: Record<string, string> = {};
-  for (const [k, v] of Object.entries(headers)) {
-    result[k] = k.toLowerCase().includes("authorization") || k.toLowerCase().includes("token") ? "*****" : v;
-  }
-  return result;
-}
-
-async function trimResponse(fetchResult: Response, maxLen: number = 1000): Promise<any> {
-  const text = await fetchResult.text();
-  if (text.length > maxLen) {
-    return `${text.substring(0, maxLen)} ... [truncated, length: ${text.length}]`;
-  }
-  return text;
-}
-
-function tryJson(text: string, maxLen: number = 1000): any {
-  try {
-    return JSON.parse(text);
-  } catch (err) {
-    return text;
-  }
-}
