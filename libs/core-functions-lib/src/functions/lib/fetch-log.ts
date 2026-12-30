@@ -79,21 +79,31 @@ function stringOrUndefined(v: unknown): string | undefined {
   return typeof v === "string" ? v : undefined;
 }
 
+// a host name or IP literal with an optional port: no credentials, path, query or spaces
+const HOST = /^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;
+// an HTTP method token, e.g. GET or M-SEARCH
+const METHOD = /^[A-Za-z][A-Za-z-]{0,23}$/;
+
+function sanitizeHost(host: unknown, url: unknown): string {
+  if (typeof host === "string" && host) {
+    // a plain host is kept as given: parsing it as an http URL would drop a port such as :80 of an https destination
+    return HOST.test(host) ? host.toLowerCase() : fetchLogHost(`http://${host}`);
+  }
+  return fetchLogHost(url);
+}
+
 /**
  * Keeps only the allowed fields of an http-request log entry. Used where entries are made and again where entries
  * from another process (functions server, worker) are written, so an entry in the old shape (url, body, headers,
  * response, event, error text) is reduced before it is stored.
  */
 export function sanitizeHttpRequestLog(entry: Record<string, any>): HttpRequestLogEntry {
-  const host =
-    typeof entry?.host === "string" && entry.host ? fetchLogHost(`http://${entry.host}`) : fetchLogHost(entry?.url);
   const result: HttpRequestLogEntry = {
     type: "http-request",
     functionId: stringOrUndefined(entry?.functionId),
     functionType: stringOrUndefined(entry?.functionType),
-    host,
-    method:
-      typeof entry?.method === "string" && /^[A-Za-z]{1,16}$/.test(entry.method) ? entry.method.toUpperCase() : "GET",
+    host: sanitizeHost(entry?.host, entry?.url),
+    method: typeof entry?.method === "string" && METHOD.test(entry.method) ? entry.method.toUpperCase() : "GET",
     status: numberOrUndefined(entry?.status),
     requestBytes: numberOrUndefined(entry?.requestBytes),
     responseBytes: numberOrUndefined(entry?.responseBytes),

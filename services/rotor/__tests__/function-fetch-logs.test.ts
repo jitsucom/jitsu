@@ -3,12 +3,11 @@ import type { AddressInfo } from "node:net";
 import { generateKeyPairSync } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { resetServerEnvCache } from "../src/serverEnv";
+import { legacyHttpRequestLog, MARKER, reducedHttpRequestLog } from "./fetch-log-fixtures";
 
 // JITSU-416: what a function's HTTP call leaves in the stored logs (ClickHouse events_log, shown to the customer):
 // host, method, status, sizes, elapsed time and an error category. Never the URL, headers, bodies, response or the
 // error's text. Covered here: the sandboxed workspace worker, and rotor writing the entries a functions server sends.
-
-const MARKER = "s3cr3t-JITSU416-marker";
 
 describe("functions server entries written by rotor", () => {
   let server: http.Server;
@@ -49,28 +48,7 @@ describe("functions server entries written by rotor", () => {
     reply = {
       events: [],
       execLog: [],
-      logs: [
-        {
-          level: "info",
-          functionId: "fn1",
-          functionType: "udf",
-          timestamp: new Date().toISOString(),
-          message: {
-            type: "http-request",
-            functionId: "fn1",
-            functionType: "udf",
-            url: `https://api.example.com/v1/${MARKER}?api_key=${MARKER}`,
-            method: "POST",
-            body: JSON.stringify({ password: MARKER }),
-            headers: { "X-Api-Key": MARKER },
-            event: { email: MARKER },
-            status: 401,
-            statusText: MARKER,
-            response: { error: MARKER },
-            elapsedMs: 7,
-          },
-        },
-      ],
+      logs: [legacyHttpRequestLog("udf")],
     };
     const { callFunctionsServer } = await import("../src/lib/functions-server-client");
     const stored: any[] = [];
@@ -93,15 +71,7 @@ describe("functions server entries written by rotor", () => {
     expect(stored).toEqual([
       {
         level: "info",
-        message: {
-          type: "http-request",
-          functionId: "fn1",
-          functionType: "udf",
-          host: "api.example.com",
-          method: "POST",
-          status: 401,
-          elapsedMs: 7,
-        },
+        message: reducedHttpRequestLog("udf"),
       },
     ]);
     expect(JSON.stringify(stored)).not.toContain(MARKER);

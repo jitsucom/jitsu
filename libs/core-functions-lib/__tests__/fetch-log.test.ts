@@ -274,6 +274,20 @@ describe("sanitizeHttpRequestLog", () => {
     expect(out).toEqual({ type: "http-request", host: "h.example.com", method: "GET" });
   });
 
+  it("keeps an explicit port of the host field and an HTTP method with a hyphen", () => {
+    expect(sanitizeHttpRequestLog({ host: "api.example.com:80", method: "post" })).toEqual({
+      type: "http-request",
+      host: "api.example.com:80",
+      method: "POST",
+    });
+    expect(sanitizeHttpRequestLog({ host: "[::1]:8080", method: "M-SEARCH" })).toEqual({
+      type: "http-request",
+      host: "[::1]:8080",
+      method: "M-SEARCH",
+    });
+    expect(sanitizeHttpRequestLog({ host: `user:${MARKER}@h.example.com:80` }).host).toBe("h.example.com");
+  });
+
   it("replaces anything that is not a number in the numeric fields", () => {
     const out = sanitizeHttpRequestLog({ url: "https://a.example", status: MARKER, responseBytes: MARKER } as any);
     expect(JSON.stringify(out)).not.toContain(MARKER);

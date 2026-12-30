@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import { generateKeyPairSync } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetServerEnvCache } from "../src/serverEnv";
+import { legacyHttpRequestLog, MARKER, reducedHttpRequestLog } from "./fetch-log-fixtures";
 
 // JITSU-416: the profile builder replays the logs a functions server returns into the stored logs (builder.ts,
 // processProfile). An http-request entry from a functions server on an older version still carries the URL, bodies,
@@ -10,8 +11,6 @@ import { resetServerEnvCache } from "../src/serverEnv";
 //
 // processProfile is the task the priority consumer runs for a profile id. Kafka, MongoDB and the config repository
 // are replaced here; the functions server is a local HTTP server, and the call to it and the replay code are real.
-
-const MARKER = "s3cr3t-JITSU416-marker";
 
 const mocks = vi.hoisted(() => ({
   profileTask: undefined as undefined | ((profileId: string, priority: number) => () => Promise<void>),
@@ -85,26 +84,7 @@ describe("functions server entries replayed by the profile builder", () => {
     // what a functions server on a version before JITSU-416 sends
     reply = {
       logs: [
-        {
-          level: "info",
-          functionId: "fn1",
-          functionType: "profile",
-          timestamp: new Date().toISOString(),
-          message: {
-            type: "http-request",
-            functionId: "fn1",
-            functionType: "profile",
-            url: `https://api.example.com/v1/${MARKER}?api_key=${MARKER}`,
-            method: "POST",
-            body: JSON.stringify({ password: MARKER }),
-            headers: { "X-Api-Key": MARKER },
-            event: { email: MARKER },
-            status: 401,
-            statusText: MARKER,
-            response: { error: MARKER },
-            elapsedMs: 7,
-          },
-        },
+        legacyHttpRequestLog("profile"),
         { level: "info", functionId: "fn1", functionType: "profile", message: "plain log line", args: [] },
       ],
     };
@@ -141,15 +121,7 @@ describe("functions server entries replayed by the profile builder", () => {
       {
         connectionId: "pb1",
         level: "info",
-        message: {
-          type: "http-request",
-          functionId: "fn1",
-          functionType: "profile",
-          host: "api.example.com",
-          method: "POST",
-          status: 401,
-          elapsedMs: 7,
-        },
+        message: reducedHttpRequestLog("profile"),
         opts: { workspaceId: "ws1" },
       },
       // other entries are replayed as before

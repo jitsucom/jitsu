@@ -12,6 +12,7 @@ import { getServerEnv } from "./serverEnv";
 import { getServerLog } from "./log";
 import { assertConfigWriteAllowed, assertPaidAccess, assertCustomDomainsAllowed } from "./plan-gate";
 import { createWarehouseReader } from "@jitsu/warehouse-query";
+import { sanitizeHttpRequestLog } from "@jitsu/core-functions-lib";
 import { warehouseErrorMessage } from "./warehouse-errors";
 
 const log = getServerLog("debug-service");
@@ -42,6 +43,24 @@ const runtimeNotReady = (what: string): FunctionRunResult => ({
   store: {},
   logs: [],
 });
+
+/**
+ * JITSU-416: a functions server on an older version still returns http-request log entries with the full URL,
+ * headers, bodies and response. Reduce them here, before the debugger response reaches the browser.
+ */
+export function sanitizeRunLogs(result: FunctionRunResult): FunctionRunResult {
+  if (!Array.isArray(result?.logs)) {
+    return result;
+  }
+  return {
+    ...result,
+    logs: result.logs.map(l =>
+      l?.message && typeof l.message === "object" && l.message.type === "http-request"
+        ? { ...l, message: sanitizeHttpRequestLog(l.message) }
+        : l
+    ),
+  };
+}
 
 /**
  * Test/debug operations extracted from `config/[type]/test.ts` (bulker credential test),
@@ -213,11 +232,13 @@ export class DebugService {
       userAgent: opts.userAgent,
       workspaceId,
     };
-    return await rpc(url, {
-      method: "POST",
-      body,
-      headers: this.functionsAuthHeaders(deploymentId, url, body),
-    });
+    return sanitizeRunLogs(
+      await rpc(url, {
+        method: "POST",
+        body,
+        headers: this.functionsAuthHeaders(deploymentId, url, body),
+      })
+    );
   }
 
   /**
@@ -272,13 +293,15 @@ export class DebugService {
       userAgent: opts.userAgent,
       workspaceId,
     };
-    return await rpc(url, {
-      method: "POST",
-      body,
-      headers: getServerEnv().FUNCTIONS_SERVER_URL_TEMPLATE
-        ? this.functionsAuthHeaders(deploymentId, url, body)
-        : this.rotorAuthHeaders(),
-    });
+    return sanitizeRunLogs(
+      await rpc(url, {
+        method: "POST",
+        body,
+        headers: getServerEnv().FUNCTIONS_SERVER_URL_TEMPLATE
+          ? this.functionsAuthHeaders(deploymentId, url, body)
+          : this.rotorAuthHeaders(),
+      })
+    );
   }
 
   /** Highest-priority functions-server deployment for the workspace (premium > dedicated > free). */
