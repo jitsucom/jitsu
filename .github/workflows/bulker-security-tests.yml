@@ -35,7 +35,7 @@ jobs:
       - name: 🔍 Check changed files
         id: changes
         if: github.event_name == 'pull_request'
-        uses: dorny/paths-filter@v4
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           filters: |
             bulker:
@@ -68,10 +68,11 @@ jobs:
             vet=""; [ "$module" = sync-controller ] && vet="-vet=off"
             (cd "$module" && go test -count=1 $vet -json ./...) >> ../security-suites.jsonl || status=1
           done
-          # Print the output of every failed or skipped test, and any build errors.
-          jq -rs '[.[] | select(.Test and (.Action == "fail" or .Action == "skip")) | .Package + " " + .Test] as $bad
-            | .[] | select(.Action == "build-output"
-              or (.Action == "output" and .Test and ((.Package + " " + .Test) as $k | $bad | index($k))))
+          # Print the output of every failed or skipped test, of every failed package (e.g. a panic in init, which
+          # has no test name), and any build errors.
+          jq -rs '[.[] | select(.Action == "fail" or (.Action == "skip" and .Test)) | .Package + " " + (.Test // "")]
+            as $bad | .[] | select(.Action == "build-output"
+              or (.Action == "output" and ((.Package + " " + (.Test // "")) as $k | $bad | index($k))))
             | .Output' ../security-suites.jsonl
           # A package with no test files is reported as skipped too; only skipped tests count.
           skipped=$(jq -r 'select(.Action == "skip" and .Test) | .Package + " " + .Test' ../security-suites.jsonl)
