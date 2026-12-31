@@ -28,9 +28,9 @@ function getGit(env: EnvVars): ApplicationVersion["git"] {
     return {
       commitId: env.JITSU_VERSION_COMMIT_SHA,
     };
-  } else if (env.JITSU_VERSION_COMMIT_SHA) {
+  } else if (env.VERCEL_GIT_COMMIT_SHA) {
     return {
-      commitId: env.JITSU_VERSION_COMMIT_SHA,
+      commitId: env.VERCEL_GIT_COMMIT_SHA,
     };
   }
 }
