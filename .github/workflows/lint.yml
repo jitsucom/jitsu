@@ -368,6 +368,12 @@ jobs:
         working-directory: ./bulker
         run: go test -count=1 ./jitsubase/logging/
 
+  bulker-security-test:
+    # JITSU-424: the Go security regression suites, with the database and Docker they need; fails on any skipped test.
+    # Part of the required "🧪 Bulker Test" check below. services.yaml runs the same workflow before every release.
+    name: 🔒 Bulker security suites
+    uses: ./.github/workflows/bulker-security-tests.yml
+
   bulker-test-result:
     # The `default-branch-protection` ruleset requires a check called exactly
     # "🧪 Bulker Test". Sharding renamed that check to "🧪 Bulker Test (app)",
@@ -378,7 +384,7 @@ jobs:
     # Adding a shard to the matrix therefore does not require touching the
     # ruleset either — this job keeps covering it.
     name: 🧪 Bulker Test
-    needs: [bulker-test, bulker-log-hygiene]
+    needs: [bulker-test, bulker-log-hygiene, bulker-security-test]
     # Not the default (which skips when a dependency fails, leaving the required
     # check pending forever rather than red), and not always() either: with
     # cancel-in-progress above, every re-push cancels a run, and always() would
@@ -393,6 +399,7 @@ jobs:
         env:
           RESULT: ${{ needs.bulker-test.result }}
           HYGIENE: ${{ needs.bulker-log-hygiene.result }}
+          SECURITY: ${{ needs.bulker-security-test.result }}
         run: |
           # A matrix job's result is success only when every shard succeeded.
           # On a PR that touches no bulker code the paths filter skips every
@@ -410,6 +417,14 @@ jobs:
             echo "The bulker log hygiene scan passed (result: $HYGIENE)."
           else
             echo "::error::The bulker log hygiene scan did not pass (result: $HYGIENE). Run: cd bulker && go test -count=1 ./jitsubase/logging/"
+            exit 1
+          fi
+          # The security suites (JITSU-424) are part of the same required check. Only success is accepted: the
+          # workflow has no job-level condition (its paths filter is per step), so "skipped" would mean it never ran.
+          if [ "$SECURITY" = "success" ]; then
+            echo "The bulker security suites passed."
+          else
+            echo "::error::The bulker security suites did not pass (result: $SECURITY). See the 🔒 Bulker security suites job."
             exit 1
           fi
 

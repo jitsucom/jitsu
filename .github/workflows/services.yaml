@@ -127,8 +127,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # JITSU-424: every release path (publish.yml, a manual run, jitsu-cloud-infra deploy.yaml) runs the Go security
+  # suites before anything is built or published. All three publish jobs need it: tag_release runs when any one build
+  # succeeds, so gating only build_bulker would still let a release out.
+  security_tests:
+    name: 🔒 Bulker security suites
+    uses: ./.github/workflows/bulker-security-tests.yml
+
   nodejs_build:
-    needs: [version]
+    needs: [version, security_tests]
     if: ${{ inputs.scope == 'all' || inputs.scope == 'nodejs' }}
     name: 🚀 Build and Release Nodejs Services
     timeout-minutes: 60
@@ -231,7 +238,7 @@ jobs:
         run: gh run cancel ${{ github.run_id }} --repo ${{ github.repository }}
 
   build_bulker:
-    needs: [version]
+    needs: [version, security_tests]
     if: ${{ inputs.scope == 'all' || inputs.scope == 'bulker' }}
     name: 🚀 Build and Release Bulker Docker Images
     timeout-minutes: 60
@@ -470,7 +477,7 @@ jobs:
           url: ${{ needs.finalize_release.outputs.deploy_run_url }}
 
   npm_publish:
-    needs: [version]
+    needs: [version, security_tests]
     if: ${{ inputs.scope == 'all' || inputs.scope == 'npm' }}
     name: 📦 Build and Publish NPM Packages
     timeout-minutes: 30

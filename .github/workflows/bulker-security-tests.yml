@@ -1,0 +1,88 @@
+name: 🔒 Bulker security suites
+
+# JITSU-424: runs the Go modules whose security regression tests need a database and Docker, with both available,
+# and fails on any skipped test (go test reports a skipped test as passed). Called by lint.yml (pull requests and
+# pushes, part of the required "🧪 Bulker Test" check) and by services.yaml (before any image or package is built,
+# which covers releases started from jitsu-cloud-infra deploy.yaml).
+#
+# On pull requests the steps run only when bulker/** or this workflow changed; the job still reports success, so the
+# required check is not blocked. On every other event (push, release) the suites always run.
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  suites:
+    name: Go suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 📥 Checkout code
+        uses: actions/checkout@v6
+
+      - name: 🔍 Check changed files
+        id: changes
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            bulker:
+              - 'bulker/**'
+              - '.github/workflows/bulker-security-tests.yml'
+
+      - name: Set up Go
+        if: github.event_name != 'pull_request' || steps.changes.outputs.bulker == 'true'
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          check-latest: true
+          cache-dependency-path: bulker/**/*.sum
+
+      # The container isolation tests run these with --pull=never; the sidecar retry tests start postgres:16-alpine.
+      - name: 🐳 Pull the test images
+        if: github.event_name != 'pull_request' || steps.changes.outputs.bulker == 'true'
+        run: for image in alpine:3.22 python:3.12-slim postgres:16-alpine; do docker pull -q "$image"; done
+
+      # A step, not a job-level service: a service starts before the paths filter, so a PR that doesn't touch bulker
+      # would still depend on PostgreSQL starting.
+      - name: 🐘 Start PostgreSQL
+        if: github.event_name != 'pull_request' || steps.changes.outputs.bulker == 'true'
+        run: |
+          docker run -d --name suites-postgres -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:16-alpine
+          for i in $(seq 30); do
+            docker exec suites-postgres pg_isready -U postgres -h 127.0.0.1 && exit 0
+            sleep 2
+          done
+          docker logs suites-postgres
+          exit 1
+
+      - name: 🔒 Run the suites and fail on any skipped test
+        if: github.event_name != 'pull_request' || steps.changes.outputs.bulker == 'true'
+        working-directory: ./bulker
+        env:
+          SYNCCTL_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
+          JITSU_TEST_DOCKER: '1'
+        run: |
+          status=0
+          for module in sync-controller sync-sidecar operator config-keeper admin; do
+            # sync-controller: existing non-constant fmt.Errorf calls fail Go 1.26 vet.
+            vet=""; [ "$module" = sync-controller ] && vet="-vet=off"
+            (cd "$module" && go test -count=1 $vet -json ./...) >> ../security-suites.jsonl || status=1
+          done
+          # Print the output of every failed or skipped test, of every failed package (e.g. a panic in init, which
+          # has no test name), and any build errors.
+          jq -rs '[.[] | select(.Action == "fail" or (.Action == "skip" and .Test)) | .Package + " " + (.Test // "")]
+            as $bad | .[] | select(.Action == "build-output"
+              or (.Action == "output" and ((.Package + " " + (.Test // "")) as $k | $bad | index($k))))
+            | .Output' ../security-suites.jsonl
+          # A package with no test files is reported as skipped too; only skipped tests count.
+          skipped=$(jq -r 'select(.Action == "skip" and .Test) | .Package + " " + .Test' ../security-suites.jsonl)
+          if [ -n "$skipped" ]; then
+            echo "::error::These tests were skipped; every test in these modules must run:"
+            echo "$skipped"
+            status=1
+          fi
+          exit $status
