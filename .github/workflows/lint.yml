@@ -142,7 +142,7 @@ jobs:
         include:
           - shard: app
             packages: >-
-              ./jitsubase/... ./ingest/... ./kafkabase/... ./eventslog/... ./bulkerapp/...
+              ./jitsubase/... ./ingest/... ./kafkabase/... ./eventslog/... ./bulkerapp/... ./sync-sidecar/...
               ./bulkerlib ./bulkerlib/types/... ./bulkerlib/implementations
               ./bulkerlib/implementations/api_based/... ./bulkerlib/implementations/file_storage/...
               ./bulkerlib/implementations/sql/redshift_driver/... ./bulkerlib/implementations/sql/testcontainers/...
@@ -191,6 +191,7 @@ jobs:
               - 'bulker/eventslog/**'
               - 'bulker/bulkerlib/**'
               - 'bulker/bulkerapp/**'
+              - 'bulker/sync-sidecar/**'
 
       - name: 🔍 Check whether this shard can run
         id: shard
