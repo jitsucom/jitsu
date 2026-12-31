@@ -6,6 +6,7 @@
 
 import * as functionsLib from "@jitsu/functions-lib";
 import { buildEventsIterable } from "./profile-utils";
+import { customerStack } from "./customer-stack";
 
 // Set globals so UDF code (compiled via functionsLibShimPlugin) can access them
 for (const [name, value] of Object.entries(functionsLib)) {
@@ -62,7 +63,11 @@ self.onmessage = async (e: MessageEvent) => {
     } catch (err: any) {
       self.postMessage({
         type: "result",
-        error: { message: err.message, name: err.name || "CompilationError", stack: err.stack },
+        error: {
+          message: typeof err?.message === "string" ? err.message : String(err),
+          name: err?.name || "CompilationError",
+          stack: customerStack(err?.stack, err?.name || "CompilationError", err?.message),
+        },
         logs: [],
       });
     }
@@ -141,10 +146,11 @@ self.onmessage = async (e: MessageEvent) => {
       self.postMessage({
         type: "result",
         error: {
-          message: err.message,
-          name: err.name || "Error",
-          stack: err.stack,
-          retryPolicy: (err as any).retryPolicy,
+          // A function can throw anything (a string, null); the console's preview schema needs a string message.
+          message: typeof err?.message === "string" ? err.message : String(err),
+          name: err?.name || "Error",
+          stack: customerStack(err?.stack, err?.name || "Error", err?.message),
+          retryPolicy: err?.retryPolicy,
         },
         logs,
       });

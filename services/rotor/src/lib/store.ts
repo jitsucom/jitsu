@@ -26,7 +26,8 @@ export function storeErr(
   if ((err.message ?? "").includes("timed out")) {
     return new RetryError(text + ": Timed out.");
   }
-  return new RetryError(text + ": " + err.message);
+  // The driver's message can name our own store's hosts and cluster: it goes to the log above only.
+  return new RetryError(text + ": store error.");
 }
 
 export const createRedisStore = (namespace: string, redisClient: Redis, metrics?: StoreMetrics): TTLStore => ({

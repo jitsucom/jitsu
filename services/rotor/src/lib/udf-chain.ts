@@ -9,6 +9,7 @@
 import * as functionLib from "@jitsu/functions-lib";
 import type { AnyEvent, EventContext, FullContext, FuncReturn } from "@jitsu/protocols/functions";
 import type { FunctionExecLog, FunctionExecRes } from "@jitsu/core-functions-lib";
+import { customerStack } from "./customer-stack";
 
 export type ChainFunction = {
   id: string;
@@ -95,14 +96,15 @@ export async function runFunctionChain<TLog>(
         if (err?.name === functionLib.DropRetryErrorName || err?.name === functionLib.NoRetryErrorName) {
           result = "drop";
         }
-        if (func?.config?.retryPolicy) {
-          err.retryPolicy = func.config.retryPolicy;
-        }
+        // A function can throw anything (a string, null, a plain object). The preview needs a string name and message,
+        // or the console rejects the answer and its generic 500 returns the console's own stack.
+        const name = typeof err?.name === "string" ? err.name : "Error";
+        const message = typeof err?.message === "string" ? err.message : String(err);
         execLogEntry.error = {
-          name: err.name,
-          message: err.message,
-          stack: err.stack,
-          retryPolicy: err.retryPolicy,
+          name,
+          message,
+          stack: customerStack(err?.stack, name, message),
+          retryPolicy: func?.config?.retryPolicy ?? err?.retryPolicy,
           functionId: id,
         };
       }
