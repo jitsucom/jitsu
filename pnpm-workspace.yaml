@@ -60,7 +60,7 @@ overrides:
   "@grpc/grpc-js@<1.12.7": "^1.12.7"
   "@grpc/grpc-js@<1.14.5": "^1.14.5"
   "lodash@<4.18.1": "^4.18.1"
-  "axios@<1.15.2": "^1.15.2"
+  "axios@<1.22.0": "^1.22.0"
   "handlebars@<4.7.10": "^4.7.10"
   # Earlier AWS XML builders pin an affected fast-xml-parser exactly.
   "@aws-sdk/xml-builder@<3.972.31": "^3.972.31"
@@ -140,9 +140,9 @@ overrides:
   "sharp@<0.35.5": "^0.35.5"
   "source-map-js@<1.2.2": "^1.2.2"
   "proxy-addr@<2.0.8": "^2.0.8"
-  "postcss-selector-parser@<7.1.6": "^7.1.6"
+  "postcss-selector-parser@<7.1.8": "^7.1.8"
   "@fastify/busboy@<3.2.2": "^3.2.2"
-  "probe-image-size@<=7.3.0": "^7.4.0"
+  "probe-image-size@<7.5.0": "^7.5.0"
   # Cheerio and SVGO use the same selector API. Node 22.12+ can require ESM.
   "css-what@<8.1.0": "8.1.0"
   "svgo@<4.1.0": "^4.1.0"
