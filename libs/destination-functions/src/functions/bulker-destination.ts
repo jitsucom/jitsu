@@ -316,7 +316,10 @@ const BulkerDestination: JitsuFunction<AnalyticsServerEvent, BulkerDestinationCo
       let res: Awaited<ReturnType<typeof request>> | undefined;
       try {
         res = await request(
-          `${bulkerEndpoint}/post/${destinationId}?tableName=${table}${bulkerPartitionParam(ctx, event)}`,
+          `${bulkerEndpoint}/post/${destinationId}?tableName=${encodeURIComponent(table)}${bulkerPartitionParam(
+            ctx,
+            event
+          )}`,
           {
             method: "POST",
             headers,
