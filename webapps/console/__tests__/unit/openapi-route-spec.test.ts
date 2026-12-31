@@ -81,6 +81,62 @@ describe("buildRouteFragment", () => {
     }
   });
 
+  it("declares route-specific error responses next to the defaults", () => {
+    const spec: StoredMethodSpec = {
+      auth: true,
+      query: z.object({ workspaceId: z.string() }),
+      result: z.object({ ok: z.boolean() }),
+      summary: "Create thing",
+      errorResponses: { 409: "Conflict: already exists" },
+    };
+    const responses: any = buildRouteFragment("/api/{workspaceId}/things", { POST: spec }).routes[0].responses;
+    expect(responses["409"].description).toBe("Conflict: already exists");
+    // ApiError responses are sent as { message, ... }, so a declared error carries that body.
+    expect(responses["409"].content["application/json"].schema.shape.message).toBeDefined();
+    for (const code of ["200", "400", "401", "403", "500"]) expect(responses[code]).toBeDefined();
+  });
+
+  it("lets an explicit error response replace the default description for that status", () => {
+    const spec: StoredMethodSpec = {
+      auth: true,
+      query: z.object({ workspaceId: z.string() }),
+      summary: "Create thing",
+      errorResponses: { 400: "Invalid thing" },
+    };
+    const responses: any = buildRouteFragment("/api/{workspaceId}/things", { POST: spec }).routes[0].responses;
+    expect(responses["400"].description).toBe("Invalid thing");
+  });
+
+  it("leaves the default error responses without a body", () => {
+    const spec: StoredMethodSpec = {
+      auth: true,
+      query: z.object({ workspaceId: z.string() }),
+      summary: "Create thing",
+    };
+    const responses: any = buildRouteFragment("/api/{workspaceId}/things", { POST: spec }).routes[0].responses;
+    // Their shapes differ (one 401 path sends { error }), so only declared errors get a typed body.
+    for (const code of ["400", "401", "403", "500"]) expect(responses[code].content).toBeUndefined();
+  });
+
+  it("rejects error responses that are not 4xx or 5xx", () => {
+    const spec: StoredMethodSpec = {
+      query: z.object({ workspaceId: z.string() }),
+      summary: "Bad",
+      errorResponses: { 200: "not an error" },
+    };
+    expect(() => buildRouteFragment("/api/{workspaceId}/x", { GET: spec })).toThrow(/not a canonical 4xx or 5xx/);
+  });
+
+  // The key becomes the OpenAPI response key, which must be the plain status code. Number() alone would accept these.
+  it.each(["0409", "409.0", " 409", "4e2", "+409"])("rejects the non-canonical error response key %j", key => {
+    const spec: StoredMethodSpec = {
+      query: z.object({ workspaceId: z.string() }),
+      summary: "Bad key",
+      errorResponses: { [key]: "conflict" } as any,
+    };
+    expect(() => buildRouteFragment("/api/{workspaceId}/x", { GET: spec })).toThrow(/not a canonical 4xx or 5xx/);
+  });
+
   it("falls back to a default path schema for non-ZodObject queries", () => {
     const spec: StoredMethodSpec = {
       auth: false,
