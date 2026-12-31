@@ -39,6 +39,18 @@ const ServerEnvSchema = z.object({
   MAXMIND_S3_FORCE_PATH_STYLE: z.string().optional().default("false"),
   MAXMIND_LOCALE: z.string().optional(),
 
+  // GeoIP provider selection: "maxmind" (default) or "ip2location"
+  GEO_PROVIDER: z.string().optional(),
+
+  // IP2Location Configuration
+  // Paths to IP2Location DB11 and ASN databases in BIN format
+  IP2LOCATION_DB_PATH: z.string().optional(),
+  IP2LOCATION_ASN_DB_PATH: z.string().optional(),
+  // IP2Location.io API, used when no database path is set
+  IP2LOCATION_API: z.string().optional(),
+  IP2LOCATION_API_KEY: z.string().optional(),
+  IP2LOCATION_API_URL: z.string().optional(),
+
   // Kafka Configuration
   KAFKA_BOOTSTRAP_SERVERS: z.string().optional(),
   KAFKA_SSL: z.string().optional().default("false"),

@@ -7,7 +7,8 @@ import { kafkaRotor } from "./lib/rotor";
 import { DummyEventsStore, EventsStore, MultiEventsStore } from "@jitsu/destination-functions";
 import express from "express";
 import Prometheus from "prom-client";
-import { initMaxMindClient, GeoResolver } from "./lib/maxmind";
+import { GeoResolver } from "./lib/maxmind";
+import { initGeoResolver } from "./lib/ip2location";
 import { MessageHandlerContext, rotorMessageHandler } from "./lib/message-handler";
 import { createMetrics } from "./lib/metrics";
 import { connectionsStore, functionsStore, streamsStore, workspacesStore } from "./lib/repositories";
@@ -106,11 +107,7 @@ async function main() {
       process.exit(1);
     }
 
-    geoResolver = await initMaxMindClient({
-      licenseKey: serverEnv.MAXMIND_LICENSE_KEY,
-      url: serverEnv.MAXMIND_URL,
-      s3Bucket: serverEnv.MAXMIND_S3_BUCKET,
-    });
+    geoResolver = await initGeoResolver();
     metricsServer = initMetricsServer();
   } catch (e) {
     log.atError().withCause(e).log("Failed to start");
