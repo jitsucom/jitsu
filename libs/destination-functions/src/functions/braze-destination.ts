@@ -150,7 +150,7 @@ function updateUserProfile(event: AnalyticsServerEvent, ctx: FullContext<BrazeCr
     attributes: [
       {
         ...getIdPart(event, ctx),
-        country: ctx.geo?.country?.name,
+        country: ctx.geo?.country?.code,
         current_location:
           geo.location?.latitude && geo.location?.longitude
             ? {
