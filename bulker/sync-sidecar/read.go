@@ -487,6 +487,8 @@ type BatchState struct {
 }
 
 func (s *ReadSideCar) postEventsLog(destinationId string, state bulker.State, processedObjectSample types2.Json, batchErr string) {
+	// batchErr may be the connector's own log line (errorFromLogs): redact and bound it like every stored error.
+	batchErr, _ = utils.TruncateUTF8(utils.RedactTokens(batchErr), db.MaxStoredTextBytes)
 	if batchErr != "" && state.LastError == nil {
 		state.SetError(errors.New(batchErr))
 	}
@@ -1062,7 +1064,7 @@ func boundedStat(st *StreamStat) *StreamStat {
 		return nil
 	}
 	c := *st
-	c.Error, _ = utils.TruncateUTF8(c.Error, db.MaxStoredTextBytes)
+	c.Error, _ = utils.TruncateUTF8(utils.RedactTokens(c.Error), db.MaxStoredTextBytes)
 	return &c
 }
 
