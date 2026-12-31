@@ -7,10 +7,20 @@ import { Readable } from "stream";
 import { EventsStore } from "@jitsu/core-functions-lib";
 import { getServerEnv } from "../serverEnv";
 
-type LogEntry = [number, string, string, LogLevel, any];
-type DeadLetterEntry = [number, string, string, string, any, any];
+type LogEntry = [string, string, string, LogLevel, any];
+type DeadLetterEntry = [string, string, string, string, any, any];
 
 const serverEnv = getServerEnv();
+
+/**
+ * Timestamps are sent as UTC strings rather than epoch milliseconds: ClickHouse
+ * 26.x parses bare integers in DateTime/DateTime64 columns as Unix seconds, so a
+ * millisecond value lands in year 9999. The trailing "Z" is kept on purpose —
+ * without it the value is read in the server's timezone and shifts the row.
+ */
+function clickhouseTimestamp(): string {
+  return new Date().toISOString();
+}
 
 export function createClickhouseLogger(): EventsStore {
   const logBuffer: LogEntry[] = [];
@@ -104,10 +114,10 @@ export function createClickhouseLogger(): EventsStore {
 
   return {
     log: (connectionId: string, level: LogLevel, message) => {
-      logBuffer.push([Date.now(), connectionId, "function", level, message]);
+      logBuffer.push([clickhouseTimestamp(), connectionId, "function", level, message]);
     },
     deadLetter: (workspaceId: string, connectionId: string, type: string, message: any, error: any) => {
-      deadLetterBuffer.push([Date.now(), workspaceId, connectionId, type, message, error]);
+      deadLetterBuffer.push([clickhouseTimestamp(), workspaceId, connectionId, type, message, error]);
     },
     close: () => {
       clearInterval(interval);
