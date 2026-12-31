@@ -1,3 +1,5 @@
 /dist/
 /compiled/
 /__tests__/playwright/artifacts/
+/__tests__/results/
+/playwright-report/
