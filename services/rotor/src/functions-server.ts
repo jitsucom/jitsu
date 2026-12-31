@@ -21,9 +21,7 @@ import {
 import { getServerEnv } from "./serverEnv";
 import { createMongoStore, mongodb } from "./lib/mongodb";
 import { warehouseQuery } from "./lib/warehouse-store";
-import { parse as semverParse } from "semver";
-import * as jsondiffpatch from "jsondiffpatch";
-import isEqual from "lodash/isEqual";
+import { mapDiff } from "./lib/device-events";
 import { IngestMessage } from "@jitsu/protocols/async-request";
 import type { MongoClient } from "mongodb";
 import { compileUdfFunction, compileUdfToIIFE } from "./lib/udf-shared";
@@ -75,7 +73,6 @@ if (
 ) {
   throw new Error("FUNCTIONS_SERVER_PUBLIC_KEY must contain an Ed25519 public key");
 }
-const jsondiffpatchInstance = jsondiffpatch.create();
 
 disableService("prisma");
 disableService("pg");
@@ -772,42 +769,6 @@ class LazyWorkerPool {
     this.workers.clear();
     clearInterval(this.timer);
   }
-}
-
-// Map diff helper - optimizes response size by sending diffs when possible
-function mapDiff(originalEvent: AnyEvent, newEvents?: AnyEvent[]) {
-  if (!newEvents) {
-    return [];
-  }
-
-  return newEvents.map(e => {
-    if (isEqual(originalEvent, e)) {
-      return "same";
-    }
-    let supportsDiff = false;
-    const library = (originalEvent as any)?.context?.library;
-    if (library?.name === "@jitsu/js") {
-      const semver = semverParse(library.version);
-      if (semver && semver.major >= 2) {
-        supportsDiff = true;
-      }
-    }
-    if (!supportsDiff) {
-      return e;
-    }
-
-    const originalSize = JSON.stringify(originalEvent).length;
-    const diff = jsondiffpatchInstance.diff(originalEvent, e);
-    if (!diff) {
-      return "same";
-    }
-    const diffSize = JSON.stringify(diff).length;
-    if (diffSize > originalSize) {
-      return e;
-    } else {
-      return { __diff: diff };
-    }
-  });
 }
 
 // Parse request body (supports both gzipped and plain JSON)

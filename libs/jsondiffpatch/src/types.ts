@@ -2,6 +2,7 @@ import type Context from "./contexts/context.js";
 import type DiffContext from "./contexts/diff.js";
 
 export interface Options {
+  omitRemovedValues?: boolean;
   objectHash?: (item: object, index?: number) => string | undefined;
   matchByPosition?: boolean;
   arrays?: {

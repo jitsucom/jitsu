@@ -19,6 +19,10 @@ class DiffContext extends Context<Delta> {
   }
 
   setResult(result: Delta) {
+    // Patching ignores the old value in [old, next] and [old, 0, 0].
+    if (this.options?.omitRemovedValues && Array.isArray(result) && result.length > 1) {
+      result[0] = null;
+    }
     return super.setResult(result);
   }
 }
