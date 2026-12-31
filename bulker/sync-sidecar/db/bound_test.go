@@ -15,8 +15,16 @@ import (
 
 const marker = "MARKER-PAST-THE-CAP"
 
-// hugeText is 5 MB of connector-like output with the marker only past every cap.
-func hugeText() string { return strings.Repeat("upstream response body ", 5*1024*1024/23) + marker }
+// A synthetic JWT, assembled at run time so the source holds no token-shaped literal.
+const jwtHead = "eyJ" + "hbGciOiJSUzI1NiJ9"
+
+var fakeJWT = jwtHead + ".eyJ" + "zdWIiOiJzeXN0ZW0ifQ" + "." + strings.Repeat("s", 43)
+
+// hugeText is 5 MB of connector-like output: a token at the start (inside every cap) and the marker only past
+// every cap.
+func hugeText() string {
+	return "token " + fakeJWT + " " + strings.Repeat("upstream response body ", 5*1024*1024/23) + marker
+}
 
 func TestBoundTextAndLogLine(t *testing.T) {
 	for name, tc := range map[string]struct {
@@ -36,6 +44,32 @@ func TestBoundTextAndLogLine(t *testing.T) {
 	}
 	if got := boundText("invalid credentials"); got != "invalid credentials" {
 		t.Fatalf("short text changed: %q", got)
+	}
+}
+
+// A token is redacted on every path, including one that straddles the length limit: redaction runs before the cut,
+// so no partial token (which would no longer match a pattern) is left behind.
+func TestBoundTextRedactsTokens(t *testing.T) {
+	jwt := fakeJWT
+	for name, tc := range map[string]struct {
+		bound func(string) string
+		max   int
+	}{
+		"stored": {boundText, MaxStoredTextBytes},
+		"log":    {BoundLogLine, MaxLogLineBytes},
+	} {
+		short := tc.bound("auth failed, token " + jwt)
+		// Place the token where a cut-first would split it: the cut lands about 26 bytes before the limit (room for the
+		// truncation note), inside the payload, and a leftover "header.payload-prefix" no longer matches the pattern.
+		straddle := tc.bound(strings.Repeat("x", tc.max-55) + jwt + strings.Repeat("y", 100))
+		for _, got := range []string{short, straddle} {
+			if strings.Contains(got, jwtHead) || len(got) > tc.max {
+				t.Fatalf("%s: token kept or too long (%d bytes): %q", name, len(got), got[max(0, len(got)-120):])
+			}
+		}
+		if !strings.Contains(short, "[REDACTED jwt]") {
+			t.Fatalf("%s: no redaction marker: %q", name, short)
+		}
 	}
 }
 
@@ -105,8 +139,8 @@ func TestEveryStoredTextIsBounded(t *testing.T) {
 				t.Fatal(err)
 			}
 			n++
-			if strings.Contains(v, marker) || len(v) > q.max {
-				t.Errorf("%s: stored %d bytes, marker kept=%v", q.what, len(v), strings.Contains(v, marker))
+			if strings.Contains(v, marker) || strings.Contains(v, jwtHead) || len(v) > q.max {
+				t.Errorf("%s: stored %d bytes, marker kept=%v, token kept=%v", q.what, len(v), strings.Contains(v, marker), strings.Contains(v, jwtHead))
 			}
 		}
 		rows.Close()

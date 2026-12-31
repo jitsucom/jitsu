@@ -26,6 +26,7 @@ import { createMongoStore, mongodb } from "./mongodb";
 import { compileUdfFunction } from "./udf-shared";
 import { warehouseQuery } from "./warehouse-store";
 import { getServerEnv } from "../serverEnv";
+import { customerStack } from "./customer-stack";
 
 const gunzip = promisify(zlib.gunzip);
 const log = getLog("pb-server-runtime");
@@ -393,7 +394,7 @@ export async function runProfileBuilder(
         error: {
           name: e.name || "Error",
           message: e.message || "Profile function execution failed",
-          stack: e.stack,
+          stack: customerStack(e.stack, e.name || "Error", e.message || "Profile function execution failed"),
         },
       };
     }
@@ -420,7 +421,7 @@ export async function runProfileBuilder(
       error: {
         name: e.name || "Error",
         message: e.message || "Profile builder execution failed",
-        stack: e.stack,
+        stack: customerStack(e.stack, e.name || "Error", e.message || "Profile builder execution failed"),
       },
     };
   }
@@ -627,7 +628,7 @@ export async function runProfileUDFTest(
 
     return result;
   } catch (e: any) {
-    if (e.errors && Array.isArray(e.errors)) {
+    if (Array.isArray(e?.errors)) {
       const errorMessages = e.errors.map((err: any) => err.text).join("\n");
       return {
         error: { message: `Failed to compile profile function ${id}:\n${errorMessages}`, name: "CompilationError" },
@@ -637,7 +638,12 @@ export async function runProfileUDFTest(
       };
     }
     return {
-      error: { message: e.message, stack: e.stack, name: e.name || "Error", retryPolicy: e.retryPolicy },
+      error: {
+        message: typeof e?.message === "string" ? e.message : String(e),
+        stack: customerStack(e?.stack, e?.name, e?.message),
+        name: e?.name || "Error",
+        retryPolicy: e?.retryPolicy,
+      },
       result: emptyProfile(),
       store: {},
       logs: [],

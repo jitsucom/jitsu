@@ -5,6 +5,7 @@ import { DropRetryErrorName, RetryErrorName, NoRetryErrorName, RetryError } from
 import { getLog, LogLevel, parseNumber } from "juava";
 import { getServerEnv } from "../serverEnv";
 import { Agent, request, interceptors } from "undici";
+import { customerStack } from "./customer-stack";
 
 const { dns } = interceptors;
 
@@ -105,8 +106,16 @@ export async function callFunctionsServer(
       };
     }
     if (response.statusCode !== 200) {
+      // The body can be anything a proxy in front of the functions server answers with: it goes to our log only.
       const errorText = await response.body.text();
-      throw new RetryError(`Functions server returned ${response.statusCode}: ${errorText}`);
+      log
+        .atWarn()
+        .log(
+          `Functions server returned ${response.statusCode} for connection ${connectionId}: ${errorText.slice(0, 1000)}`
+        );
+      const statusError = new RetryError(`Functions server returned ${response.statusCode}`);
+      (statusError as any).functionsServerStatus = true;
+      throw statusError;
     }
 
     const result = (await response.body.json()) as FunctionsServerResult;
@@ -149,7 +158,13 @@ export async function callFunctionsServer(
       throw new RetryError(`Functions processing timed out after ${fsTimeoutMs}ms.`, { drop: true });
     }
     chainCtx.metrics?.status("functions_server", "error", "other").inc(1);
-    throw new RetryError(`Functions processing failed: ${e.message}`, { drop: true });
+    // A connection error names the functions server's host and port, and it reaches the customer's connection log:
+    // the customer gets its code only, our log gets the rest.
+    if (!e?.functionsServerStatus) {
+      log.atWarn().withCause(e).log(`Functions server call for connection ${connectionId} failed`);
+    }
+    const reason = e?.functionsServerStatus ? e.message : e?.code || e?.name || "error";
+    throw new RetryError(`Functions processing failed: ${reason}`, { drop: true });
   } finally {
     // Ensure response body is always consumed to prevent connection leaks
     if (response?.body && !response.body.destroyed) {
@@ -200,7 +215,7 @@ export function createFunctionsServerWrapper(
               name: errorName,
               message: error.message || "Function execution error",
             };
-            err.stack = error.stack;
+            err.stack = customerStack(error.stack, err.name, err.message);
             err.retryPolicy = error.retryPolicy;
             err.event = result.events;
             err.functionId = error.functionId || entry.functionId;

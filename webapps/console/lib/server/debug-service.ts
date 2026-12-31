@@ -16,6 +16,20 @@ import { warehouseErrorMessage } from "./warehouse-errors";
 
 const log = getServerLog("debug-service");
 
+/**
+ * Calls the functions server for a preview. A failed call carries the server's internal URL and whatever it or a proxy
+ * answered, so that goes to our log, and the customer gets a fixed message (a 502, which the API handler sends without
+ * a stack).
+ */
+async function callFunctionsRuntime(what: string, url: string, opts: Parameters<typeof rpc>[1]): Promise<any> {
+  try {
+    return await rpc(url, opts);
+  } catch (e) {
+    log.atError().withCause(e).log(`${what} request to the functions server failed`);
+    throw new ApiError(`${what} is unavailable right now. Try again in a minute.`, { status: 502 });
+  }
+}
+
 export interface DebugServiceDeps {
   prisma: PrismaClient;
   createWarehouseReader?: typeof createWarehouseReader;
@@ -213,7 +227,7 @@ export class DebugService {
       userAgent: opts.userAgent,
       workspaceId,
     };
-    return await rpc(url, {
+    return await callFunctionsRuntime("Function run", url, {
       method: "POST",
       body,
       headers: this.functionsAuthHeaders(deploymentId, url, body),
@@ -272,7 +286,7 @@ export class DebugService {
       userAgent: opts.userAgent,
       workspaceId,
     };
-    return await rpc(url, {
+    return await callFunctionsRuntime("Profile builder run", url, {
       method: "POST",
       body,
       headers: getServerEnv().FUNCTIONS_SERVER_URL_TEMPLATE

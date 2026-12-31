@@ -6,6 +6,7 @@ import { compileUdfToIIFE } from "./udf-shared";
 import type { ExecMessage, InitMessage, ProxyResponseMessage, WorkerConnectionInit } from "./worker-protocol";
 import { warehouseQuery } from "./warehouse-store";
 import { getServerEnv } from "../serverEnv";
+import { customerStack } from "./customer-stack";
 
 const env = getServerEnv();
 
@@ -152,7 +153,12 @@ export async function runUdfInWorker(
           if (hasError) {
             const err = msg.execLog.find((e: any) => e.error)?.error;
             resolve({
-              error: { message: err.message, stack: err.stack, name: err.name, retryPolicy: err.retryPolicy },
+              error: {
+                message: err.message,
+                stack: customerStack(err.stack, err.name, err.message),
+                name: err.name,
+                retryPolicy: err.retryPolicy,
+              },
               result: {},
               store: dumpStore(),
               logs: msg.logs,
@@ -221,7 +227,7 @@ export async function runUdfInWorker(
 
     return result;
   } catch (e: any) {
-    if (e.errors && Array.isArray(e.errors)) {
+    if (Array.isArray(e?.errors)) {
       const errorMessages = e.errors.map((err: any) => err.text).join("\n");
       return {
         error: {
@@ -234,7 +240,11 @@ export async function runUdfInWorker(
       };
     }
     return {
-      error: { message: e.message, name: e.name || "Error", stack: e.stack },
+      error: {
+        message: typeof e?.message === "string" ? e.message : String(e),
+        name: e?.name || "Error",
+        stack: customerStack(e?.stack, e?.name, e?.message),
+      },
       result: {},
       store: dumpStore(),
       logs: [],

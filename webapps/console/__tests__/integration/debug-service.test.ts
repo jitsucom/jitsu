@@ -69,6 +69,40 @@ describe("DebugService", () => {
     expect(posted.event).toEqual({ type: "track", event: "signup" });
   });
 
+  it("runFunction answers a failed functions server call with a fixed 502, not its URL or answer", async () => {
+    const { user, workspace } = await seedWorkspace();
+    const fn = await deps().prisma.configurationObject.create({
+      data: { workspaceId: workspace.id, type: "function", config: { name: "enrich", code: "export default 1" } },
+    });
+    await deps().prisma.functionsServer.create({
+      data: {
+        workspaceId: workspace.id,
+        class: "free",
+        deploymentId: "dep2",
+        connections: [],
+        emptyConnections: [],
+        profileBuilders: [],
+      },
+    });
+    for (const answer of [
+      () => new HttpResponse("<html>HOST_MARKER_448 upstream fs-premium.internal:3401</html>", { status: 502 }),
+      () => HttpResponse.error(),
+    ]) {
+      server.use(http.post("http://fs-dep2.test.local/udfrun", answer));
+      const err: any = await svc()
+        .runFunction(user, workspace.id, { functionId: fn.id, event: {} })
+        .then(
+          () => undefined,
+          e => e
+        );
+      expect(err?.status).toBe(502);
+      expect(err.message).toBe("Function run is unavailable right now. Try again in a minute.");
+      expect(JSON.stringify({ message: err.message, ...err.responseObject })).not.toMatch(
+        /HOST_MARKER|fs-dep2|internal/
+      );
+    }
+  });
+
   it("runFunction reports FunctionRuntimeNotReady when the workspace has no functions server", async () => {
     const { user, workspace } = await seedWorkspace();
     const fn = await deps().prisma.configurationObject.create({

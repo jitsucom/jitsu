@@ -12,7 +12,8 @@ import (
 // results, task history, the log viewer, alerts). Every free-text value written below is bounded here, the single
 // place both the sidecar and the sync controller store it through. The one exception is source_task.description,
 // which holds the per-stream statistics as JSON read by the console: its connector text (each stream's error) is
-// bounded where the JSON is built (sidecar read.go), so the JSON stays valid.
+// bounded where the JSON is built (sidecar read.go), so the JSON stays valid. Known credential shapes (JWTs, cloud
+// tokens, private keys) are redacted first, before the cut, so a token split by the limit cannot slip through.
 const (
 	// MaxStoredTextBytes bounds a stored status, error or description.
 	MaxStoredTextBytes = 2048
@@ -21,14 +22,14 @@ const (
 )
 
 func boundText(s string) string {
-	s, _ = utils.TruncateUTF8(s, MaxStoredTextBytes)
+	s, _ = utils.TruncateUTF8(utils.RedactTokens(s), MaxStoredTextBytes)
 	return s
 }
 
 // BoundLogLine bounds one task-log line. Exported for the sidecar's ClickHouse log path, which does not go
 // through InsertTaskLog.
 func BoundLogLine(s string) string {
-	s, _ = utils.TruncateUTF8(s, MaxLogLineBytes)
+	s, _ = utils.TruncateUTF8(utils.RedactTokens(s), MaxLogLineBytes)
 	return s
 }
 
