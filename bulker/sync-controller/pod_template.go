@@ -273,14 +273,25 @@ const terminateSentinel = "/shared/terminate"
 func terminableCommand(cmd, sentinel string) string {
 	return fmt.Sprintf(`pid=
 trap 'exit 143' USR1
-trap 'trap "" TERM INT; if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null; wait "$pid"; fi; exit 143' TERM INT
+trap '
+    trap "" TERM INT
+    # Between starting the connector and saving its PID, $! already names it.
+    # Once the watcher starts, only the saved PID identifies the connector.
+    pid=${pid:-$!}
+    if [ -n "$pid" ]; then
+        kill -TERM "$pid" 2>/dev/null
+        wait "$pid"
+    fi
+    exit 143
+' TERM INT
 %[1]s &
 pid=$!
 ( while [ ! -e %[2]s ]; do sleep 1; done; kill -USR1 $$ ) &
 watcher=$!
 wait "$pid"
 rc=$?
-kill "$watcher" 2>/dev/null
+# The polling subshell has no cleanup. TERM can race its trap reset at fork.
+kill -KILL "$watcher" 2>/dev/null
 wait "$watcher" 2>/dev/null
 exit "$rc"`, cmd, sentinel)
 }

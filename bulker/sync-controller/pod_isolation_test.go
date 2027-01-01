@@ -191,13 +191,33 @@ func TestFastShutdownSelection(t *testing.T) {
 }
 
 func TestWrapperForwardsNormalTerminationAndWaits(t *testing.T) {
+	testWrapperTermination(t, false)
+}
+
+func TestWrapperForwardsTerminationBeforePIDAssignment(t *testing.T) {
+	testWrapperTermination(t, true)
+}
+
+func testWrapperTermination(t *testing.T, duringStartup bool) {
+	t.Helper()
 	dir := t.TempDir()
 	connector := filepath.Join(dir, "connector.sh")
 	script := "trap 'sleep 1; touch " + dir + "/flushed; exit 0' TERM\ntouch " + dir + "/ready\nwhile :; do sleep 0.1; done\n"
 	if err := os.WriteFile(connector, []byte(script), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("sh", "-c", terminableCommand("exec sh "+connector, filepath.Join(dir, "terminate")))
+	wrapper := terminableCommand("exec sh "+connector, filepath.Join(dir, "terminate"))
+	if duringStartup {
+		// Let the connector install its TERM trap, then signal the wrapper before
+		// it saves $!. Only foreground commands may run here so $! stays intact.
+		const savePID = "\npid=$!"
+		if !strings.Contains(wrapper, savePID) {
+			t.Fatal("missing connector PID assignment")
+		}
+		signal := "\nwhile [ ! -e " + dir + "/ready ]; do sleep 0.01; done\nkill -TERM $$"
+		wrapper = strings.Replace(wrapper, savePID, signal+savePID, 1)
+	}
+	cmd := exec.Command("sh", "-c", wrapper)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -205,18 +225,20 @@ func TestWrapperForwardsNormalTerminationAndWaits(t *testing.T) {
 	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Stat(filepath.Join(dir, "ready")); err == nil {
-			break
+	if !duringStartup {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(filepath.Join(dir, "ready")); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("connector not ready")
+			}
+			time.Sleep(20 * time.Millisecond)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("connector not ready")
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
 	}
 	select {
 	case err := <-done:
