@@ -58,6 +58,7 @@ func NewStreamConsumer(repository *Repository, destination *Destination, topicId
 		"group.instance.id":             abstract.GetInstanceId(),
 		"partition.assignment.strategy": config.KafkaConsumerPartitionsAssigmentStrategy,
 		"enable.auto.commit":            true,
+		"enable.auto.offset.store":      false,
 		"isolation.level":               "read_committed",
 		"session.timeout.ms":            config.KafkaSessionTimeoutMs,
 		"max.poll.interval.ms":          config.KafkaMaxPollIntervalMs,
@@ -266,6 +267,10 @@ func (sc *StreamConsumerImpl) start() {
 					metrics.ConnectionMessageStatuses(sc.destination.Id(), sc.tableName, "success").Inc()
 					metrics.ConsumerMessages(sc.topicId, "stream", sc.destination.Id(), sc.tableName, "processed").Inc()
 				}
+					_, err = sc.consumer.StoreMessage(message)
+					if err != nil {
+						sc.Errorf("Failed to store offset for message: %v", err)
+					}
 
 				if err != nil {
 					originalError := err
@@ -309,6 +314,10 @@ func (sc *StreamConsumerImpl) start() {
 					metrics.ConsumerMessages(sc.topicId, "stream", sc.destination.Id(), sc.tableName, status).Inc()
 				}
 
+					_, err = sc.consumer.StoreMessage(message)
+					if err != nil {
+						sc.Errorf("Failed to store offset for failed message: %v", err)
+					}
 			}
 		}
 	})
